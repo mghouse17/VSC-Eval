@@ -1,0 +1,65 @@
+# Voscus Core
+
+AI Agent Oversight Platform, Phase 0.
+
+This repository contains the initial Flask service scaffold for Week 1 infrastructure work.
+
+## Quick Start
+
+### Local Python
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements-dev.txt
+pytest --cov=src/
+pylint src/
+flask --app wsgi run --host 0.0.0.0 --port 5000
+```
+
+Open `http://localhost:5000/health`.
+
+### Docker
+
+```powershell
+docker-compose up --build
+```
+
+Open `http://localhost:5000/health`.
+
+## Project Structure
+
+```text
+.
+├── .github/workflows/ci.yml
+├── src/voscus/
+│   ├── app.py
+│   ├── config.py
+│   └── routes/
+│       └── health.py
+├── tests/
+│   └── test_health.py
+├── Dockerfile
+├── docker-compose.yml
+├── requirements.txt
+├── requirements-dev.txt
+├── pyproject.toml
+└── wsgi.py
+```
+
+## CI/CD
+
+GitHub Actions runs on every push and pull request to `main`. The workflow installs dependencies, runs `pylint src/`, runs `pytest --cov=src/`, and builds the Docker image.
+
+## Branch Protection
+
+Configure `main` branch protection in GitHub:
+
+1. Go to `Settings > Branches > Branch protection rules`.
+2. Add a rule for `main`.
+3. Enable `Require a pull request before merging`.
+4. Enable `Require status checks to pass before merging`.
+5. Select the CI job named `lint-test-build`.
+6. Enable `Do not allow bypassing the above settings`.
+

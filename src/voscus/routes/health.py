@@ -1,0 +1,26 @@
+"""Health and readiness endpoints."""
+
+from flask import Blueprint, jsonify
+
+health_blueprint = Blueprint("health", __name__)
+
+
+@health_blueprint.get("/")
+def index():
+    return jsonify(
+        {
+            "service": "voscus-core",
+            "status": "ok",
+        }
+    )
+
+
+@health_blueprint.get("/health")
+def health():
+    return jsonify(
+        {
+            "service": "voscus-core",
+            "status": "healthy",
+        }
+    )
+
