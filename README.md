@@ -2,7 +2,7 @@
 
 AI Agent Oversight Platform, Phase 0.
 
-This repository contains the initial Flask service scaffold for Week 1 infrastructure work.
+This repository contains the initial Flask service scaffold and universal action schema for Week 1 infrastructure work.
 
 ## Quick Start
 
@@ -32,20 +32,27 @@ Open `http://localhost:5000/health`.
 
 ```text
 .
-├── .github/workflows/ci.yml
-├── src/voscus/
-│   ├── app.py
-│   ├── config.py
-│   └── routes/
-│       └── health.py
-├── tests/
-│   └── test_health.py
-├── Dockerfile
-├── docker-compose.yml
-├── requirements.txt
-├── requirements-dev.txt
-├── pyproject.toml
-└── wsgi.py
+|-- .github/workflows/ci.yml
+|-- src/voscus/
+|   |-- app.py
+|   |-- config.py
+|   |-- engine/
+|   |   `-- action_schema.py
+|   `-- routes/
+|       `-- health.py
+|-- schemas/
+|   `-- action.schema.json
+|-- docs/
+|   `-- action_schema.md
+|-- tests/
+|   |-- test_action_schema.py
+|   `-- test_health.py
+|-- Dockerfile
+|-- docker-compose.yml
+|-- requirements.txt
+|-- requirements-dev.txt
+|-- pyproject.toml
+`-- wsgi.py
 ```
 
 ## CI/CD
@@ -62,4 +69,3 @@ Configure `main` branch protection in GitHub:
 4. Enable `Require status checks to pass before merging`.
 5. Select the CI job named `lint-test-build`.
 6. Enable `Do not allow bypassing the above settings`.
-

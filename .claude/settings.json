@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(New-Item -ItemType Directory -Force \"c:\\\\VoscusCore\\\\VoscusPhase0\\\\examples\")",
+      "Bash(Out-Null)",
+      "Bash(Write-Output \"done\")"
+    ],
+    "additionalDirectories": [
+      "C:\\Users\\Mghou\\.claude\\projects\\c--VoscusCore-VoscusPhase0"
+    ]
+  }
+}

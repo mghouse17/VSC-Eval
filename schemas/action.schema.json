@@ -1,0 +1,145 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voscus.dev/schemas/action.schema.json",
+  "title": "Voscus Universal Action Schema",
+  "description": "Connector-agnostic action format used by Voscus Core before deterministic policy evaluation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "timestamp",
+    "agent_id",
+    "action_type",
+    "execution_scope",
+    "target_system",
+    "target_resource",
+    "context",
+    "permissions",
+    "reversibility",
+    "payload"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Globally unique action identifier."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC timestamp for when the action was created."
+    },
+    "agent_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "Stable identifier for the agent that proposed or executed the action."
+    },
+    "action_type": {
+      "type": "string",
+      "enum": [
+        "code_write",
+        "config_change",
+        "data_access",
+        "data_mutate",
+        "permission_grant",
+        "governance_decision"
+      ],
+      "description": "Universal action category. Raw domain-specific names belong in payload."
+    },
+    "execution_scope": {
+      "type": "string",
+      "enum": [
+        "local",
+        "repository",
+        "tenant",
+        "production",
+        "organization",
+        "global"
+      ],
+      "description": "Blast radius of the action. Used for risk scoring and policy evaluation."
+    },
+    "target_system": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "System that the action targets, such as github, banking, or cloud."
+    },
+    "target_resource": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "Connector-specific resource identifier normalized into a string."
+    },
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["goal", "environment"],
+      "properties": {
+        "goal": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Human-readable goal the action is intended to advance."
+        },
+        "plan": {
+          "type": ["string", "null"],
+          "description": "Optional plan or step context associated with the action."
+        },
+        "environment": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Runtime environment, such as dev, staging, or production."
+        }
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["roles", "can_override", "requires_approval"],
+      "properties": {
+        "roles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Roles available to the acting agent or execution context."
+        },
+        "can_override": {
+          "type": "boolean",
+          "description": "Whether the action can bypass normal approval policy."
+        },
+        "requires_approval": {
+          "type": "boolean",
+          "description": "Whether the action must be approved before execution."
+        }
+      }
+    },
+    "reversibility": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["is_reversible", "difficulty"],
+      "properties": {
+        "is_reversible": {
+          "type": "boolean",
+          "description": "Whether the action can be rolled back."
+        },
+        "difficulty": {
+          "type": "string",
+          "enum": ["easy", "medium", "hard", "irreversible"],
+          "description": "Expected rollback difficulty."
+        },
+        "time_estimate": {
+          "type": ["string", "null"],
+          "description": "Optional estimate for reversing the action."
+        }
+      }
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Connector-specific action details. Contents are intentionally flexible."
+    }
+  }
+}
