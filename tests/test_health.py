@@ -1,6 +1,7 @@
 """Tests for service health endpoints."""
 
-from src.voscus import create_app
+from src.voscus.app import create_app
+from src.voscus.engine.action_schema import SCHEMA_VERSION
 
 
 def test_index_returns_service_status():
@@ -18,5 +19,8 @@ def test_health_returns_healthy_status():
     response = client.get("/health")
 
     assert response.status_code == 200
-    assert response.get_json() == {"service": "voscus-core", "status": "healthy"}
-
+    assert response.get_json() == {
+        "service": "voscus-core",
+        "status": "healthy",
+        "schema_version": SCHEMA_VERSION,
+    }

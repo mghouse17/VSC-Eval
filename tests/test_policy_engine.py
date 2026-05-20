@@ -1,0 +1,504 @@
+"""Tests for the Voscus policy engine."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from src.voscus.engine.action_schema import (
+    Action,
+    ActionContext,
+    ActionPermissions,
+    ActionReversibility,
+)
+from src.voscus.engine.policy_engine import (
+    PolicyEvaluationResult,
+    PolicyRule,
+    PolicySet,
+    PolicyValidationError,
+    evaluate_policy,
+    load_policy_file,
+    load_policy_yaml,
+)
+from src.voscus.engine.types import ActionType, ExecutionScope, PolicyDecision
+
+DEFAULT_POLICY_PATH = Path("policies/default.yaml")
+
+
+def _make_action(**overrides) -> Action:
+    """Return a valid Action with optional field overrides."""
+    defaults = {
+        "agent_id": "test-agent",
+        "action_type": "code_write",
+        "execution_scope": "repository",
+        "target_system": "github",
+        "target_resource": "repo:org/project",
+        "context": ActionContext(goal="Test", plan=None, environment="staging"),
+        "permissions": ActionPermissions(
+            roles=["engineer"], can_override=False, requires_approval=False
+        ),
+        "reversibility": ActionReversibility(
+            is_reversible=True, difficulty="easy", time_estimate=None
+        ),
+        "payload": {},
+    }
+    defaults.update(overrides)
+    return Action(**defaults)
+
+
+def _make_policy_yaml(**overrides) -> str:
+    """Return a minimal valid policy YAML string with optional field overrides."""
+    fields = {
+        "schema_version": "1.0",
+        "policy_version": "2026.05.19",
+        "name": "test-policy",
+        "source": "test",
+    }
+    fields.update(overrides)
+    lines = []
+    for key, val in fields.items():
+        lines.append(f'{key}: "{val}"')
+    return "\n".join(lines) + "\n"
+
+
+def _make_policy_set(**overrides) -> PolicySet:
+    """Return a minimal PolicySet with optional overrides."""
+    defaults = {
+        "schema_version": "1.0",
+        "policy_version": "2026.05.01",
+        "name": "test-policy",
+        "source": "test",
+        "hard_blocks": [],
+        "require_approval": [],
+        "warn": [],
+    }
+    defaults.update(overrides)
+    return PolicySet(**defaults)
+
+
+def _make_rule(**overrides) -> PolicyRule:
+    """Return a valid PolicyRule with optional overrides."""
+    defaults = {
+        "id": "test-rule",
+        "conditions": {"action_type": "code_write"},
+        "reason": "Test reason",
+        "description": None,
+    }
+    defaults.update(overrides)
+    return PolicyRule(**defaults)
+
+
+# ---------------------------------------------------------------------------
+# Loading — valid YAML
+# ---------------------------------------------------------------------------
+
+
+def test_load_valid_yaml_returns_policy_set():
+    yaml_str = _make_policy_yaml()
+
+    result = load_policy_yaml(yaml_str)
+
+    assert isinstance(result, PolicySet)
+    assert result.name == "test-policy"
+    assert result.schema_version == "1.0"
+    assert result.policy_version == "2026.05.19"
+    assert result.source == "test"
+    assert result.hard_blocks == []
+    assert result.require_approval == []
+    assert result.warn == []
+
+
+# ---------------------------------------------------------------------------
+# Loading — invalid YAML syntax
+# ---------------------------------------------------------------------------
+
+
+def test_invalid_yaml_syntax_raises():
+    with pytest.raises(PolicyValidationError, match="Invalid YAML"):
+        load_policy_yaml("key: [unclosed")
+
+
+# ---------------------------------------------------------------------------
+# Loading — missing required top-level fields
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("missing_field", ["schema_version", "policy_version", "name", "source"])
+def test_missing_required_field_raises(missing_field):
+    base = {
+        "schema_version": "1.0",
+        "policy_version": "2026.05.19",
+        "name": "test-policy",
+        "source": "test",
+    }
+    del base[missing_field]
+    yaml_str = "\n".join(f'{k}: "{v}"' for k, v in base.items())
+
+    with pytest.raises(PolicyValidationError, match=missing_field):
+        load_policy_yaml(yaml_str)
+
+
+# ---------------------------------------------------------------------------
+# Loading — unknown top-level key
+# ---------------------------------------------------------------------------
+
+
+def test_unknown_top_level_key_raises():
+    yaml_str = _make_policy_yaml() + 'unexpected: "value"\n'
+
+    with pytest.raises(PolicyValidationError, match="Unknown policy field"):
+        load_policy_yaml(yaml_str)
+
+
+# ---------------------------------------------------------------------------
+# Loading — unknown rule key
+# ---------------------------------------------------------------------------
+
+
+def test_unknown_rule_key_raises():
+    yaml_str = (
+        _make_policy_yaml()
+        + "warn:\n"
+        + "  - id: rule-1\n"
+        + "    conditions:\n"
+        + "      action_type: data_access\n"
+        + "    reason: test\n"
+        + "    unknown_key: bad\n"
+    )
+
+    with pytest.raises(PolicyValidationError, match="unknown field"):
+        load_policy_yaml(yaml_str)
+
+
+# ---------------------------------------------------------------------------
+# Loading — rule missing required fields
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("missing_field", ["id", "conditions", "reason"])
+def test_rule_missing_required_field_raises(missing_field):
+    rule_fields = {"id": "rule-1", "conditions": {"action_type": "data_access"}, "reason": "r"}
+    del rule_fields[missing_field]
+    lines = [_make_policy_yaml() + "warn:"]
+    lines.append("  - " + "\n    ".join(f"{k}: {v}" for k, v in rule_fields.items()))
+    yaml_str = "\n".join(lines) + "\n"
+
+    with pytest.raises(PolicyValidationError, match="missing field"):
+        load_policy_yaml(yaml_str)
+
+
+# ---------------------------------------------------------------------------
+# Loading — empty conditions dict
+# ---------------------------------------------------------------------------
+
+
+def test_empty_conditions_raises():
+    yaml_str = (
+        _make_policy_yaml()
+        + "warn:\n"
+        + "  - id: rule-1\n"
+        + "    conditions: {}\n"
+        + "    reason: test\n"
+    )
+
+    with pytest.raises(PolicyValidationError, match="must not be empty"):
+        load_policy_yaml(yaml_str)
+
+
+# ---------------------------------------------------------------------------
+# Loading — duplicate rule ids (cross-level)
+# ---------------------------------------------------------------------------
+
+
+def test_duplicate_rule_ids_across_levels_raises():
+    yaml_str = (
+        _make_policy_yaml()
+        + "warn:\n"
+        + "  - id: same-id\n"
+        + "    conditions:\n"
+        + "      action_type: data_access\n"
+        + "    reason: first\n"
+        + "hard_blocks:\n"
+        + "  - id: same-id\n"
+        + "    conditions:\n"
+        + "      action_type: data_mutate\n"
+        + "    reason: second\n"
+    )
+
+    with pytest.raises(PolicyValidationError, match="Duplicate rule id"):
+        load_policy_yaml(yaml_str)
+
+
+# ---------------------------------------------------------------------------
+# Loading — unsupported condition key
+# ---------------------------------------------------------------------------
+
+
+def test_unsupported_condition_key_raises():
+    yaml_str = (
+        _make_policy_yaml()
+        + "warn:\n"
+        + "  - id: rule-1\n"
+        + "    conditions:\n"
+        + "      unknown_field: value\n"
+        + "    reason: test\n"
+    )
+
+    with pytest.raises(PolicyValidationError, match="unsupported condition field"):
+        load_policy_yaml(yaml_str)
+
+
+# ---------------------------------------------------------------------------
+# Loading — null level key treated as empty list (pinned)
+# ---------------------------------------------------------------------------
+
+
+def test_null_level_key_treated_as_empty_list():
+    yaml_str = _make_policy_yaml() + "hard_blocks: null\n"
+
+    result = load_policy_yaml(yaml_str)
+
+    assert result.hard_blocks == []
+
+
+# ---------------------------------------------------------------------------
+# Condition matching — direct fields
+# ---------------------------------------------------------------------------
+
+
+def test_action_type_condition_matches():
+    rule = _make_rule(conditions={"action_type": "data_mutate"})
+    action = _make_action(action_type="data_mutate")
+    policy = _make_policy_set(warn=[rule])
+
+    result = evaluate_policy(action, policy)
+
+    assert result.decision == PolicyDecision.WARN
+    assert "test-rule" in result.matched_policy_ids
+
+
+def test_action_type_condition_does_not_match():
+    rule = _make_rule(conditions={"action_type": "data_mutate"})
+    action = _make_action(action_type="code_write")
+    policy = _make_policy_set(warn=[rule])
+
+    result = evaluate_policy(action, policy)
+
+    assert result.decision == PolicyDecision.ALLOW
+
+
+def test_execution_scope_condition_matches():
+    rule = _make_rule(conditions={"execution_scope": "global"})
+    action = _make_action(execution_scope="global")
+    policy = _make_policy_set(warn=[rule])
+
+    result = evaluate_policy(action, policy)
+
+    assert result.decision == PolicyDecision.WARN
+
+
+def test_target_system_condition_matches():
+    rule = _make_rule(conditions={"target_system": "banking"})
+    action = _make_action(target_system="banking")
+    policy = _make_policy_set(warn=[rule])
+
+    result = evaluate_policy(action, policy)
+
+    assert result.decision == PolicyDecision.WARN
+
+
+# ---------------------------------------------------------------------------
+# Condition matching — payload dot-path
+# ---------------------------------------------------------------------------
+
+
+def test_payload_dot_path_match():
+    rule = _make_rule(conditions={"payload.raw_action": "merge_pr"})
+    action = _make_action(payload={"raw_action": "merge_pr"})
+    policy = _make_policy_set(warn=[rule])
+
+    result = evaluate_policy(action, policy)
+
+    assert result.decision == PolicyDecision.WARN
+
+
+def test_payload_dot_path_missing_key_does_not_match():
+    rule = _make_rule(conditions={"payload.raw_action": "merge_pr"})
+    action = _make_action(payload={})
+    policy = _make_policy_set(warn=[rule])
+
+    result = evaluate_policy(action, policy)
+
+    assert result.decision == PolicyDecision.ALLOW
+
+
+def test_nested_payload_dot_path_match():
+    rule = _make_rule(conditions={"payload.metadata.env": "production"})
+    action = _make_action(payload={"metadata": {"env": "production"}})
+    policy = _make_policy_set(warn=[rule])
+
+    result = evaluate_policy(action, policy)
+
+    assert result.decision == PolicyDecision.WARN
+
+
+# ---------------------------------------------------------------------------
+# Decisions — correct outcomes
+# ---------------------------------------------------------------------------
+
+
+def test_hard_block_returns_block():
+    rule = _make_rule(id="block-it", conditions={"action_type": "code_write"})
+    policy = _make_policy_set(hard_blocks=[rule])
+
+    result = evaluate_policy(_make_action(), policy)
+
+    assert result.decision == PolicyDecision.BLOCK
+    assert result.level == "hard_blocks"
+
+
+def test_require_approval_returns_escalate():
+    rule = _make_rule(id="approve-it", conditions={"action_type": "code_write"})
+    policy = _make_policy_set(require_approval=[rule])
+
+    result = evaluate_policy(_make_action(), policy)
+
+    assert result.decision == PolicyDecision.ESCALATE
+    assert result.level == "require_approval"
+
+
+def test_warn_returns_warn():
+    rule = _make_rule(id="warn-it", conditions={"action_type": "code_write"})
+    policy = _make_policy_set(warn=[rule])
+
+    result = evaluate_policy(_make_action(), policy)
+
+    assert result.decision == PolicyDecision.WARN
+    assert result.level == "warn"
+
+
+def test_no_match_returns_allow():
+    rule = _make_rule(conditions={"action_type": "data_mutate"})
+    policy = _make_policy_set(warn=[rule])
+
+    result = evaluate_policy(_make_action(action_type="code_write"), policy)
+
+    assert result.decision == PolicyDecision.ALLOW
+    assert result.level is None
+    assert result.matched_policy_ids == []
+
+
+# ---------------------------------------------------------------------------
+# Priority — strongest level wins
+# ---------------------------------------------------------------------------
+
+
+def test_hard_block_beats_approval_and_warn():
+    block_rule = _make_rule(id="block-rule", conditions={"action_type": "code_write"})
+    approval_rule = _make_rule(id="approval-rule", conditions={"action_type": "code_write"})
+    warn_rule = _make_rule(id="warn-rule", conditions={"action_type": "code_write"})
+    policy = _make_policy_set(
+        hard_blocks=[block_rule],
+        require_approval=[approval_rule],
+        warn=[warn_rule],
+    )
+
+    result = evaluate_policy(_make_action(), policy)
+
+    assert result.decision == PolicyDecision.BLOCK
+    assert result.matched_policy_ids == ["block-rule"]
+
+
+def test_approval_beats_warn():
+    approval_rule = _make_rule(id="approval-rule", conditions={"action_type": "code_write"})
+    warn_rule = _make_rule(id="warn-rule", conditions={"action_type": "code_write"})
+    policy = _make_policy_set(require_approval=[approval_rule], warn=[warn_rule])
+
+    result = evaluate_policy(_make_action(), policy)
+
+    assert result.decision == PolicyDecision.ESCALATE
+    assert result.matched_policy_ids == ["approval-rule"]
+
+
+# ---------------------------------------------------------------------------
+# Determinism — matched rules sorted by id
+# ---------------------------------------------------------------------------
+
+
+def test_multiple_matching_rules_sorted_by_id():
+    rule_z = _make_rule(id="z-rule", conditions={"action_type": "code_write"}, reason="Z")
+    rule_a = _make_rule(id="a-rule", conditions={"action_type": "code_write"}, reason="A")
+    policy = _make_policy_set(warn=[rule_z, rule_a])
+
+    result = evaluate_policy(_make_action(), policy)
+
+    assert result.matched_policy_ids == ["a-rule", "z-rule"]
+    assert result.reasons == ["A", "Z"]
+
+
+# ---------------------------------------------------------------------------
+# Result structure
+# ---------------------------------------------------------------------------
+
+
+def test_to_dict_is_json_serializable():
+    policy = _make_policy_set(warn=[_make_rule(conditions={"action_type": "code_write"})])
+
+    result = evaluate_policy(_make_action(), policy)
+
+    serialized = result.to_dict()
+    json.dumps(serialized)
+
+
+def test_to_dict_contains_policy_name_and_version():
+    policy = _make_policy_set(
+        name="my-policy",
+        policy_version="2026.01.01",
+        warn=[_make_rule(conditions={"action_type": "code_write"})],
+    )
+
+    result = evaluate_policy(_make_action(), policy)
+    d = result.to_dict()
+
+    assert d["policy_name"] == "my-policy"
+    assert d["policy_version"] == "2026.01.01"
+
+
+def test_allow_result_carries_policy_name_and_version():
+    policy = _make_policy_set(name="empty-policy", policy_version="0.0.1")
+
+    result = evaluate_policy(_make_action(), policy)
+
+    assert result.decision == PolicyDecision.ALLOW
+    assert result.policy_name == "empty-policy"
+    assert result.policy_version == "0.0.1"
+
+
+def test_matched_count_equals_len_of_matched_ids():
+    rule_a = _make_rule(id="a", conditions={"action_type": "code_write"}, reason="A")
+    rule_b = _make_rule(id="b", conditions={"action_type": "code_write"}, reason="B")
+    policy = _make_policy_set(warn=[rule_a, rule_b])
+
+    result = evaluate_policy(_make_action(), policy)
+
+    assert result.matched_count == len(result.matched_policy_ids) == 2
+
+
+# ---------------------------------------------------------------------------
+# Default policy file
+# ---------------------------------------------------------------------------
+
+
+def test_default_yaml_loads_successfully():
+    policy = load_policy_file(DEFAULT_POLICY_PATH)
+
+    assert isinstance(policy, PolicySet)
+    assert policy.name == "default-policy"
+
+
+def test_default_policy_has_at_least_two_rules_per_level():
+    policy = load_policy_file(DEFAULT_POLICY_PATH)
+
+    assert len(policy.hard_blocks) >= 2
+    assert len(policy.require_approval) >= 2
+    assert len(policy.warn) >= 2

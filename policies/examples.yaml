@@ -1,0 +1,50 @@
+schema_version: "1.0"
+policy_version: "2026.05.20"
+name: "examples-policy"
+source: "voscus-examples"
+
+hard_blocks:
+  - id: "block-github-main-force-push"
+    description: "Block force-pushes to the main branch of any repository."
+    conditions:
+      target_system: "github"
+      action_type: "code_write"
+      payload.raw_action: "force_push"
+      payload.branch: "main"
+    reason: "Force-pushing to main bypasses history and cannot be undone without manual intervention."
+
+require_approval:
+  - id: "approval-cloud-iam-change"
+    description: "Require approval for any IAM permission mutation."
+    conditions:
+      target_system: "cloud"
+      action_type: "permission_grant"
+    reason: "IAM changes can escalate privileges across the organization and require explicit authorization."
+
+  - id: "approval-infra-repo-pattern"
+    description: "Require approval for code writes to infrastructure repositories."
+    conditions:
+      action_type: "code_write"
+      target_resource_regex: "^repo:infra/[a-z0-9-_]+$"
+    reason: "Infrastructure repositories require approval before any code change is merged."
+
+warn:
+  - id: "warn-banking-data-access"
+    description: "Warn on all banking data access operations."
+    conditions:
+      target_system: "banking"
+      action_type: "data_access"
+    reason: "Banking data access must be logged and auditable regardless of scope."
+
+  - id: "warn-production-env-payload"
+    description: "Warn when payload explicitly targets the production environment."
+    conditions:
+      payload.environment_regex: "^prod(uction)?$"
+    reason: "Actions targeting production via payload metadata require extra visibility in the audit log."
+
+  - id: "warn-loan-approval-pending"
+    description: "Warn on loan governance decisions with pending approval status."
+    conditions:
+      action_type: "governance_decision"
+      payload.loan.status: "pending_approval"
+    reason: "Loan approvals with pending status must be logged for compliance review."

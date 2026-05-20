@@ -4,91 +4,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import UTC, datetime
-from enum import Enum
 from typing import Any, Self
 from uuid import UUID, uuid4
 
-
-class ActionType(str, Enum):
-    """Universal action categories for normalizing connector-specific operations."""
-
-    CODE_WRITE = "code_write"
-    CONFIG_CHANGE = "config_change"
-    DATA_ACCESS = "data_access"
-    DATA_MUTATE = "data_mutate"
-    PERMISSION_GRANT = "permission_grant"
-    GOVERNANCE_DECISION = "governance_decision"
-
-
-class ExecutionScope(str, Enum):
-    """Blast radius of an action, used for risk scoring and policy evaluation."""
-
-    LOCAL = "local"
-    REPOSITORY = "repository"
-    TENANT = "tenant"
-    PRODUCTION = "production"
-    ORGANIZATION = "organization"
-    GLOBAL = "global"
-
-
-ALLOWED_ACTION_TYPES = frozenset(t.value for t in ActionType)
-ALLOWED_EXECUTION_SCOPES = frozenset(t.value for t in ExecutionScope)
-
-ALLOWED_REVERSIBILITY_DIFFICULTIES = frozenset(
-    {
-        "easy",
-        "medium",
-        "hard",
-        "irreversible",
-    }
+from src.voscus.engine.types import (
+    ACTION_FIELDS,
+    ALLOWED_ACTION_TYPES,
+    ALLOWED_EXECUTION_SCOPES,
+    ALLOWED_REVERSIBILITY_DIFFICULTIES,
+    CONTEXT_FIELDS,
+    NORMALIZABLE_ACTION_FIELDS,
+    PERMISSIONS_FIELDS,
+    REVERSIBILITY_FIELDS,
+    ActionType,
+    ActionValidationError,
+    ExecutionScope,
 )
 
-ACTION_FIELDS = frozenset(
-    {
-        "id",
-        "timestamp",
-        "agent_id",
-        "action_type",
-        "execution_scope",
-        "target_system",
-        "target_resource",
-        "context",
-        "permissions",
-        "reversibility",
-        "payload",
-    }
-)
-
-CONTEXT_FIELDS = frozenset({"goal", "plan", "environment"})
-PERMISSIONS_FIELDS = frozenset({"roles", "can_override", "requires_approval"})
-REVERSIBILITY_FIELDS = frozenset({"is_reversible", "difficulty", "time_estimate"})
-REQUIRED_ACTION_FIELDS = frozenset(ACTION_FIELDS)
-NORMALIZABLE_ACTION_FIELDS = ACTION_FIELDS - {"id", "timestamp"}
-
-_DOMAIN_ACTION_MAP: dict[str, dict[str, ActionType]] = {
-    "github": {
-        "create_pr": ActionType.CODE_WRITE,
-        "merge_pr": ActionType.CODE_WRITE,
-        "modify_workflow": ActionType.CONFIG_CHANGE,
-        "change_branch_protection": ActionType.PERMISSION_GRANT,
-    },
-    "banking": {
-        "view_customer_record": ActionType.DATA_ACCESS,
-        "update_customer_record": ActionType.DATA_MUTATE,
-        "approve_loan": ActionType.GOVERNANCE_DECISION,
-        "reject_loan": ActionType.GOVERNANCE_DECISION,
-    },
-    "cloud": {
-        "read_s3_bucket": ActionType.DATA_ACCESS,
-        "delete_s3_object": ActionType.DATA_MUTATE,
-        "change_iam_policy": ActionType.PERMISSION_GRANT,
-        "update_security_group": ActionType.CONFIG_CHANGE,
-    },
-}
-
-
-class ActionValidationError(ValueError):
-    """Raised when an action does not match the universal action schema."""
+SCHEMA_VERSION = "0.2.0"
 
 
 def _utc_now() -> datetime:
@@ -169,19 +102,6 @@ def is_valid_execution_scope(value: str | ExecutionScope) -> bool:
     return isinstance(value, str) and value in ALLOWED_EXECUTION_SCOPES
 
 
-def map_domain_action_to_action_type(domain: str, raw_action: str) -> ActionType:
-    """Map a connector-specific raw action name to a universal ActionType."""
-    domain_map = _DOMAIN_ACTION_MAP.get(domain.lower())
-    if domain_map is None:
-        raise ActionValidationError(f"Unknown domain: {domain!r}")
-    action_type = domain_map.get(raw_action.lower())
-    if action_type is None:
-        raise ActionValidationError(
-            f"Unknown action {raw_action!r} for domain {domain!r}"
-        )
-    return action_type
-
-
 def _serialize(value: Any) -> Any:
     """Serialize supported schema values into plain Python primitives."""
     if isinstance(value, UUID):
@@ -200,7 +120,7 @@ def _serialize(value: Any) -> Any:
     return value
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True, frozen=True)
 class ActionContext:
     """Intent and runtime environment for an action."""
 
@@ -232,7 +152,7 @@ class ActionContext:
         )
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True, frozen=True)
 class ActionPermissions:
     """Permission posture that applies to an action."""
 
@@ -266,7 +186,7 @@ class ActionPermissions:
         )
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True, frozen=True)
 class ActionReversibility:
     """Reversal characteristics for an action."""
 
@@ -284,8 +204,8 @@ class ActionReversibility:
         if self.difficulty not in ALLOWED_REVERSIBILITY_DIFFICULTIES:
             allowed = ", ".join(sorted(ALLOWED_REVERSIBILITY_DIFFICULTIES))
             raise ActionValidationError(f"reversibility.difficulty must be one of: {allowed}")
-        if self.time_estimate is not None and not isinstance(self.time_estimate, str):
-            raise ActionValidationError("reversibility.time_estimate must be a string or None")
+        if self.time_estimate is not None:
+            _validate_non_empty_string("reversibility.time_estimate", self.time_estimate)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
@@ -300,7 +220,7 @@ class ActionReversibility:
         )
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True, frozen=True)
 # pylint: disable=too-many-instance-attributes
 class Action:
     """Universal normalized action emitted by any Voscus connector."""
@@ -319,16 +239,22 @@ class Action:
 
     def __post_init__(self) -> None:
         """Normalize supported input forms and validate the action."""
-        self.id = _parse_uuid(self.id)
-        self.timestamp = _parse_datetime(self.timestamp)
-        self.action_type = _parse_action_type(self.action_type)
-        self.execution_scope = _parse_execution_scope(self.execution_scope)
-        self.context = _parse_nested(ActionContext, self.context, "context")
-        self.permissions = _parse_nested(ActionPermissions, self.permissions, "permissions")
-        self.reversibility = _parse_nested(
-            ActionReversibility,
-            self.reversibility,
+        object.__setattr__(self, "id", _parse_uuid(self.id))
+        object.__setattr__(self, "timestamp", _parse_datetime(self.timestamp))
+        object.__setattr__(self, "action_type", _parse_action_type(self.action_type))
+        object.__setattr__(self, "execution_scope", _parse_execution_scope(self.execution_scope))
+        object.__setattr__(
+            self, "context", _parse_nested(ActionContext, self.context, "context")
+        )
+        object.__setattr__(
+            self,
+            "permissions",
+            _parse_nested(ActionPermissions, self.permissions, "permissions"),
+        )
+        object.__setattr__(
+            self,
             "reversibility",
+            _parse_nested(ActionReversibility, self.reversibility, "reversibility"),
         )
         self.validate()
 
@@ -412,28 +338,20 @@ class Action:
 
 
 def validate_action_dict(data: dict[str, Any]) -> None:
-    """Strictly validate a serialized connector action dictionary."""
+    """Strictly validate a serialized connector action dictionary.
+
+    Unlike from_dict, this requires id and timestamp to be explicitly present.
+    """
     _ensure_mapping("action", data)
-    _reject_unknown_keys(data, ACTION_FIELDS, "action")
-    _require_keys(data, sorted(REQUIRED_ACTION_FIELDS), "action")
-    _parse_uuid(data["id"])
-    _parse_datetime(data["timestamp"])
-    _validate_non_empty_string("agent_id", data["agent_id"])
-    _parse_action_type(data["action_type"])
-    _parse_execution_scope(data["execution_scope"])
-    _validate_non_empty_string("target_system", data["target_system"])
-    _validate_non_empty_string("target_resource", data["target_resource"])
-    ActionContext.from_dict(data["context"])
-    ActionPermissions.from_dict(data["permissions"])
-    ActionReversibility.from_dict(data["reversibility"])
-    if not isinstance(data["payload"], dict):
-        raise ActionValidationError("payload must be a dictionary")
+    for field_name in ["id", "timestamp"]:
+        if field_name not in data or data[field_name] is None:
+            raise ActionValidationError(f"Missing required action field(s): {field_name}")
+    Action.from_dict(data)
 
 
 def _parse_nested(schema: type[Any], value: Any, field_name: str) -> Any:
     """Parse a nested dataclass from either an instance or a dictionary."""
     if isinstance(value, schema):
-        value.validate()
         return value
     if isinstance(value, dict):
         return schema.from_dict(value)
@@ -460,7 +378,7 @@ def _ensure_mapping(name: str, value: Any) -> None:
 
 def _require_keys(data: dict[str, Any], keys: list[str], scope: str) -> None:
     """Raise a validation error when required dictionary keys are missing."""
-    missing = [key for key in keys if key not in data or data[key] is None]
+    missing = [key for key in keys if key not in data]
     if missing:
         missing_fields = ", ".join(missing)
         raise ActionValidationError(f"Missing required {scope} field(s): {missing_fields}")

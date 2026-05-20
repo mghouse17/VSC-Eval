@@ -21,11 +21,16 @@ from src.voscus.engine.action_schema import (
     REVERSIBILITY_FIELDS,
     validate_action_dict,
 )
+from src.voscus.engine.types import (
+    ALLOWED_ACTION_TYPES,
+    ALLOWED_EXECUTION_SCOPES,
+    ReversibilityDifficulty,
+)
 
 ACTION_SCHEMA_PATH = Path("schemas/action.schema.json")
 
 
-def make_action(**overrides):
+def _make_action(**overrides):
     """Create a valid action with optional field overrides."""
     action_data = {
         "agent_id": "agent-123",
@@ -58,7 +63,7 @@ def test_creating_valid_action():
     action_id = uuid4()
     timestamp = datetime(2026, 5, 17, 12, 0, tzinfo=UTC)
 
-    action = make_action(id=action_id, timestamp=timestamp)
+    action = _make_action(id=action_id, timestamp=timestamp)
 
     assert action.id == action_id
     assert action.timestamp == timestamp
@@ -67,13 +72,13 @@ def test_creating_valid_action():
 
 
 def test_automatic_uuid_generation():
-    action = make_action()
+    action = _make_action()
 
     assert isinstance(action.id, UUID)
 
 
 def test_automatic_timestamp_generation():
-    action = make_action()
+    action = _make_action()
 
     assert isinstance(action.timestamp, datetime)
     assert action.timestamp.tzinfo is not None
@@ -82,7 +87,7 @@ def test_automatic_timestamp_generation():
 def test_to_dict_serialization():
     action_id = uuid4()
     timestamp = datetime(2026, 5, 17, 12, 0, tzinfo=UTC)
-    action = make_action(id=action_id, timestamp=timestamp)
+    action = _make_action(id=action_id, timestamp=timestamp)
 
     serialized = action.to_dict()
 
@@ -96,7 +101,7 @@ def test_to_dict_serialization():
 def test_from_dict_deserialization():
     action_id = uuid4()
     timestamp = datetime(2026, 5, 17, 12, 0, tzinfo=UTC)
-    data = make_action(id=action_id, timestamp=timestamp).to_dict()
+    data = _make_action(id=action_id, timestamp=timestamp).to_dict()
 
     action = Action.from_dict(data)
 
@@ -108,7 +113,7 @@ def test_from_dict_deserialization():
 
 
 def test_missing_required_fields():
-    data = make_action().to_dict()
+    data = _make_action().to_dict()
     del data["agent_id"]
 
     with pytest.raises(ActionValidationError, match="agent_id"):
@@ -117,11 +122,11 @@ def test_missing_required_fields():
 
 def test_invalid_payload_type():
     with pytest.raises(ActionValidationError, match="payload must be a dictionary"):
-        make_action(payload=["not", "a", "dict"])
+        _make_action(payload=["not", "a", "dict"])
 
 
 def test_nested_context_permissions_reversibility_parsing():
-    data = make_action().to_dict()
+    data = _make_action().to_dict()
 
     action = Action.from_dict(data)
 
@@ -143,19 +148,19 @@ def test_nested_context_permissions_reversibility_parsing():
 
 
 def test_valid_action_passes_validation():
-    action = make_action()
+    action = _make_action()
 
     action.validate()
 
 
 def test_empty_agent_id_fails():
     with pytest.raises(ActionValidationError, match="agent_id must be a non-empty string"):
-        make_action(agent_id=" ")
+        _make_action(agent_id=" ")
 
 
 def test_invalid_reversibility_difficulty_fails():
     with pytest.raises(ActionValidationError, match="reversibility.difficulty"):
-        make_action(
+        _make_action(
             reversibility=ActionReversibility(
                 is_reversible=True,
                 difficulty="simple",
@@ -166,7 +171,7 @@ def test_invalid_reversibility_difficulty_fails():
 
 def test_permissions_roles_containing_non_string_fails():
     with pytest.raises(ActionValidationError, match="permissions.roles"):
-        make_action(
+        _make_action(
             permissions=ActionPermissions(
                 roles=["engineer", 42],
                 can_override=False,
@@ -176,7 +181,7 @@ def test_permissions_roles_containing_non_string_fails():
 
 
 def test_missing_context_goal_fails():
-    data = make_action().to_dict()
+    data = _make_action().to_dict()
     del data["context"]["goal"]
 
     with pytest.raises(ActionValidationError, match="context.*goal"):
@@ -184,7 +189,7 @@ def test_missing_context_goal_fails():
 
 
 def test_from_dict_rejects_unknown_root_fields():
-    data = make_action().to_dict()
+    data = _make_action().to_dict()
     data["unexpected"] = True
 
     with pytest.raises(ActionValidationError, match="Unknown action field"):
@@ -192,7 +197,7 @@ def test_from_dict_rejects_unknown_root_fields():
 
 
 def test_from_dict_rejects_unknown_nested_fields():
-    data = make_action().to_dict()
+    data = _make_action().to_dict()
     data["context"]["unexpected"] = True
 
     with pytest.raises(ActionValidationError, match="Unknown context field"):
@@ -200,25 +205,23 @@ def test_from_dict_rejects_unknown_nested_fields():
 
 
 def test_validate_action_dict_accepts_valid_raw_dictionary():
-    data = make_action().to_dict()
+    data = _make_action().to_dict()
 
     validate_action_dict(data)
 
 
 def test_validate_action_dict_rejects_invalid_raw_dictionary():
-    data = make_action().to_dict()
+    data = _make_action().to_dict()
     data["payload"] = "not a dictionary"
 
     with pytest.raises(ActionValidationError, match="payload must be a dictionary"):
         validate_action_dict(data)
 
 
-def test_json_schema_file_exists_and_contains_required_properties():
-    schema = json.loads(ACTION_SCHEMA_PATH.read_text(encoding="utf-8"))
-
-    assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
-    assert schema["additionalProperties"] is False
-    assert set(schema["required"]) == {
+def test_json_schema_file_exists_and_contains_required_properties(action_schema):
+    assert action_schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert action_schema["additionalProperties"] is False
+    assert set(action_schema["required"]) == {
         "id",
         "timestamp",
         "agent_id",
@@ -231,24 +234,19 @@ def test_json_schema_file_exists_and_contains_required_properties():
         "reversibility",
         "payload",
     }
-    assert schema["properties"]["reversibility"]["properties"]["difficulty"]["enum"] == [
+    assert action_schema["properties"]["reversibility"]["properties"]["difficulty"]["enum"] == [
         "easy",
         "medium",
         "hard",
         "irreversible",
     ]
-    assert schema["properties"]["payload"]["additionalProperties"] is True
+    assert action_schema["properties"]["payload"]["additionalProperties"] is True
 
 
-def load_action_schema():
-    """Load the checked-in JSON Schema."""
-    return json.loads(ACTION_SCHEMA_PATH.read_text(encoding="utf-8"))
+def test_json_schema_validates_valid_serialized_action(action_schema):
+    validator = Draft202012Validator(action_schema, format_checker=FormatChecker())
 
-
-def test_json_schema_validates_valid_serialized_action():
-    validator = Draft202012Validator(load_action_schema(), format_checker=FormatChecker())
-
-    errors = list(validator.iter_errors(make_action().to_dict()))
+    errors = list(validator.iter_errors(_make_action().to_dict()))
 
     assert errors == []
 
@@ -267,9 +265,9 @@ def test_json_schema_validates_valid_serialized_action():
         (lambda data: data.update({"payload": []}), ["payload"]),
     ],
 )
-def test_json_schema_rejects_invalid_serialized_actions(mutate, expected_path):
-    validator = Draft202012Validator(load_action_schema(), format_checker=FormatChecker())
-    data = make_action().to_dict()
+def test_json_schema_rejects_invalid_serialized_actions(action_schema, mutate, expected_path):
+    validator = Draft202012Validator(action_schema, format_checker=FormatChecker())
+    data = _make_action().to_dict()
     mutate(data)
 
     errors = list(validator.iter_errors(data))
@@ -286,7 +284,7 @@ def test_json_schema_rejects_invalid_serialized_actions(mutate, expected_path):
     ],
 )
 def test_from_dict_rejects_invalid_identity_strings(field_name, value, message):
-    data = make_action().to_dict()
+    data = _make_action().to_dict()
     data[field_name] = value
 
     with pytest.raises(ActionValidationError, match=message):
@@ -295,7 +293,7 @@ def test_from_dict_rejects_invalid_identity_strings(field_name, value, message):
 
 @pytest.mark.parametrize("missing_field", ["id", "timestamp"])
 def test_validate_action_dict_requires_serialized_identity_fields(missing_field):
-    data = make_action().to_dict()
+    data = _make_action().to_dict()
     del data[missing_field]
 
     with pytest.raises(ActionValidationError, match=missing_field):
@@ -313,7 +311,7 @@ def test_validate_action_dict_requires_serialized_identity_fields(missing_field)
     ],
 )
 def test_from_dict_rejects_missing_nested_required_fields(section, field_name, message):
-    data = make_action().to_dict()
+    data = _make_action().to_dict()
     del data[section][field_name]
 
     with pytest.raises(ActionValidationError, match=message):
@@ -322,7 +320,7 @@ def test_from_dict_rejects_missing_nested_required_fields(section, field_name, m
 
 @pytest.mark.parametrize("section", ["permissions", "reversibility"])
 def test_from_dict_rejects_unknown_permissions_and_reversibility_fields(section):
-    data = make_action().to_dict()
+    data = _make_action().to_dict()
     data[section]["unexpected"] = True
 
     with pytest.raises(ActionValidationError, match=f"Unknown {section} field"):
@@ -338,7 +336,7 @@ def test_from_dict_rejects_unknown_permissions_and_reversibility_fields(section)
     ],
 )
 def test_from_dict_rejects_boolean_fields_as_strings(section, field_name):
-    data = make_action().to_dict()
+    data = _make_action().to_dict()
     data[section][field_name] = "false"
 
     with pytest.raises(ActionValidationError, match=field_name):
@@ -346,7 +344,7 @@ def test_from_dict_rejects_boolean_fields_as_strings(section, field_name):
 
 
 def test_from_dict_rejects_time_estimate_as_non_string():
-    data = make_action().to_dict()
+    data = _make_action().to_dict()
     data["reversibility"]["time_estimate"] = 15
 
     with pytest.raises(ActionValidationError, match="time_estimate"):
@@ -383,13 +381,14 @@ def test_nested_dataclasses_reject_invalid_direct_construction(factory, message)
         factory()
 
 
-def test_python_schema_constants_match_json_schema_contract():
-    schema = load_action_schema()
-
-    assert ACTION_FIELDS == set(schema["properties"])
-    assert CONTEXT_FIELDS == set(schema["properties"]["context"]["properties"])
-    assert PERMISSIONS_FIELDS == set(schema["properties"]["permissions"]["properties"])
-    assert REVERSIBILITY_FIELDS == set(schema["properties"]["reversibility"]["properties"])
+def test_python_schema_constants_match_json_schema_contract(action_schema):
+    assert ACTION_FIELDS == set(action_schema["properties"])
+    assert CONTEXT_FIELDS == set(action_schema["properties"]["context"]["properties"])
+    assert PERMISSIONS_FIELDS == set(action_schema["properties"]["permissions"]["properties"])
+    assert REVERSIBILITY_FIELDS == set(action_schema["properties"]["reversibility"]["properties"])
     assert ALLOWED_REVERSIBILITY_DIFFICULTIES == set(
-        schema["properties"]["reversibility"]["properties"]["difficulty"]["enum"]
+        action_schema["properties"]["reversibility"]["properties"]["difficulty"]["enum"]
     )
+    assert ALLOWED_ACTION_TYPES == set(action_schema["properties"]["action_type"]["enum"])
+    assert ALLOWED_EXECUTION_SCOPES == set(action_schema["properties"]["execution_scope"]["enum"])
+    assert ALLOWED_REVERSIBILITY_DIFFICULTIES == {t.value for t in ReversibilityDifficulty}

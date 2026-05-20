@@ -1,0 +1,48 @@
+schema_version: "1.0"
+policy_version: "2026.05.19"
+name: "default-policy"
+source: "voscus-default"
+
+hard_blocks:
+  - id: "block-global-permission-grant"
+    description: "Block all permission grants with global blast radius."
+    conditions:
+      action_type: "permission_grant"
+      execution_scope: "global"
+    reason: "Global permission grants create an unacceptable blast radius and must be stopped at the engine."
+
+  - id: "block-global-data-mutate"
+    description: "Block all data mutations with global blast radius."
+    conditions:
+      action_type: "data_mutate"
+      execution_scope: "global"
+    reason: "Global data mutations cannot be rolled back and require a manual override process."
+
+require_approval:
+  - id: "approval-production-config-change"
+    description: "Require human approval for any production configuration change."
+    conditions:
+      action_type: "config_change"
+      execution_scope: "production"
+    reason: "Production config changes affect live systems and require human review before execution."
+
+  - id: "approval-organization-permission-grant"
+    description: "Require human approval for organization-wide permission grants."
+    conditions:
+      action_type: "permission_grant"
+      execution_scope: "organization"
+    reason: "Organization-wide permission changes affect all tenants and require explicit human authorization."
+
+warn:
+  - id: "warn-any-data-access"
+    description: "Warn on all customer or system data access."
+    conditions:
+      action_type: "data_access"
+    reason: "Data access operations should be visible in the audit log regardless of scope."
+
+  - id: "warn-local-code-write"
+    description: "Warn on local-scope code writes."
+    conditions:
+      action_type: "code_write"
+      execution_scope: "local"
+    reason: "Local code writes are low-risk but should be logged for traceability."

@@ -1,7 +1,4 @@
-"""Tests for ActionType, ExecutionScope, and their helper functions."""
-
-import json
-from pathlib import Path
+"""Tests for ActionType, ExecutionScope, ReversibilityDifficulty, and helper functions."""
 
 import pytest
 
@@ -17,12 +14,10 @@ from src.voscus.engine.action_schema import (
     ExecutionScope,
     is_valid_action_type,
     is_valid_execution_scope,
-    map_domain_action_to_action_type,
     normalize_action_type,
     normalize_execution_scope,
 )
-
-ACTION_SCHEMA_PATH = Path("schemas/action.schema.json")
+from src.voscus.engine.domain_mappings import map_domain_action_to_action_type
 
 
 def _make_action(**overrides):
@@ -264,6 +259,21 @@ def test_from_dict_round_trips_action_type_and_scope():
 
 
 # ---------------------------------------------------------------------------
+# time_estimate validation
+# ---------------------------------------------------------------------------
+
+
+def test_empty_time_estimate_string_is_rejected():
+    with pytest.raises(ActionValidationError, match="reversibility.time_estimate"):
+        ActionReversibility(is_reversible=True, difficulty="easy", time_estimate="")
+
+
+def test_whitespace_only_time_estimate_is_rejected():
+    with pytest.raises(ActionValidationError, match="reversibility.time_estimate"):
+        ActionReversibility(is_reversible=True, difficulty="easy", time_estimate="  ")
+
+
+# ---------------------------------------------------------------------------
 # Domain mapping — known mappings
 # ---------------------------------------------------------------------------
 
@@ -303,23 +313,50 @@ def test_map_domain_action_to_action_type_unknown_action_raises():
 
 
 # ---------------------------------------------------------------------------
+# Case-insensitivity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("domain", "raw_action", "expected"),
+    [
+        ("GitHub", "create_pr", ActionType.CODE_WRITE),
+        ("BANKING", "approve_loan", ActionType.GOVERNANCE_DECISION),
+        ("Cloud", "read_s3_bucket", ActionType.DATA_ACCESS),
+    ],
+)
+def test_map_domain_is_case_insensitive(domain, raw_action, expected):
+    result = map_domain_action_to_action_type(domain, raw_action)
+
+    assert result == expected
+
+
+@pytest.mark.parametrize(
+    ("domain", "raw_action", "expected"),
+    [
+        ("github", "CREATE_PR", ActionType.CODE_WRITE),
+        ("banking", "Approve_Loan", ActionType.GOVERNANCE_DECISION),
+        ("cloud", "READ_S3_BUCKET", ActionType.DATA_ACCESS),
+    ],
+)
+def test_map_raw_action_is_case_insensitive(domain, raw_action, expected):
+    result = map_domain_action_to_action_type(domain, raw_action)
+
+    assert result == expected
+
+
+# ---------------------------------------------------------------------------
 # Constants match JSON schema
 # ---------------------------------------------------------------------------
 
 
-def _load_schema() -> dict:
-    return json.loads(ACTION_SCHEMA_PATH.read_text(encoding="utf-8"))
-
-
-def test_allowed_action_types_matches_json_schema_enum():
-    schema = _load_schema()
-    schema_enum = set(schema["properties"]["action_type"]["enum"])
+def test_allowed_action_types_matches_json_schema_enum(action_schema):
+    schema_enum = set(action_schema["properties"]["action_type"]["enum"])
 
     assert ALLOWED_ACTION_TYPES == schema_enum
 
 
-def test_allowed_execution_scopes_matches_json_schema_enum():
-    schema = _load_schema()
-    schema_enum = set(schema["properties"]["execution_scope"]["enum"])
+def test_allowed_execution_scopes_matches_json_schema_enum(action_schema):
+    schema_enum = set(action_schema["properties"]["execution_scope"]["enum"])
 
     assert ALLOWED_EXECUTION_SCOPES == schema_enum

@@ -3,7 +3,9 @@
     "allow": [
       "Bash(New-Item -ItemType Directory -Force \"c:\\\\VoscusCore\\\\VoscusPhase0\\\\examples\")",
       "Bash(Out-Null)",
-      "Bash(Write-Output \"done\")"
+      "Bash(Write-Output \"done\")",
+      "Bash(Get-ChildItem -Path \"c:\\\\VoscusCore\\\\VoscusPhase0\\\\src\\\\voscus\\\\engine\" -File)",
+      "Bash(Select-Object Name)"
     ],
     "additionalDirectories": [
       "C:\\Users\\Mghou\\.claude\\projects\\c--VoscusCore-VoscusPhase0"
