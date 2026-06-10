@@ -58,6 +58,13 @@ from voscus.engine.blast_radius import (
     SoftwareBlastRadius,
     calculate_software_blast_radius,
 )
+from voscus.engine.explanation_engine import (
+    EXPLANATION_VERSION,
+    ExplanationError,
+    TriggeredRule,
+    Explanation,
+    build_explanation,
+)
 from voscus.engine.risk_engine import (
     RISK_ENGINE_WEIGHTS,
     RiskEngineError,
@@ -93,6 +100,9 @@ __all__ = [
     "BlastRadius",
     "BlastRadiusError",
     "DecisionEngineError",
+    "EXPLANATION_VERSION",
+    "Explanation",
+    "ExplanationError",
     "DecisionResult",
     "ExecutionScope",
     "EvaluationError",
@@ -108,6 +118,8 @@ __all__ = [
     "RiskScoreValidationError",
     "RiskWeights",
     "SoftwareBlastRadius",
+    "TriggeredRule",
+    "build_explanation",
     "calculate_compliance_risk",
     "calculate_financial_risk",
     "calculate_operational_risk",
