@@ -2,8 +2,8 @@
 
 from flask import Flask
 
-from src.voscus.config import Config
-from src.voscus.routes.health import health_blueprint
+from voscus.config import Config
+from voscus.routes.health import health_blueprint
 
 
 def create_app(config_object: type[Config] = Config) -> Flask:

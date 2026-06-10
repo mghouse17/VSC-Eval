@@ -1,0 +1,253 @@
+"""Decision engine for Voscus Core.
+
+Combines policy evaluation results, risk scores, and blast radius into a single
+deterministic final decision. Does not evaluate policies, calculate risk, or
+calculate blast radius — those are the responsibility of their respective engines.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Any
+
+from voscus.engine.action_schema import Action
+from voscus.engine.policy_engine import PolicyEvaluationResult
+from voscus.engine.risk_score import RiskScore
+from voscus.engine.types import FinalDecision, PolicyDecision
+
+_RISK_THRESHOLD_HIGH: float = 0.85
+_RISK_THRESHOLD_MEDIUM: float = 0.50
+_VALID_RISK_THRESHOLDS: frozenset[str | None] = frozenset({None, "gt_0.85", "gt_0.50"})
+
+
+class DecisionEngineError(ValueError):
+    """Raised when the decision engine receives invalid or incompatible inputs."""
+
+
+def _validate_string_list(full_field_name: str, items: Any) -> None:
+    """Raise DecisionEngineError if items is not a non-empty list of non-empty strings."""
+    if not isinstance(items, list):
+        raise DecisionEngineError(f"{full_field_name} must be a list")
+    if not items:
+        raise DecisionEngineError(f"{full_field_name} must not be empty")
+    for i, item in enumerate(items):
+        if not isinstance(item, str) or not item.strip():
+            raise DecisionEngineError(
+                f"{full_field_name}[{i}] must be a non-empty string"
+            )
+
+
+@dataclass(frozen=True, kw_only=True)
+class BlastRadius:
+    """Describes the scope and potential impact of an action if executed."""
+
+    affected_systems: list[str]
+    affected_resources: list[str]
+    scope: str
+    reversible: bool
+    estimated_users_affected: int | None = None
+
+    def __post_init__(self) -> None:
+        _validate_string_list("BlastRadius.affected_systems", self.affected_systems)
+        _validate_string_list("BlastRadius.affected_resources", self.affected_resources)
+        if not isinstance(self.scope, str) or not self.scope.strip():
+            raise DecisionEngineError("BlastRadius.scope must be a non-empty string")
+        if not isinstance(self.reversible, bool):
+            raise DecisionEngineError("BlastRadius.reversible must be a bool")
+        if self.estimated_users_affected is not None:
+            if isinstance(self.estimated_users_affected, bool):
+                raise DecisionEngineError(
+                    "BlastRadius.estimated_users_affected must be an int, got bool"
+                )
+            if not isinstance(self.estimated_users_affected, int):
+                raise DecisionEngineError(
+                    "BlastRadius.estimated_users_affected must be an int or None"
+                )
+            if self.estimated_users_affected < 0:
+                raise DecisionEngineError(
+                    "BlastRadius.estimated_users_affected must be >= 0"
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-compatible dictionary representation."""
+        return {
+            "affected_systems": list(self.affected_systems),
+            "affected_resources": list(self.affected_resources),
+            "scope": self.scope,
+            "reversible": self.reversible,
+            "estimated_users_affected": self.estimated_users_affected,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> BlastRadius:
+        """Construct a BlastRadius from a plain dictionary."""
+        return cls(
+            affected_systems=data["affected_systems"],
+            affected_resources=data["affected_resources"],
+            scope=data["scope"],
+            reversible=data["reversible"],
+            estimated_users_affected=data.get("estimated_users_affected"),
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+# pylint: disable=too-many-instance-attributes
+class DecisionResult:
+    """Final decision combining policy evaluation, risk score, and blast radius."""
+
+    decision: FinalDecision
+    triggered_rules: list[str]
+    risk_scores: RiskScore
+    blast_radius: BlastRadius
+    explanation: str
+    policy_decision: PolicyDecision
+    risk_threshold_triggered: str | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.decision, FinalDecision):
+            raise DecisionEngineError(
+                f"DecisionResult.decision must be a FinalDecision, "
+                f"got {type(self.decision).__name__!r}"
+            )
+        if not isinstance(self.triggered_rules, list):
+            raise DecisionEngineError("DecisionResult.triggered_rules must be a list")
+        for item in self.triggered_rules:
+            if not isinstance(item, str):
+                raise DecisionEngineError(
+                    "DecisionResult.triggered_rules items must be strings"
+                )
+        if not isinstance(self.risk_scores, RiskScore):
+            raise DecisionEngineError(
+                "DecisionResult.risk_scores must be a RiskScore instance"
+            )
+        if not isinstance(self.blast_radius, BlastRadius):
+            raise DecisionEngineError(
+                "DecisionResult.blast_radius must be a BlastRadius instance"
+            )
+        if not isinstance(self.explanation, str) or not self.explanation.strip():
+            raise DecisionEngineError(
+                "DecisionResult.explanation must be a non-empty string"
+            )
+        if not isinstance(self.policy_decision, PolicyDecision):
+            raise DecisionEngineError(
+                "DecisionResult.policy_decision must be a PolicyDecision"
+            )
+        if self.risk_threshold_triggered not in _VALID_RISK_THRESHOLDS:
+            raise DecisionEngineError(
+                f"DecisionResult.risk_threshold_triggered must be None, 'gt_0.85', or 'gt_0.50', "
+                f"got {self.risk_threshold_triggered!r}"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-compatible dictionary representation.
+
+        Serialization only — there is no from_dict(). Reconstruction goes through make_decision().
+        """
+        return {
+            "decision": self.decision.value,
+            "triggered_rules": list(self.triggered_rules),
+            "risk_scores": self.risk_scores.to_dict(),
+            "blast_radius": self.blast_radius.to_dict(),
+            "explanation": self.explanation,
+            "policy_decision": self.policy_decision.value,
+            "risk_threshold_triggered": self.risk_threshold_triggered,
+        }
+
+    def to_json(self) -> str:
+        """Serialize to a JSON string."""
+        return json.dumps(self.to_dict())
+
+
+def _build_explanation(
+    final: FinalDecision,
+    triggered_rules: list[str],
+    overall_risk: float,
+    threshold: str | None,
+) -> str:
+    """Build a deterministic human-readable explanation for the decision."""
+    ids = ", ".join(triggered_rules)
+    if final == FinalDecision.BLOCK:
+        return f"Blocked by policy: {ids}"
+    if final == FinalDecision.REQUIRE_APPROVAL:
+        if threshold == "gt_0.85":
+            return (
+                f"Requires approval because overall risk {overall_risk:.3f} exceeds 0.85"
+            )
+        return f"Requires approval due to policy: {ids}"
+    if final == FinalDecision.WARN:
+        if threshold == "gt_0.50":
+            return f"Warning because overall risk {overall_risk:.3f} exceeds 0.50"
+        return f"Warning due to policy: {ids}"
+    return "Allowed because no blocking policy matched and overall risk is within threshold"
+
+
+def make_decision(
+    action: Action,
+    policy_result: PolicyEvaluationResult,
+    risk_score: RiskScore,
+    blast_radius: BlastRadius,
+) -> DecisionResult:
+    """Combine a policy evaluation result, risk score, and blast radius into a final decision.
+
+    Priority order:
+      1. Policy BLOCK       → FinalDecision.BLOCK
+      2. Policy ESCALATE    → FinalDecision.REQUIRE_APPROVAL
+      3. overall_risk > 0.85 → FinalDecision.REQUIRE_APPROVAL
+      4. overall_risk > 0.50 → FinalDecision.WARN
+      5. overall_risk <= 0.50 → FinalDecision.ALLOW (or WARN if policy was WARN)
+
+    Raises DecisionEngineError if any argument is not of the expected type.
+    Does not evaluate policies, calculate risk scores, or calculate blast radius.
+    """
+    if not isinstance(action, Action):
+        raise DecisionEngineError(
+            f"action must be an Action instance, got {type(action).__name__!r}"
+        )
+    if not isinstance(policy_result, PolicyEvaluationResult):
+        raise DecisionEngineError(
+            f"policy_result must be a PolicyEvaluationResult instance, "
+            f"got {type(policy_result).__name__!r}"
+        )
+    if not isinstance(risk_score, RiskScore):
+        raise DecisionEngineError(
+            f"risk_score must be a RiskScore instance, got {type(risk_score).__name__!r}"
+        )
+    if not isinstance(blast_radius, BlastRadius):
+        raise DecisionEngineError(
+            f"blast_radius must be a BlastRadius instance, "
+            f"got {type(blast_radius).__name__!r}"
+        )
+
+    policy_decision = policy_result.decision
+    triggered_rules = policy_result.matched_policy_ids
+    overall_risk = risk_score.overall_risk
+
+    if policy_decision == PolicyDecision.BLOCK:
+        final = FinalDecision.BLOCK
+        threshold: str | None = None
+    elif policy_decision == PolicyDecision.ESCALATE:
+        final = FinalDecision.REQUIRE_APPROVAL
+        threshold = None
+    elif overall_risk > _RISK_THRESHOLD_HIGH:
+        final = FinalDecision.REQUIRE_APPROVAL
+        threshold = "gt_0.85"
+    elif overall_risk > _RISK_THRESHOLD_MEDIUM:
+        final = FinalDecision.WARN
+        threshold = "gt_0.50"
+    else:
+        is_policy_warn = policy_decision == PolicyDecision.WARN
+        final = FinalDecision.WARN if is_policy_warn else FinalDecision.ALLOW
+        threshold = None
+
+    explanation = _build_explanation(final, triggered_rules, overall_risk, threshold)
+
+    return DecisionResult(
+        decision=final,
+        triggered_rules=triggered_rules,
+        risk_scores=risk_score,
+        blast_radius=blast_radius,
+        explanation=explanation,
+        policy_decision=policy_decision,
+        risk_threshold_triggered=threshold,
+    )

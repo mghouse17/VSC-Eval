@@ -73,3 +73,17 @@ class PolicyDecision(str, Enum):
     WARN = "WARN"
     ESCALATE = "ESCALATE"
     BLOCK = "BLOCK"
+
+
+class FinalDecision(str, Enum):
+    """Final execution decision produced by the decision engine.
+
+    Combines policy evaluation and risk scoring into a single actionable verdict.
+    Distinct from PolicyDecision — policy decisions are inputs to the engine;
+    final decisions are the engine's output.
+    """
+
+    ALLOW = "ALLOW"
+    WARN = "WARN"
+    REQUIRE_APPROVAL = "REQUIRE_APPROVAL"
+    BLOCK = "BLOCK"

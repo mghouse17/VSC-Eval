@@ -1,7 +1,7 @@
 """Tests for service health endpoints."""
 
-from src.voscus.app import create_app
-from src.voscus.engine.action_schema import SCHEMA_VERSION
+from voscus.app import create_app
+from voscus.engine.action_schema import SCHEMA_VERSION
 
 
 def test_index_returns_service_status():

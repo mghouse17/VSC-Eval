@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from src.voscus.engine.types import ActionType, ActionValidationError
+from voscus.engine.types import ActionType, ActionValidationError
 
 _DOMAIN_ACTION_MAP: dict[str, dict[str, ActionType]] = {
     "github": {

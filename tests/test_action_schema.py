@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker
 
-from src.voscus.engine.action_schema import (
+from voscus.engine.action_schema import (
     ACTION_FIELDS,
     ALLOWED_REVERSIBILITY_DIFFICULTIES,
     Action,
@@ -21,7 +21,7 @@ from src.voscus.engine.action_schema import (
     REVERSIBILITY_FIELDS,
     validate_action_dict,
 )
-from src.voscus.engine.types import (
+from voscus.engine.types import (
     ALLOWED_ACTION_TYPES,
     ALLOWED_EXECUTION_SCOPES,
     ReversibilityDifficulty,

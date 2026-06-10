@@ -201,6 +201,134 @@ the regex pattern.
 
 ---
 
+## Specialized Condition Operators
+
+Specialized condition operators match structured properties of an action that cannot be expressed as a simple field equality or regex. Like all conditions within a rule, specialized operators participate in AND logic — all conditions in a rule must match.
+
+Specialized operators are validated at load time and produce `PolicyValidationError` on malformed input. Missing or incompatible payload fields produce a graceful **no-match** at evaluation time — they are never an error at evaluation time.
+
+### `payload_contains_regex`
+
+Recursively scans all string values inside `action.payload` for a regex match. Useful for detecting credentials, secret tokens, or sensitive patterns anywhere in the payload.
+
+```yaml
+hard_blocks:
+  - id: "block-credential-in-payload"
+    conditions:
+      payload_contains_regex: "(AKIA[0-9A-Z]{16}|SECRET_KEY|DB_PASSWORD)"
+    reason: "Credential detected in payload."
+```
+
+**Traversal behaviour:**
+- Scans dicts (all values), lists (all items), and strings
+- Skips `int`, `float`, `bool`, and `None` — only string values are matched
+- Matching uses `re.search` (partial match); use `^` and `$` anchors for full-string matching
+
+**Depth limit:** Traversal stops at `MAX_PAYLOAD_PATH_DEPTH = 10` nesting levels from the root payload. Consistent with the depth limit on payload dot-path conditions.
+
+**Node limit:** Traversal stops after visiting `MAX_PAYLOAD_SCAN_NODES = 10,000` nodes. When exceeded, the scan returns **no-match** (not an error). This is intentionally conservative — a BLOCK requires an explicit match, not a truncated scan.
+
+**Scan order:** Traversal follows Python dict iteration order (insertion order, Python 3.7+) and list index order. Values appearing earlier in the payload are scanned first. This matters because node-limit truncation is order-dependent — a secret early in the payload is found before the limit; a secret late in a very large payload may not be.
+
+**Known limitation:** The engine cannot distinguish between "no string matched" and "scan aborted due to node limit." If a secret is positioned past `MAX_PAYLOAD_SCAN_NODES` nodes, it will not be detected. Very large payloads should be restructured or pre-screened if comprehensive scanning is required.
+
+**Validation bounds:** Same as regex conditions — non-empty string, length ≤ `MAX_REGEX_PATTERN_LENGTH`, groups ≤ `MAX_REGEX_GROUPS`, valid Python `re` syntax.
+
+`payload_contains_regex` does **not** count toward `MAX_REGEX_CONDITIONS_PER_RULE`. A rule with 10 `_regex` conditions plus one `payload_contains_regex` is valid.
+
+---
+
+### `row_count`
+
+Numeric threshold comparison against `action.payload["row_count"]`. Useful for gating bulk operations above a risk threshold.
+
+```yaml
+require_approval:
+  - id: "approval-large-data-mutate"
+    conditions:
+      action_type: "data_mutate"
+      row_count:
+        gt: 10000
+    reason: "Bulk mutations exceeding 10,000 rows require human sign-off."
+```
+
+**Supported operators:**
+
+| Operator | Comparison |
+|---|---|
+| `gt` | `payload["row_count"] > threshold` |
+| `gte` | `payload["row_count"] >= threshold` |
+| `lt` | `payload["row_count"] < threshold` |
+| `lte` | `payload["row_count"] <= threshold` |
+| `eq` | `payload["row_count"] == threshold` |
+
+**Condition format:** A mapping with exactly one operator key and a numeric threshold value.
+
+**Graceful non-match:**
+- Missing `payload["row_count"]` → no-match (not an error)
+- Non-numeric `payload["row_count"]` (e.g., a string) → no-match
+- Boolean `payload["row_count"]` → no-match (booleans are not treated as `0` or `1`)
+
+**Load-time errors:**
+- Unknown operator → `PolicyValidationError`
+- Non-mapping condition value → `PolicyValidationError`
+- Multiple operator keys → `PolicyValidationError`
+- Boolean or non-numeric threshold value → `PolicyValidationError`
+
+---
+
+### `pii_columns`
+
+Detects PII-sensitive column names in `action.payload["columns"]`. Useful for auditing data queries that touch personal data fields.
+
+```yaml
+warn:
+  - id: "warn-pii-column-access"
+    conditions:
+      action_type: "data_access"
+      pii_columns:
+        contains_any:
+          - email
+          - ssn
+          - phone_number
+          - date_of_birth
+    reason: "Queries against PII columns must appear in the audit log."
+
+  - id: "warn-full-pii-export"
+    conditions:
+      action_type: "data_access"
+      pii_columns:
+        contains_all:
+          - email
+          - ssn
+    reason: "Combined email and SSN access suggests a full identity export."
+```
+
+**Supported modes:**
+
+| Mode | Matches when |
+|---|---|
+| `contains_any` | At least one column in the payload matches any target column name |
+| `contains_all` | Every target column name is present in the payload columns |
+
+**Case-insensitive:** Column names are compared case-insensitively. `EMAIL`, `Email`, and `email` all match the target `email`.
+
+**Graceful non-match:**
+- Missing `payload["columns"]` → no-match (not an error)
+- `payload["columns"]` is not a list → no-match
+- Non-string items in `payload["columns"]` are silently skipped; string items are still checked
+
+**Load-time errors:**
+- Unknown mode key → `PolicyValidationError`
+- Non-mapping condition value → `PolicyValidationError`
+- Multiple mode keys → `PolicyValidationError`
+- Empty target list → `PolicyValidationError`
+- Non-string items in the target list → `PolicyValidationError`
+
+**Name-based only:** `pii_columns` matches by column name only. There is no schema introspection, no data classification, and no regex matching on column names. Presence of the column name in `payload["columns"]` is the only signal.
+
+---
+
 ## Evaluation Priority
 
 The engine evaluates levels in strict order:
@@ -250,11 +378,12 @@ An action with no matching rules:
 
 | Bound | Value | Purpose |
 |---|---|---|
-| `MAX_PAYLOAD_PATH_DEPTH` | 10 | Maximum dot-path segments for payload conditions |
+| `MAX_PAYLOAD_PATH_DEPTH` | 10 | Maximum dot-path segments for payload conditions; also bounds `payload_contains_regex` traversal depth |
 | `MAX_RULES_PER_LEVEL` | 1000 | Maximum rules per policy level |
 | `MAX_REGEX_PATTERN_LENGTH` | 500 | Maximum regex pattern length in characters |
 | `MAX_REGEX_GROUPS` | 20 | Maximum capturing groups in a single regex pattern |
-| `MAX_REGEX_CONDITIONS_PER_RULE` | 10 | Maximum regex conditions in a single rule |
+| `MAX_REGEX_CONDITIONS_PER_RULE` | 10 | Maximum regex conditions in a single rule (`payload_contains_regex` does not count toward this limit) |
+| `MAX_PAYLOAD_SCAN_NODES` | 10,000 | Maximum nodes visited per `payload_contains_regex` recursive scan |
 
 ---
 
@@ -266,6 +395,8 @@ An action with no matching rules:
 - **Regex DoS not defended** — patterns are validated for syntax, length, and group count only.
   Complex backtracking patterns are accepted. Future mitigation: RE2 or timeout-capable engine.
 - **Payload depth capped at 10** — paths exceeding this are rejected at parse time
+- **`pii_columns` matches by column name only** — name-based detection only; no schema introspection, data classification, or regex matching on column names. A column named `email_backup` does not match the target `email`.
+- **`payload_contains_regex` cannot distinguish no-match from scan-aborted** — when node limit is exceeded, the scan returns no-match. Secrets positioned past `MAX_PAYLOAD_SCAN_NODES` nodes in a large payload will not be detected.
 
 ---
 
@@ -279,3 +410,5 @@ An action with no matching rules:
 - **Policy composition** — merge multiple `PolicySet` objects with explicit priority ordering
 - **Audit integration** — direct hook from `PolicyEvaluationResult` to a structured audit log sink
 - **RE2 or timeout-capable regex** — defence against catastrophic backtracking
+- **PII column aliases** — e.g., `email` → `{email, email_address, user_email}`, `phone_number` → `{phone, mobile}` — so aliases are automatically covered without enumerating every variant in each rule
+- **Configurable node limit** — `MAX_PAYLOAD_SCAN_NODES` is currently a global constant; a future per-rule override would allow high-trust rules to scan larger payloads without relaxing the global bound

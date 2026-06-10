@@ -5,13 +5,13 @@ from pathlib import Path
 
 import pytest
 
-from src.voscus.engine.action_schema import (
+from voscus.engine.action_schema import (
     Action,
     ActionContext,
     ActionPermissions,
     ActionReversibility,
 )
-from src.voscus.engine.policy_engine import (
+from voscus.engine.policy_engine import (
     PolicyEvaluationResult,
     PolicyRule,
     PolicySet,
@@ -20,7 +20,7 @@ from src.voscus.engine.policy_engine import (
     load_policy_file,
     load_policy_yaml,
 )
-from src.voscus.engine.types import ActionType, ExecutionScope, PolicyDecision
+from voscus.engine.types import ActionType, ExecutionScope, PolicyDecision
 
 DEFAULT_POLICY_PATH = Path("policies/default.yaml")
 

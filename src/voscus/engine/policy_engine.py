@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Callable
 
 import yaml
 
@@ -46,11 +47,58 @@ POLICY_LEVEL_PRIORITY: tuple[tuple[str, PolicyDecision], ...] = (
     ("warn", PolicyDecision.WARN),
 )
 
+_DECISION_TO_LEVEL: MappingProxyType[PolicyDecision, str | None] = MappingProxyType(
+    {decision: level_name for level_name, decision in POLICY_LEVEL_PRIORITY}
+    | {PolicyDecision.ALLOW: None}
+)
+
+SPECIALIZED_CONDITION_KEYS = frozenset(
+    {"payload_contains_regex", "row_count", "pii_columns"}
+)
+ROW_COUNT_OPERATORS = frozenset({"gt", "gte", "lt", "lte", "eq"})
+PII_COLUMN_MODES = frozenset({"contains_any", "contains_all"})
+
+# Maximum nodes visited during payload_contains_regex recursive scan.
+# Protects against wide or deeply nested payloads causing excessive work.
+# When exceeded, the scan returns no-match (conservative — block requires an explicit match).
+MAX_PAYLOAD_SCAN_NODES = 10_000
+
 _MISSING = object()
 
 
 class PolicyValidationError(ValueError):
     """Raised when a policy file fails structural or semantic validation."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class RowCountCondition:
+    """Parsed and validated row_count condition."""
+
+    op: str  # one of ROW_COUNT_OPERATORS
+    value: int | float
+
+
+@dataclass(frozen=True, kw_only=True)
+class PiiColumnsCondition:
+    """Parsed and validated pii_columns condition."""
+
+    mode: str  # "contains_any" or "contains_all"
+    values: frozenset[str]  # lowercased at parse time; frozenset for O(1) lookup
+
+
+@dataclass
+class ScanState:
+    """Mutable scan state shared across a single payload_contains_regex traversal."""
+
+    nodes_scanned: int = 0
+
+
+# When adding a new operator:
+#   1. Add the key to SPECIALIZED_CONDITION_KEYS
+#   2. Add a condition type here (if the operator has structured state)
+#   3. Add a parser to _SPECIALIZED_CONDITION_PARSERS
+#   4. Add an evaluator to _SPECIALIZED_CONDITION_EVALUATORS
+SpecializedConditionValue = re.Pattern[str] | RowCountCondition | PiiColumnsCondition
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -65,6 +113,11 @@ class PolicyRule:
     # Use pattern.pattern to recover the source string for audit/serialization.
     # Do NOT serialize re.Pattern objects directly — they are not JSON-safe.
     regex_conditions: dict[str, re.Pattern[str]] = field(default_factory=dict)
+    # Values are re.Pattern[str], RowCountCondition, or PiiColumnsCondition depending on key.
+    # Do NOT serialize re.Pattern objects directly — they are not JSON-safe.
+    specialized_conditions: MappingProxyType[str, SpecializedConditionValue] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -92,6 +145,19 @@ class PolicyEvaluationResult:
     policy_name: str
     policy_version: str
     matched_count: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.decision, PolicyDecision):
+            raise PolicyValidationError(
+                f"PolicyEvaluationResult.decision must be a PolicyDecision, "
+                f"got {type(self.decision).__name__!r}"
+            )
+        expected_level = _DECISION_TO_LEVEL.get(self.decision)
+        if self.level != expected_level:
+            raise PolicyValidationError(
+                f"PolicyEvaluationResult.level {self.level!r} is inconsistent "
+                f"with decision {self.decision!r} (expected {expected_level!r})"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the result to a JSON-compatible dictionary."""
@@ -226,12 +292,15 @@ def _parse_rule(data: Any, level: str, seen_ids: dict[str, str]) -> PolicyRule:
     if not raw_conditions:
         raise PolicyValidationError(f"Rule {rule_id!r}: conditions must not be empty")
 
-    exact_conditions, regex_conditions = _parse_conditions(raw_conditions, rule_id)
+    exact_conditions, regex_conditions, specialized_dict = _parse_conditions(
+        raw_conditions, rule_id
+    )
 
     return PolicyRule(
         id=rule_id,
         conditions=exact_conditions,
         regex_conditions=regex_conditions,
+        specialized_conditions=MappingProxyType(specialized_dict),
         reason=reason,
         description=description,
     )
@@ -239,17 +308,20 @@ def _parse_rule(data: Any, level: str, seen_ids: dict[str, str]) -> PolicyRule:
 
 def _parse_conditions(
     conditions: dict[Any, Any], rule_id: str
-) -> tuple[PolicyConditions, dict[str, re.Pattern[str]]]:
-    """Split and validate a conditions dict into exact and regex parts."""
+) -> tuple[PolicyConditions, dict[str, re.Pattern[str]], dict[str, SpecializedConditionValue]]:
+    """Split and validate a conditions dict into exact, regex, and specialized parts."""
     exact: PolicyConditions = {}
     regex: dict[str, re.Pattern[str]] = {}
+    specialized: dict[str, SpecializedConditionValue] = {}
     for raw_key, value in conditions.items():
         key = str(raw_key)
         if not _is_supported_condition_key(key):
             raise PolicyValidationError(
                 f"Rule {rule_id!r}: unsupported condition field {key!r}"
             )
-        if key.endswith("_regex"):
+        if key in SPECIALIZED_CONDITION_KEYS:
+            _SPECIALIZED_CONDITION_PARSERS[key](key, value, rule_id, specialized)
+        elif key.endswith("_regex"):
             _validate_and_compile_regex(key, value, rule_id, regex)
         else:
             if isinstance(value, (list, dict)):
@@ -262,7 +334,7 @@ def _parse_conditions(
             f"Rule {rule_id!r}: exceeds maximum of {MAX_REGEX_CONDITIONS_PER_RULE} "
             f"regex conditions per rule"
         )
-    return exact, regex
+    return exact, regex, specialized
 
 
 def _validate_and_compile_regex(
@@ -290,6 +362,231 @@ def _validate_and_compile_regex(
             f"maximum group count of {MAX_REGEX_GROUPS}"
         )
     dest[key] = compiled
+
+
+def _parse_payload_contains_regex(
+    key: str,
+    value: Any,
+    rule_id: str,
+    dest: dict[str, SpecializedConditionValue],
+) -> None:
+    """Validate and compile the payload_contains_regex pattern into dest."""
+    tmp: dict[str, re.Pattern[str]] = {}
+    _validate_and_compile_regex(key, value, rule_id, tmp)
+    dest[key] = tmp[key]
+
+
+def _parse_row_count(
+    key: str,
+    value: Any,
+    rule_id: str,
+    dest: dict[str, SpecializedConditionValue],
+) -> None:
+    """Validate and parse a row_count condition into dest."""
+    if not isinstance(value, dict):
+        raise PolicyValidationError(
+            f"Rule {rule_id!r}: condition {key!r} must be a mapping with one operator key"
+        )
+    if len(value) != 1:
+        raise PolicyValidationError(
+            f"Rule {rule_id!r}: condition {key!r} must have exactly one operator key, "
+            f"got {len(value)}"
+        )
+    op_key = next(iter(value))
+    if op_key not in ROW_COUNT_OPERATORS:
+        raise PolicyValidationError(
+            f"Rule {rule_id!r}: condition {key!r} has unsupported operator {op_key!r}; "
+            f"supported: {sorted(ROW_COUNT_OPERATORS)}"
+        )
+    threshold = value[op_key]
+    if not isinstance(threshold, (int, float)) or isinstance(threshold, bool):
+        raise PolicyValidationError(
+            f"Rule {rule_id!r}: condition {key!r} threshold value must be a number, "
+            f"got {type(threshold).__name__!r}"
+        )
+    dest[key] = RowCountCondition(op=op_key, value=threshold)
+
+
+def _parse_pii_columns(
+    key: str,
+    value: Any,
+    rule_id: str,
+    dest: dict[str, SpecializedConditionValue],
+) -> None:
+    """Validate and parse a pii_columns condition into dest."""
+    if not isinstance(value, dict):
+        raise PolicyValidationError(
+            f"Rule {rule_id!r}: condition {key!r} must be a mapping"
+        )
+    unknown_modes = sorted(set(str(k) for k in value) - PII_COLUMN_MODES)
+    if unknown_modes:
+        raise PolicyValidationError(
+            f"Rule {rule_id!r}: condition {key!r} has unknown mode(s): "
+            f"{', '.join(unknown_modes)}; supported: {sorted(PII_COLUMN_MODES)}"
+        )
+    if len(value) != 1:
+        raise PolicyValidationError(
+            f"Rule {rule_id!r}: condition {key!r} must have exactly one mode key, "
+            f"got {len(value)}"
+        )
+    mode = next(iter(value))
+    target_list = value[mode]
+    if not isinstance(target_list, list):
+        raise PolicyValidationError(
+            f"Rule {rule_id!r}: condition {key!r} mode {mode!r} value must be a list"
+        )
+    if not target_list:
+        raise PolicyValidationError(
+            f"Rule {rule_id!r}: condition {key!r} mode {mode!r} list must not be empty"
+        )
+    for i, item in enumerate(target_list):
+        if not isinstance(item, str):
+            raise PolicyValidationError(
+                f"Rule {rule_id!r}: condition {key!r} mode {mode!r} list item {i} "
+                f"must be a string"
+            )
+    dest[key] = PiiColumnsCondition(
+        mode=mode,
+        values=frozenset(item.lower() for item in target_list),
+    )
+
+
+def _scan_payload_for_regex(
+    value: Any,
+    pattern: re.Pattern[str],
+    depth: int,
+    state: ScanState,
+) -> bool:
+    """Recursively scan all string values in a payload structure for a regex match."""
+    state.nodes_scanned += 1
+    if state.nodes_scanned > MAX_PAYLOAD_SCAN_NODES:
+        return False
+    if depth >= MAX_PAYLOAD_PATH_DEPTH:
+        return False
+    if isinstance(value, str):
+        return _apply_regex(pattern, value)
+    if isinstance(value, dict):
+        return any(
+            _scan_payload_for_regex(v, pattern, depth + 1, state)
+            for v in value.values()
+        )
+    if isinstance(value, list):
+        return any(
+            _scan_payload_for_regex(item, pattern, depth + 1, state)
+            for item in value
+        )
+    # int, float, bool, None — skip
+    return False
+
+
+def _eval_payload_contains_regex(
+    payload: dict[str, Any], pattern: re.Pattern[str]
+) -> bool:
+    """Evaluate a payload_contains_regex condition against a payload."""
+    state = ScanState()
+    return _scan_payload_for_regex(payload, pattern, depth=0, state=state)
+
+
+def _cmp_gt(a: float, b: float) -> bool:
+    return a > b
+
+
+def _cmp_gte(a: float, b: float) -> bool:
+    return a >= b
+
+
+def _cmp_lt(a: float, b: float) -> bool:
+    return a < b
+
+
+def _cmp_lte(a: float, b: float) -> bool:
+    return a <= b
+
+
+def _cmp_eq(a: float, b: float) -> bool:
+    return a == b
+
+
+def _eval_row_count(
+    payload: dict[str, Any], spec: RowCountCondition
+) -> bool:
+    """Evaluate a row_count condition against a payload."""
+    raw = payload.get("row_count", _MISSING)
+    if raw is _MISSING:
+        return False
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        return False
+    return _ROW_COUNT_COMPARATORS[spec.op](raw, spec.value)
+
+
+def _eval_pii_columns(
+    payload: dict[str, Any], spec: PiiColumnsCondition
+) -> bool:
+    """Evaluate a pii_columns condition against a payload."""
+    raw_columns = payload.get("columns", _MISSING)
+    if raw_columns is _MISSING or not isinstance(raw_columns, list):
+        return False
+    # Non-string items silently skipped — graceful non-match per spec
+    lowered = frozenset(item.lower() for item in raw_columns if isinstance(item, str))
+    if spec.mode == "contains_any":
+        return bool(lowered & spec.values)
+    return spec.values <= lowered  # contains_all: frozenset subset check
+
+
+def _apply_payload_contains_regex(
+    action: Action, spec: SpecializedConditionValue
+) -> bool:
+    """Adapter: evaluate payload_contains_regex against an action."""
+    return _eval_payload_contains_regex(action.payload, spec)  # type: ignore[arg-type]
+
+
+def _apply_row_count(
+    action: Action, spec: SpecializedConditionValue
+) -> bool:
+    """Adapter: evaluate row_count against an action."""
+    return _eval_row_count(action.payload, spec)  # type: ignore[arg-type]
+
+
+def _apply_pii_columns(
+    action: Action, spec: SpecializedConditionValue
+) -> bool:
+    """Adapter: evaluate pii_columns against an action."""
+    return _eval_pii_columns(action.payload, spec)  # type: ignore[arg-type]
+
+
+# --- Specialized condition registries ---
+
+_ROW_COUNT_COMPARATORS: MappingProxyType[str, Callable[[float, float], bool]] = MappingProxyType(
+    {
+        "gt":  _cmp_gt,
+        "gte": _cmp_gte,
+        "lt":  _cmp_lt,
+        "lte": _cmp_lte,
+        "eq":  _cmp_eq,
+    }
+)
+
+_SPECIALIZED_CONDITION_PARSERS: MappingProxyType[
+    str,
+    Callable[[str, Any, str, dict[str, SpecializedConditionValue]], None],
+] = MappingProxyType(
+    {
+        "payload_contains_regex": _parse_payload_contains_regex,
+        "row_count": _parse_row_count,
+        "pii_columns": _parse_pii_columns,
+    }
+)
+
+_SPECIALIZED_CONDITION_EVALUATORS: MappingProxyType[
+    str,
+    Callable[[Action, SpecializedConditionValue], bool],
+] = MappingProxyType(
+    {
+        "payload_contains_regex": _apply_payload_contains_regex,
+        "row_count": _apply_row_count,
+        "pii_columns": _apply_pii_columns,
+    }
+)
 
 
 def _is_valid_payload_path(path: str) -> bool:
@@ -326,7 +623,11 @@ def _is_supported_regex_condition_key(key: str) -> bool:
 
 
 def _is_supported_condition_key(key: str) -> bool:
-    """Return True if key is a valid condition field (exact or regex)."""
+    """Return True if key is a valid condition field (exact, regex, or specialized)."""
+    # Check specialized first: payload_contains_regex ends with _regex but is NOT a
+    # traditional regex condition — the ordering here is critical.
+    if key in SPECIALIZED_CONDITION_KEYS:
+        return True
     if key.endswith("_regex"):
         return _is_supported_regex_condition_key(key)
     return _is_supported_exact_condition_key(key)
@@ -341,9 +642,9 @@ def _apply_regex(pattern: re.Pattern[str], value: str) -> bool:
 
 def _validate_non_empty_string(field_name: str, value: Any) -> str:
     """Validate and return a non-empty stripped string, raising PolicyValidationError if invalid."""
-    if not isinstance(value, (str, int, float)):
+    if not isinstance(value, str):
         raise PolicyValidationError(f"{field_name} must be a string")
-    stripped = str(value).strip()
+    stripped = value.strip()
     if not stripped:
         raise PolicyValidationError(f"{field_name} must be a non-empty string")
     return stripped
@@ -370,7 +671,7 @@ def _values_equal(actual: Any, expected: Any) -> bool:
 
 
 def _matches_rule(action: Action, rule: PolicyRule) -> bool:
-    """Return True if all rule conditions (exact and regex) match the action."""
+    """Return True if all rule conditions (exact, regex, and specialized) match the action."""
     for key, expected in rule.conditions.items():
         if key in SUPPORTED_DIRECT_CONDITION_FIELDS:
             if not _values_equal(getattr(action, key), expected):
@@ -391,5 +692,8 @@ def _matches_rule(action: Action, rule: PolicyRule) -> bool:
                 return False
             actual_str = str(raw)
         if not _apply_regex(pattern, actual_str):
+            return False
+    for key, spec in rule.specialized_conditions.items():
+        if not _SPECIALIZED_CONDITION_EVALUATORS[key](action, spec):
             return False
     return True

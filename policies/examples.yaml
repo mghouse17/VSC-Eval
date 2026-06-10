@@ -1,5 +1,5 @@
 schema_version: "1.0"
-policy_version: "2026.05.20"
+policy_version: "2026.06.09"
 name: "examples-policy"
 source: "voscus-examples"
 
@@ -12,6 +12,12 @@ hard_blocks:
       payload.raw_action: "force_push"
       payload.branch: "main"
     reason: "Force-pushing to main bypasses history and cannot be undone without manual intervention."
+
+  - id: "block-credential-in-payload"
+    description: "Block any action whose payload contains an AWS access key prefix or known secret token."
+    conditions:
+      payload_contains_regex: "(AKIA[0-9A-Z]{16}|SECRET_KEY|DB_PASSWORD)"
+    reason: "Payloads containing credential patterns indicate a misconfigured or compromised connector. Block immediately."
 
 require_approval:
   - id: "approval-cloud-iam-change"
@@ -27,6 +33,14 @@ require_approval:
       action_type: "code_write"
       target_resource_regex: "^repo:infra/[a-z0-9-_]+$"
     reason: "Infrastructure repositories require approval before any code change is merged."
+
+  - id: "approval-large-data-mutate"
+    description: "Require approval when a data mutation affects more than 10,000 rows."
+    conditions:
+      action_type: "data_mutate"
+      row_count:
+        gt: 10000
+    reason: "Bulk mutations exceeding 10,000 rows carry elevated risk and require human sign-off."
 
 warn:
   - id: "warn-banking-data-access"
@@ -48,3 +62,26 @@ warn:
       action_type: "governance_decision"
       payload.loan.status: "pending_approval"
     reason: "Loan approvals with pending status must be logged for compliance review."
+
+  - id: "warn-pii-column-access"
+    description: "Warn when a data access query targets known PII columns."
+    conditions:
+      action_type: "data_access"
+      pii_columns:
+        contains_any:
+          - email
+          - ssn
+          - phone_number
+          - date_of_birth
+          - national_id
+    reason: "Queries against PII columns must appear in the audit log for compliance review."
+
+  - id: "warn-full-pii-export"
+    description: "Warn when all core PII identifiers are present together, suggesting a full identity export."
+    conditions:
+      action_type: "data_access"
+      pii_columns:
+        contains_all:
+          - email
+          - ssn
+    reason: "Combined access to email and SSN columns may indicate an identity export and requires heightened visibility."

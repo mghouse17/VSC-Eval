@@ -2,7 +2,7 @@
 
 from flask import Blueprint, jsonify
 
-from src.voscus.engine.action_schema import SCHEMA_VERSION
+from voscus.engine.action_schema import SCHEMA_VERSION
 
 health_blueprint = Blueprint("health", __name__)
 

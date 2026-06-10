@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Any, Self
 from uuid import UUID, uuid4
 
-from src.voscus.engine.types import (
+from voscus.engine.types import (
     ACTION_FIELDS,
     ALLOWED_ACTION_TYPES,
     ALLOWED_EXECUTION_SCOPES,

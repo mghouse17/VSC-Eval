@@ -1,0 +1,227 @@
+# Decision Engine
+
+The Voscus Core decision engine combines the outputs of the policy engine and risk scoring engine into a single deterministic final decision. It does not evaluate policies, compute risk scores, or inspect action payloads — those are the responsibilities of their respective engines.
+
+No LLM. No network calls. Every decision is reproducible given the same inputs.
+
+---
+
+## Purpose
+
+Policy evaluation produces a categorical gate (BLOCK/ESCALATE/WARN/ALLOW). Risk scoring produces a continuous numeric signal (0.0–1.0). The decision engine merges these two signals into a single `FinalDecision` with a human-readable explanation, a reference to which risk threshold fired (if any), and the full context needed to drive audit, escalation, and UI display.
+
+---
+
+## Decision Priority
+
+The engine applies rules in strict priority order. The first matching condition wins.
+
+| Priority | Condition | `FinalDecision` | `risk_threshold_triggered` |
+|---|---|---|---|
+| 1 | Policy decision is `BLOCK` | `BLOCK` | `None` |
+| 2 | Policy decision is `ESCALATE` | `REQUIRE_APPROVAL` | `None` |
+| 3 | `overall_risk > 0.85` | `REQUIRE_APPROVAL` | `"gt_0.85"` |
+| 4 | `overall_risk > 0.50` | `WARN` | `"gt_0.50"` |
+| 5 | Policy decision is `WARN` | `WARN` | `None` |
+| 6 | Otherwise | `ALLOW` | `None` |
+
+Key invariants:
+- A policy `BLOCK` or `ESCALATE` always takes priority over risk score, regardless of how low or high the score is.
+- `overall_risk == 0.85` is **not** `> 0.85` — it falls through to the WARN branch.
+- `overall_risk == 0.50` is **not** `> 0.50` — it falls through to ALLOW (unless policy is WARN).
+
+---
+
+## `FinalDecision` Enum
+
+`FinalDecision` is the engine's output. It is **distinct from `PolicyDecision`** — policy decisions are inputs to `make_decision`; final decisions are outputs.
+
+| Value | Meaning |
+|---|---|
+| `ALLOW` | Action may proceed without intervention |
+| `WARN` | Action may proceed but should be logged and surfaced to operators |
+| `REQUIRE_APPROVAL` | Action is blocked pending explicit human approval |
+| `BLOCK` | Action is unconditionally rejected |
+
+`PolicyDecision.ESCALATE` maps to `FinalDecision.REQUIRE_APPROVAL`. The rename reflects the difference between a policy author's intent ("escalate this to a human") and the engine's verdict ("this requires approval").
+
+---
+
+## `BlastRadius` Dataclass
+
+Describes the scope and potential impact of an action if it were executed.
+
+```python
+@dataclass(frozen=True, kw_only=True)
+class BlastRadius:
+    affected_systems: list[str]        # non-empty strings required
+    affected_resources: list[str]      # non-empty strings required
+    scope: str                         # non-empty string required
+    reversible: bool                   # must be bool, not int
+    estimated_users_affected: int | None = None  # int >= 0, or None; bool is rejected
+```
+
+### Validation
+
+| Field | Rules |
+|---|---|
+| `affected_systems` | Must be a `list`; every item must be a non-empty `str` |
+| `affected_resources` | Must be a `list`; every item must be a non-empty `str` |
+| `scope` | Non-empty `str` (whitespace-only is rejected) |
+| `reversible` | Must be `bool` exactly — `1`/`0` and other int values are rejected |
+| `estimated_users_affected` | `int >= 0` or `None`; `bool` values (`True`/`False`) are rejected |
+
+Raises `DecisionEngineError` (a `ValueError` subclass) for any violation.
+
+### Serialization
+
+```python
+br = BlastRadius(
+    affected_systems=["github"],
+    affected_resources=["repo:org/project"],
+    scope="repository",
+    reversible=True,
+    estimated_users_affected=500,
+)
+d = br.to_dict()          # JSON-safe dict
+br2 = BlastRadius.from_dict(d)   # round-trips exactly
+assert br == br2
+```
+
+---
+
+## `DecisionResult` Dataclass
+
+The output of `make_decision`. Fully immutable and serializable.
+
+```python
+@dataclass(frozen=True, kw_only=True)
+class DecisionResult:
+    decision: FinalDecision             # final verdict
+    triggered_rules: list[str]          # matched policy rule IDs
+    risk_scores: RiskScore              # input risk score (reference)
+    blast_radius: BlastRadius           # input blast radius (reference)
+    explanation: str                    # human-readable explanation
+    policy_decision: PolicyDecision     # raw policy verdict (input)
+    risk_threshold_triggered: str | None  # None, "gt_0.85", or "gt_0.50"
+```
+
+### Validation
+
+`DecisionResult.__post_init__` enforces:
+- `decision` is a `FinalDecision` instance
+- `triggered_rules` is a `list` of `str`
+- `risk_scores` is a `RiskScore` instance
+- `blast_radius` is a `BlastRadius` instance
+- `explanation` is a non-empty `str`
+- `policy_decision` is a `PolicyDecision` instance
+- `risk_threshold_triggered` is one of `{None, "gt_0.85", "gt_0.50"}`
+
+### Serialization
+
+```python
+result.to_dict()   # JSON-safe dict (enums serialized as their .value strings)
+result.to_json()   # JSON string
+```
+
+---
+
+## `make_decision` Function
+
+```python
+def make_decision(
+    action: Action,
+    policy_result: PolicyEvaluationResult,
+    risk_score: RiskScore,
+    blast_radius: BlastRadius,
+) -> DecisionResult:
+```
+
+**Inputs:**
+- `action` — the proposed agent action (used for type validation only; not inspected)
+- `policy_result` — output of `evaluate_policy`
+- `risk_score` — output of the risk scoring engine
+- `blast_radius` — caller-provided impact descriptor
+
+**Output:** A `DecisionResult` with decision, triggered rules, explanation, and full context.
+
+**Raises:** `DecisionEngineError` if any argument is not of the expected type.
+
+**Does not:** evaluate policies, compute risk, inspect payloads, or make network calls.
+
+---
+
+## Explanation Strings
+
+`make_decision` produces a deterministic `explanation` string for every outcome.
+
+| Outcome | Explanation format |
+|---|---|
+| `BLOCK` | `"Blocked by policy: {rule_id_1}, {rule_id_2}"` |
+| `REQUIRE_APPROVAL` via policy | `"Requires approval due to policy: {rule_id}"` |
+| `REQUIRE_APPROVAL` via risk | `"Requires approval because overall risk {score:.3f} exceeds 0.85"` |
+| `WARN` via risk | `"Warning because overall risk {score:.3f} exceeds 0.50"` |
+| `WARN` via policy | `"Warning due to policy: {rule_id}"` |
+| `ALLOW` | `"Allowed because no blocking policy matched and overall risk is within threshold"` |
+
+Risk scores in explanation strings are always formatted to **3 decimal places** (e.g., `0.900`, `0.512`).
+
+---
+
+## Usage Example
+
+```python
+from voscus.engine import (
+    evaluate_policy, load_policy_file,
+    RiskScore, DEFAULT_RISK_WEIGHTS,
+    BlastRadius, make_decision,
+)
+
+# 1. Evaluate policy
+policy_set = load_policy_file("policies/examples.yaml")
+policy_result = evaluate_policy(action, policy_set)
+
+# 2. Build risk score (caller provides domain-specific values)
+risk_score = RiskScore(
+    security_risk=0.8,
+    operational_risk=0.6,
+    compliance_risk=0.4,
+    financial_risk=0.2,
+    weights=DEFAULT_RISK_WEIGHTS,
+)
+
+# 3. Describe blast radius
+blast_radius = BlastRadius(
+    affected_systems=["github", "ci"],
+    affected_resources=["repo:org/infra"],
+    scope="repository",
+    reversible=False,
+    estimated_users_affected=None,
+)
+
+# 4. Make final decision
+result = make_decision(action, policy_result, risk_score, blast_radius)
+print(result.decision)          # FinalDecision.REQUIRE_APPROVAL
+print(result.explanation)       # "Requires approval because overall risk 0.590 exceeds 0.50"
+print(result.to_json())         # full JSON
+```
+
+---
+
+## Bounds and Validation Reference
+
+| Field / Constraint | Valid values | Error raised |
+|---|---|---|
+| `BlastRadius.reversible` | `True` or `False` only | `DecisionEngineError` |
+| `BlastRadius.estimated_users_affected` | `int >= 0` or `None`; `bool` rejected | `DecisionEngineError` |
+| `DecisionResult.risk_threshold_triggered` | `None`, `"gt_0.85"`, `"gt_0.50"` | `DecisionEngineError` |
+| `make_decision` arguments | All four must be correct types | `DecisionEngineError` |
+| `overall_risk` thresholds | Strictly greater than (`>`), not `>=` | — |
+
+---
+
+## Extension Points
+
+- **New risk thresholds** — add new `elif overall_risk > X` branches in `make_decision` and expand `_VALID_RISK_THRESHOLDS` in `decision_engine.py`.
+- **New `FinalDecision` values** — add to the `FinalDecision` enum and update `_build_explanation`.
+- **Blast radius enrichment** — additional fields (e.g., `affected_regions`, `data_classification`) can be added to `BlastRadius` with optional defaults.

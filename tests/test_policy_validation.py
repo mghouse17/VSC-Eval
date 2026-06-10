@@ -4,13 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from src.voscus.engine.action_schema import (
+from voscus.engine.action_schema import (
     Action,
     ActionContext,
     ActionPermissions,
     ActionReversibility,
 )
-from src.voscus.engine.policy_engine import (
+from voscus.engine.policy_engine import (
     MAX_REGEX_CONDITIONS_PER_RULE,
     MAX_REGEX_GROUPS,
     MAX_REGEX_PATTERN_LENGTH,
@@ -22,7 +22,7 @@ from src.voscus.engine.policy_engine import (
     load_policy_file,
     load_policy_yaml,
 )
-from src.voscus.engine.types import PolicyDecision
+from voscus.engine.types import PolicyDecision
 
 EXAMPLES_POLICY_PATH = Path("policies/examples.yaml")
 

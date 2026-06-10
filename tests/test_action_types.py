@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.voscus.engine.action_schema import (
+from voscus.engine.action_schema import (
     ALLOWED_ACTION_TYPES,
     ALLOWED_EXECUTION_SCOPES,
     Action,
@@ -17,7 +17,7 @@ from src.voscus.engine.action_schema import (
     normalize_action_type,
     normalize_execution_scope,
 )
-from src.voscus.engine.domain_mappings import map_domain_action_to_action_type
+from voscus.engine.domain_mappings import map_domain_action_to_action_type
 
 
 def _make_action(**overrides):

@@ -1,7 +1,7 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--strict-markers --strict-config -p no:cacheprovider"
-pythonpath = [".", "src"]
+pythonpath = ["src"]
 
 [tool.coverage.run]
 branch = true
@@ -16,7 +16,7 @@ fail_under = 80
 fail-under = 10.0
 ignore = [".venv", "venv"]
 persistent = false
-source-roots = [".", "src"]
+source-roots = ["src"]
 init-hook = "import sys; sys.path.insert(0, 'src')"
 
 [tool.pylint.messages_control]

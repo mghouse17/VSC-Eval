@@ -1,6 +1,6 @@
 """Execution governance engine package."""
 
-from src.voscus.engine.action_schema import (
+from voscus.engine.action_schema import (
     Action,
     ActionContext,
     ActionPermissions,
@@ -12,8 +12,8 @@ from src.voscus.engine.action_schema import (
     normalize_execution_scope,
     validate_action_dict,
 )
-from src.voscus.engine.domain_mappings import map_domain_action_to_action_type
-from src.voscus.engine.types import (
+from voscus.engine.domain_mappings import map_domain_action_to_action_type
+from voscus.engine.types import (
     ACTION_FIELDS,
     ALLOWED_ACTION_TYPES,
     ALLOWED_EXECUTION_SCOPES,
@@ -25,6 +25,7 @@ from src.voscus.engine.types import (
     ActionType,
     ActionValidationError,
     ExecutionScope,
+    FinalDecision,
     PolicyDecision,
     ReversibilityDifficulty,
 )
@@ -39,6 +40,18 @@ from voscus.engine.policy_engine import (
     load_policy_file,
     load_policy_yaml,
 )
+from voscus.engine.risk_score import (
+    DEFAULT_RISK_WEIGHTS,
+    RiskScore,
+    RiskScoreValidationError,
+    RiskWeights,
+)
+from voscus.engine.decision_engine import (
+    BlastRadius,
+    DecisionEngineError,
+    DecisionResult,
+    make_decision,
+)
 
 __all__ = [
     "ACTION_FIELDS",
@@ -46,6 +59,7 @@ __all__ = [
     "ALLOWED_EXECUTION_SCOPES",
     "ALLOWED_REVERSIBILITY_DIFFICULTIES",
     "CONTEXT_FIELDS",
+    "DEFAULT_RISK_WEIGHTS",
     "NORMALIZABLE_ACTION_FIELDS",
     "PERMISSIONS_FIELDS",
     "POLICY_LEVEL_PRIORITY",
@@ -58,18 +72,26 @@ __all__ = [
     "ActionReversibility",
     "ActionType",
     "ActionValidationError",
+    "BlastRadius",
+    "DecisionEngineError",
+    "DecisionResult",
     "ExecutionScope",
+    "FinalDecision",
     "PolicyDecision",
     "PolicyEvaluationResult",
     "PolicyRule",
     "PolicySet",
     "PolicyValidationError",
     "ReversibilityDifficulty",
+    "RiskScore",
+    "RiskScoreValidationError",
+    "RiskWeights",
     "evaluate_policy",
     "is_valid_action_type",
     "is_valid_execution_scope",
     "load_policy_file",
     "load_policy_yaml",
+    "make_decision",
     "map_domain_action_to_action_type",
     "normalize_action_type",
     "normalize_execution_scope",
