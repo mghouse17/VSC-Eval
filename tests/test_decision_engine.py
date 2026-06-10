@@ -514,11 +514,20 @@ def test_allow_policy_plus_medium_risk_is_warn():
 
 
 def test_risk_exactly_0_85_does_not_trigger_approval():
-    # overall_risk == 0.85 is NOT > 0.85, so falls to WARN
+    # overall_risk == 0.85 is NOT > 0.85, so falls to WARN.
+    # Use weights=(1.0, 0, 0, 0) so overall_risk = 0.85 * 1.0 exactly (no FP accumulation).
+    exact_weights = RiskWeights(security=1.0, operational=0.0, compliance=0.0, financial=0.0)
+    exact_score = RiskScore(
+        security_risk=0.85,
+        operational_risk=0.0,
+        compliance_risk=0.0,
+        financial_risk=0.0,
+        weights=exact_weights,
+    )
     result = make_decision(
         _make_action(),
         _make_policy_result(PolicyDecision.ALLOW),
-        _make_risk_score(0.84),
+        exact_score,
         _make_blast_radius(),
     )
 
