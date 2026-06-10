@@ -1,0 +1,436 @@
+"""Software-domain blast-radius calculator for Voscus Core.
+
+Produces a deterministic SoftwareBlastRadius from an Action using heuristics
+derived from payload fields, execution scope, and reversibility metadata.
+No LLMs, ML models, external APIs, database calls, or network access.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+from voscus.engine.action_schema import Action
+from voscus.engine.validation import ensure_mapping, reject_unknown_keys, require_keys
+
+BLAST_RADIUS_VERSION = "1.0"
+
+_ALLOWED_SCOPES = frozenset({"local", "team", "organization", "critical"})
+_ALLOWED_RECOVERY_DIFFICULTIES = frozenset({"trivial", "easy", "hard", "impossible"})
+_ALLOWED_CALCULATION_SOURCES = frozenset({"heuristic"})
+_SOFTWARE_BLAST_RADIUS_FIELDS = frozenset(
+    {
+        "scope",
+        "affected_systems",
+        "affected_users",
+        "is_reversible",
+        "recovery_difficulty",
+        "recovery_time_minutes",
+        "human_summary",
+        "version",
+        "calculation_source",
+    }
+)
+_DIFFICULTY_MAP: dict[str, str] = {
+    "easy": "easy",
+    "medium": "easy",
+    "hard": "hard",
+    "irreversible": "impossible",
+}
+_DEFAULT_RECOVERY_TIMES: dict[str, int] = {
+    "trivial": 5,
+    "easy": 30,
+    "hard": 240,
+    "impossible": 1440,
+}
+MAX_SYSTEMS_IN_SUMMARY = 10
+
+
+class BlastRadiusError(ValueError):
+    """Raised when blast-radius inputs are invalid or a connector payload is malformed."""
+
+
+@dataclass(frozen=True, kw_only=True)
+# pylint: disable=too-many-instance-attributes
+class SoftwareBlastRadius:
+    """Rich software-domain blast-radius estimate produced by calculate_software_blast_radius.
+
+    This is a connector output consumed downstream by the decision engine.
+    It is not a decision object itself.
+
+    version validation: the constructor accepts any non-empty string to support migration scripts
+    that must construct objects for multiple schema versions simultaneously. Strict version
+    enforcement (must equal BLAST_RADIUS_VERSION) happens only during deserialization
+    (from_dict / from_json) where schema compatibility actually matters.
+    """
+
+    scope: str
+    affected_systems: list[str]
+    affected_users: int
+    is_reversible: bool
+    recovery_difficulty: str
+    recovery_time_minutes: int
+    human_summary: str
+    version: str = field(default=BLAST_RADIUS_VERSION)
+    calculation_source: str = field(default="heuristic")
+
+    def __post_init__(self) -> None:  # pylint: disable=too-many-branches
+        if self.scope not in _ALLOWED_SCOPES:
+            allowed = ", ".join(sorted(_ALLOWED_SCOPES))
+            raise BlastRadiusError(
+                f"SoftwareBlastRadius.scope must be one of: {allowed}"
+            )
+
+        if not isinstance(self.affected_systems, list):
+            raise BlastRadiusError("SoftwareBlastRadius.affected_systems must be a list")
+        for i, item in enumerate(self.affected_systems):
+            if not isinstance(item, str) or not item.strip():
+                raise BlastRadiusError(
+                    f"SoftwareBlastRadius.affected_systems[{i}] must be a non-empty string"
+                )
+
+        if isinstance(self.affected_users, bool):
+            raise BlastRadiusError(
+                "SoftwareBlastRadius.affected_users must be an int, got bool"
+            )
+        if not isinstance(self.affected_users, int):
+            raise BlastRadiusError("SoftwareBlastRadius.affected_users must be an int")
+        if self.affected_users < 0:
+            raise BlastRadiusError("SoftwareBlastRadius.affected_users must be >= 0")
+
+        if not isinstance(self.is_reversible, bool):
+            raise BlastRadiusError("SoftwareBlastRadius.is_reversible must be a bool")
+
+        if self.recovery_difficulty not in _ALLOWED_RECOVERY_DIFFICULTIES:
+            allowed = ", ".join(sorted(_ALLOWED_RECOVERY_DIFFICULTIES))
+            raise BlastRadiusError(
+                f"SoftwareBlastRadius.recovery_difficulty must be one of: {allowed}"
+            )
+
+        if isinstance(self.recovery_time_minutes, bool):
+            raise BlastRadiusError(
+                "SoftwareBlastRadius.recovery_time_minutes must be an int, got bool"
+            )
+        if not isinstance(self.recovery_time_minutes, int):
+            raise BlastRadiusError(
+                "SoftwareBlastRadius.recovery_time_minutes must be an int"
+            )
+        if self.recovery_time_minutes < 0:
+            raise BlastRadiusError(
+                "SoftwareBlastRadius.recovery_time_minutes must be >= 0"
+            )
+
+        if not isinstance(self.human_summary, str) or not self.human_summary.strip():
+            raise BlastRadiusError(
+                "SoftwareBlastRadius.human_summary must be a non-empty string"
+            )
+
+        if not isinstance(self.version, str) or not self.version.strip():
+            raise BlastRadiusError("SoftwareBlastRadius.version must be a non-empty string")
+
+        if self.calculation_source not in _ALLOWED_CALCULATION_SOURCES:
+            allowed = ", ".join(sorted(_ALLOWED_CALCULATION_SOURCES))
+            raise BlastRadiusError(
+                f"SoftwareBlastRadius.calculation_source must be one of: {allowed}"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-compatible dictionary representation."""
+        return {
+            "scope": self.scope,
+            "affected_systems": list(self.affected_systems),
+            "affected_users": self.affected_users,
+            "is_reversible": self.is_reversible,
+            "recovery_difficulty": self.recovery_difficulty,
+            "recovery_time_minutes": self.recovery_time_minutes,
+            "human_summary": self.human_summary,
+            "version": self.version,
+            "calculation_source": self.calculation_source,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SoftwareBlastRadius:
+        """Construct a SoftwareBlastRadius from a plain dictionary.
+
+        Raises BlastRadiusError if the version in data does not match BLAST_RADIUS_VERSION.
+        This is stricter than the constructor because deserialization must guarantee
+        schema compatibility — migrating old schemas requires an explicit upgrade path.
+        """
+        ensure_mapping("SoftwareBlastRadius", data, BlastRadiusError)
+        if "version" in data and data["version"] != BLAST_RADIUS_VERSION:
+            raise BlastRadiusError(
+                f"Unsupported SoftwareBlastRadius version {data['version']!r}; "
+                f"expected {BLAST_RADIUS_VERSION!r}"
+            )
+        require_keys(
+            data,
+            (
+                "scope",
+                "affected_systems",
+                "affected_users",
+                "is_reversible",
+                "recovery_difficulty",
+                "recovery_time_minutes",
+                "human_summary",
+            ),
+            "SoftwareBlastRadius",
+            BlastRadiusError,
+        )
+        reject_unknown_keys(
+            data, _SOFTWARE_BLAST_RADIUS_FIELDS, "SoftwareBlastRadius", BlastRadiusError
+        )
+        return cls(
+            scope=data["scope"],
+            affected_systems=data["affected_systems"],
+            affected_users=data["affected_users"],
+            is_reversible=data["is_reversible"],
+            recovery_difficulty=data["recovery_difficulty"],
+            recovery_time_minutes=data["recovery_time_minutes"],
+            human_summary=data["human_summary"],
+            version=data.get("version", BLAST_RADIUS_VERSION),
+            calculation_source=data.get("calculation_source", "heuristic"),
+        )
+
+    def to_json(self) -> str:
+        """Serialize to a JSON string. Output is deterministic across calls."""
+        return json.dumps(self.to_dict())
+
+    @classmethod
+    def from_json(cls, json_str: str) -> SoftwareBlastRadius:
+        """Deserialize from a JSON string."""
+        return cls.from_dict(json.loads(json_str))
+
+
+def _infer_affected_systems(action: Action, payload: dict[str, Any]) -> list[str]:  # pylint: disable=too-many-branches
+    """Infer affected systems from payload fields using deterministic heuristics.
+
+    Priority order (exclusive — first non-empty result wins):
+      1. payload["services"] if present → filter to valid strings → use if non-empty
+      2. files_changed + target_files path inference
+      3. action.target_system fallback
+
+    Malformed payload (wrong type for services/files_changed/target_files) raises
+    BlastRadiusError immediately — connector bugs must not be silently suppressed.
+
+    Output is sorted and deduplicated for deterministic results across runs.
+    Alphabetical ordering is preferred over insertion order to prevent flaky tests.
+    """
+    services_raw = payload.get("services")
+    files_changed_raw = payload.get("files_changed")
+    target_files_raw = payload.get("target_files")
+
+    if services_raw is not None and not isinstance(services_raw, list):
+        raise BlastRadiusError(
+            f"payload.services must be a list, got {type(services_raw).__name__!r}"
+        )
+    if files_changed_raw is not None and not isinstance(files_changed_raw, list):
+        raise BlastRadiusError(
+            f"payload.files_changed must be a list, got {type(files_changed_raw).__name__!r}"
+        )
+    if target_files_raw is not None and not isinstance(target_files_raw, list):
+        raise BlastRadiusError(
+            f"payload.target_files must be a list, got {type(target_files_raw).__name__!r}"
+        )
+
+    if services_raw is not None:
+        filtered = [s for s in services_raw if isinstance(s, str) and s.strip()]
+        if filtered:
+            return sorted(set(filtered))
+
+    all_files: list[Any] = list(files_changed_raw or []) + list(target_files_raw or [])
+    inferred: set[str] = set()
+    for path in all_files:
+        if not isinstance(path, str):
+            continue
+        if path.startswith("services/"):
+            parts = path.split("/")
+            if len(parts) >= 2 and parts[1]:
+                inferred.add(parts[1])
+        elif path.startswith("apps/"):
+            parts = path.split("/")
+            if len(parts) >= 2 and parts[1]:
+                inferred.add(parts[1])
+        elif path.startswith("infra/"):
+            inferred.add("infra")
+        elif path.startswith(".github/workflows/"):
+            inferred.add("ci")
+
+    if inferred:
+        return sorted(inferred)
+
+    return [action.target_system]
+
+
+def _calculate_scope(
+    action: Action, systems: list[str], payload: dict[str, Any]
+) -> str:
+    """Classify scope using deterministic rules. First matching condition wins."""
+    execution_scope = action.execution_scope
+
+    is_critical = (
+        execution_scope == "global"
+        or payload.get("critical") is True
+        or (
+            "infra" in systems
+            and execution_scope in {"production", "organization", "global"}
+        )
+    )
+    if is_critical:
+        return "critical"
+
+    is_organization = execution_scope in {"organization", "production"} or len(systems) > 5
+    if is_organization:
+        return "organization"
+
+    is_team = (2 <= len(systems) <= 5) or execution_scope == "repository"
+    if is_team:
+        return "team"
+
+    return "local"
+
+
+def _calculate_recovery_difficulty(
+    is_reversible: bool, action_difficulty: str, scope: str
+) -> str:
+    """Map action reversibility to a recovery difficulty label.
+
+    Precedence (applied in order):
+      1. Map action_difficulty via _DIFFICULTY_MAP
+      2. not is_reversible  → "impossible"  (hard override; local + irreversible stays impossible)
+      3. local + reversible → "trivial"
+    """
+    difficulty = _DIFFICULTY_MAP.get(action_difficulty, "easy")
+
+    if not is_reversible:
+        return "impossible"
+
+    if scope == "local":
+        return "trivial"
+
+    return difficulty
+
+
+def _calculate_recovery_time(difficulty: str, payload: dict[str, Any]) -> int:
+    """Return recovery time in minutes from payload or default estimates."""
+    raw = payload.get("recovery_time_minutes")
+    if raw is not None:
+        if isinstance(raw, bool):
+            raise BlastRadiusError(
+                "payload.recovery_time_minutes must be an int, got bool"
+            )
+        if not isinstance(raw, int):
+            raise BlastRadiusError(
+                f"payload.recovery_time_minutes must be an int, "
+                f"got {type(raw).__name__!r}"
+            )
+        if raw < 0:
+            raise BlastRadiusError(
+                "payload.recovery_time_minutes must be >= 0"
+            )
+        return raw
+    return _DEFAULT_RECOVERY_TIMES[difficulty]
+
+
+def _build_human_summary(  # pylint: disable=too-many-arguments
+    systems: list[str],
+    scope: str,
+    users: int,
+    difficulty: str,
+    minutes: int,
+    is_reversible: bool,
+) -> str:
+    """Build a deterministic human-readable summary.
+
+    Systems list is bounded to MAX_SYSTEMS_IN_SUMMARY (10). When there are more than
+    10 systems the excess is shown as '(+N more)' to keep summaries manageable for
+    large monorepos.
+    """
+    n = len(systems)
+    if n > MAX_SYSTEMS_IN_SUMMARY:
+        displayed = ", ".join(systems[:MAX_SYSTEMS_IN_SUMMARY])
+        extra = n - MAX_SYSTEMS_IN_SUMMARY
+        csv = f"{displayed}, ... (+{extra} more)"
+    else:
+        csv = ", ".join(systems)
+
+    summary = (
+        f"This action affects {n} system(s): {csv}. "
+        f"Scope is {scope}. "
+        f"Estimated affected users: {users}. "
+        f"Recovery is {difficulty} and expected to take {minutes} minutes."
+    )
+    if not is_reversible:
+        summary += " Action is not reversible."
+    return summary
+
+
+def calculate_software_blast_radius(action: Action) -> SoftwareBlastRadius:  # pylint: disable=too-many-branches
+    """Calculate a deterministic software blast-radius estimate for an action.
+
+    Uses heuristics derived from the action's payload, execution_scope, and
+    reversibility metadata. No external calls, ML models, or database access.
+
+    Raises BlastRadiusError if:
+      - action is not an Action instance
+      - payload fields have wrong types (malformed connector payload)
+      - payload numeric fields are out of range or wrong type
+    """
+    if not isinstance(action, Action):
+        raise BlastRadiusError(
+            f"action must be an Action instance, got {type(action).__name__!r}"
+        )
+
+    payload = action.payload
+
+    affected_systems = _infer_affected_systems(action, payload)
+
+    users_raw = payload.get("users_affected")
+    if users_raw is None:
+        affected_users = 0
+    elif isinstance(users_raw, bool):
+        raise BlastRadiusError(
+            "payload.users_affected must be an int, got bool"
+        )
+    elif not isinstance(users_raw, int):
+        raise BlastRadiusError(
+            f"payload.users_affected must be an int, got {type(users_raw).__name__!r}"
+        )
+    elif users_raw < 0:
+        raise BlastRadiusError("payload.users_affected must be >= 0")
+    else:
+        affected_users = users_raw
+
+    scope = _calculate_scope(action, affected_systems, payload)
+
+    payload_reversible = payload.get("is_reversible")
+    if payload_reversible is not None:
+        if not isinstance(payload_reversible, bool):
+            raise BlastRadiusError(
+                f"payload.is_reversible must be a bool, "
+                f"got {type(payload_reversible).__name__!r}"
+            )
+        is_reversible = payload_reversible
+    else:
+        is_reversible = action.reversibility.is_reversible
+
+    recovery_difficulty = _calculate_recovery_difficulty(
+        is_reversible, action.reversibility.difficulty, scope
+    )
+    recovery_time_minutes = _calculate_recovery_time(recovery_difficulty, payload)
+    human_summary = _build_human_summary(
+        affected_systems, scope, affected_users,
+        recovery_difficulty, recovery_time_minutes, is_reversible,
+    )
+
+    return SoftwareBlastRadius(
+        scope=scope,
+        affected_systems=affected_systems,
+        affected_users=affected_users,
+        is_reversible=is_reversible,
+        recovery_difficulty=recovery_difficulty,
+        recovery_time_minutes=recovery_time_minutes,
+        human_summary=human_summary,
+        version=BLAST_RADIUS_VERSION,
+        calculation_source="heuristic",
+    )

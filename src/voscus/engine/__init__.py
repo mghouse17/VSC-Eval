@@ -52,6 +52,12 @@ from voscus.engine.decision_engine import (
     DecisionResult,
     make_decision,
 )
+from voscus.engine.blast_radius import (
+    BLAST_RADIUS_VERSION,
+    BlastRadiusError,
+    SoftwareBlastRadius,
+    calculate_software_blast_radius,
+)
 from voscus.engine.risk_engine import (
     RISK_ENGINE_WEIGHTS,
     RiskEngineError,
@@ -83,7 +89,9 @@ __all__ = [
     "ActionReversibility",
     "ActionType",
     "ActionValidationError",
+    "BLAST_RADIUS_VERSION",
     "BlastRadius",
+    "BlastRadiusError",
     "DecisionEngineError",
     "DecisionResult",
     "ExecutionScope",
@@ -99,11 +107,13 @@ __all__ = [
     "RiskScore",
     "RiskScoreValidationError",
     "RiskWeights",
+    "SoftwareBlastRadius",
     "calculate_compliance_risk",
     "calculate_financial_risk",
     "calculate_operational_risk",
     "calculate_risk_score",
     "calculate_security_risk",
+    "calculate_software_blast_radius",
     "evaluate_policy",
     "evaluate_action",
     "is_valid_action_type",
