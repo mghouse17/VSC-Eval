@@ -20,6 +20,14 @@ flask --app wsgi run --host 0.0.0.0 --port 5000
 
 Open `http://localhost:5000/health`.
 
+For repeatable local test runs on Windows, use the checked-in runner. It creates
+or reuses `.venv`, installs `requirements-dev.txt`, and runs pytest from that
+environment:
+
+```powershell
+.\scripts\test.cmd
+```
+
 ### Docker
 
 ```powershell

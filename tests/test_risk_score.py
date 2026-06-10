@@ -299,6 +299,68 @@ def test_from_dict_recreates_equivalent_object():
     assert abs(recovered.overall_risk - original.overall_risk) < 1e-9
 
 
+def test_risk_weights_from_dict_rejects_non_dict():
+    with pytest.raises(RiskScoreValidationError, match="RiskWeights must be a dictionary"):
+        RiskWeights.from_dict("bad")  # type: ignore[arg-type]
+
+
+def test_risk_weights_from_dict_rejects_missing_key():
+    with pytest.raises(RiskScoreValidationError, match="Missing required RiskWeights field"):
+        RiskWeights.from_dict({"security": 0.25, "operational": 0.25, "compliance": 0.25})
+
+
+def test_risk_weights_from_dict_rejects_unknown_key():
+    data = {"security": 0.25, "operational": 0.25, "compliance": 0.25, "financial": 0.25}
+    data["extra"] = 0.0
+
+    with pytest.raises(RiskScoreValidationError, match="Unknown RiskWeights field"):
+        RiskWeights.from_dict(data)
+
+
+def test_risk_score_from_dict_rejects_non_dict():
+    with pytest.raises(RiskScoreValidationError, match="RiskScore must be a dictionary"):
+        RiskScore.from_dict("bad")  # type: ignore[arg-type]
+
+
+def test_risk_score_from_dict_rejects_missing_key():
+    data = {
+        "security_risk": 0.1,
+        "operational_risk": 0.1,
+        "compliance_risk": 0.1,
+        "financial_risk": 0.1,
+    }
+
+    with pytest.raises(RiskScoreValidationError, match="Missing required RiskScore field"):
+        RiskScore.from_dict(data)
+
+
+def test_risk_score_from_dict_rejects_unknown_key():
+    data = {
+        "security_risk": 0.1,
+        "operational_risk": 0.1,
+        "compliance_risk": 0.1,
+        "financial_risk": 0.1,
+        "weights": DEFAULT_RISK_WEIGHTS.to_dict(),
+        "extra": 0.0,
+    }
+
+    with pytest.raises(RiskScoreValidationError, match="Unknown RiskScore field"):
+        RiskScore.from_dict(data)
+
+
+def test_risk_score_from_dict_rejects_invalid_nested_weights_shape():
+    data = {
+        "security_risk": 0.1,
+        "operational_risk": 0.1,
+        "compliance_risk": 0.1,
+        "financial_risk": 0.1,
+        "weights": [],
+    }
+
+    with pytest.raises(RiskScoreValidationError, match="RiskWeights must be a dictionary"):
+        RiskScore.from_dict(data)
+
+
 def test_from_dict_ignores_tampered_overall_risk():
     d = _make_score().to_dict()
     d["overall_risk"] = 9999.0  # tampered — must be ignored and recomputed

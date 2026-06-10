@@ -134,11 +134,104 @@ A weight of exactly `0.0` is valid — it means the dimension does not contribut
 
 ---
 
-## Current Limitation
+---
 
-**This task defines the data structures only.** `RiskScore` and `RiskWeights` are pure containers with validation and serialization. There is no scoring heuristic yet — no logic that takes an `Action` and produces a `RiskScore`. That is the responsibility of the Risk Scoring Engine, which is the next component.
+## Risk Scoring Engine
 
-The data structures are intentionally decoupled from scoring logic so the schema is stable before heuristics are built on top of it.
+`calculate_risk_score` in `risk_engine.py` computes all four dimension values deterministically from an `Action` and returns a fully-validated `RiskScore`. It uses `RISK_ENGINE_WEIGHTS` (not `DEFAULT_RISK_WEIGHTS`).
+
+```python
+from voscus.engine import calculate_risk_score
+
+score = calculate_risk_score(
+    action,
+    policy_violation=True,
+    services_affected=8,
+    users_affected=200_000,
+)
+print(score.overall_risk)   # weighted sum
+print(score.financial_risk) # available but zero-weighted
+```
+
+### Engine Weights
+
+```python
+RISK_ENGINE_WEIGHTS = RiskWeights(
+    security=0.15,
+    operational=0.80,
+    compliance=0.05,
+    financial=0.00,
+)
+```
+
+Operational risk dominates the overall score. `financial=0.00` means financial risk is **computed and stored** in the `RiskScore` but does not affect `overall_risk` under these weights. It is reserved for future connector enrichment where financial loss data is available.
+
+### Security Risk Signals
+
+`calculate_security_risk(action)` — additive, capped at 1.0.
+
+| Signal | Trigger | Contribution |
+|--------|---------|-------------|
+| `payload["secrets_detected"]` | `is True` (identity) | +0.95 |
+| `payload["ssl_disabled"]` | `is True` | +0.90 |
+| `payload["permission_escalation"]` | `is True` | +0.80 |
+| `action.action_type` | `== "permission_grant"` | +0.80 |
+
+**Only boolean `True` triggers each payload signal.** The string `"true"` and integer `1` do not trigger.
+
+### Operational Risk Signals
+
+`calculate_operational_risk(action, services_affected=0, users_affected=0)` — additive, capped at 1.0.
+
+| Signal | Trigger | Contribution |
+|--------|---------|-------------|
+| Production environment | `context.environment` or `payload["environment"]` (case-insensitive) in `{"production", "prod"}` | +0.30 |
+| Wide blast radius | `services_affected > 5` (exactly 5 does NOT trigger) | +0.30 |
+| Irreversibility | `not action.reversibility.is_reversible` | +0.40 |
+| Large user impact | `users_affected > 100_000` (exactly 100,000 does NOT trigger) | +0.20 |
+
+### Compliance Risk
+
+`calculate_compliance_risk(policy_violation=False)` — binary.
+
+| `policy_violation` | Result |
+|-------------------|--------|
+| `True` | 0.70 |
+| `False` | 0.00 |
+| non-bool | raises `RiskEngineError` |
+
+### Financial Risk
+
+`calculate_financial_risk(action)` — banking-only, capped at 1.0.
+
+| Condition | Result |
+|-----------|--------|
+| `action.target_system.lower() != "banking"` | 0.00 |
+| `"expected_loss"` absent or `None` | 0.00 |
+| valid `expected_loss` | `min(expected_loss / 500_000, 1.0)` |
+| bool / non-numeric / negative `expected_loss` | raises `RiskEngineError` |
+
+Target system match is **case-insensitive** (`"BANKING"`, `"Banking"` all match).
+
+**Financial risk is zero-weighted.** A banking action with `expected_loss=1_000_000` produces `financial_risk=1.0` but this does not change `overall_risk` under `RISK_ENGINE_WEIGHTS`. The raw dimension value is accessible on the `RiskScore` object for downstream use.
+
+### Engine Validation Rules
+
+| Input | Constraint | Error |
+|-------|-----------|-------|
+| `action` (all public calculators) | must be `Action` instance | `RiskEngineError` |
+| `services_affected` | non-bool `int >= 0` | `RiskEngineError` |
+| `users_affected` | non-bool `int >= 0` | `RiskEngineError` |
+| `policy_violation` | must be `bool` — integer `1` rejected | `RiskEngineError` |
+| `payload["expected_loss"]` | non-bool `int \| float >= 0` | `RiskEngineError` |
+
+### Current Limitations
+
+- **Deterministic heuristics only** — no ML, no LLM, no calibration from historical data.
+- **No external enrichment** — signals come only from the Action and caller-supplied counts.
+- **No historical baseline** — risk is computed in isolation; no per-agent or per-target trend.
+- **Financial risk applies to banking only** — `expected_loss` must be supplied by the connector payload; other domains return `financial_risk=0.0`.
+- **Financial risk is zero-weighted** — the financial dimension does not affect `overall_risk` under `RISK_ENGINE_WEIGHTS` until weights are updated.
 
 ---
 

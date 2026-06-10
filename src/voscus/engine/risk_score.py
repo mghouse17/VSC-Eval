@@ -6,6 +6,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from voscus.engine.validation import ensure_mapping, reject_unknown_keys, require_keys
+
 _WEIGHTS_SUM_TOLERANCE = 1e-9
 # Belt-and-suspenders tolerance for computed overall_risk; guards against floating-point drift.
 _OVERALL_RISK_TOLERANCE = 1e-9
@@ -17,6 +19,8 @@ _RISK_DIMENSION_FIELDS: tuple[str, ...] = (
     "compliance_risk",
     "financial_risk",
 )
+_RISK_WEIGHT_KEYS = frozenset(_WEIGHT_FIELDS)
+_RISK_SCORE_KEYS = frozenset(_RISK_DIMENSION_FIELDS + ("weights", "overall_risk"))
 
 
 class RiskScoreValidationError(ValueError):
@@ -67,6 +71,9 @@ class RiskWeights:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RiskWeights:
         """Construct a RiskWeights from a plain dictionary."""
+        ensure_mapping("RiskWeights", data, RiskScoreValidationError)
+        require_keys(data, _WEIGHT_FIELDS, "RiskWeights", RiskScoreValidationError)
+        reject_unknown_keys(data, _RISK_WEIGHT_KEYS, "RiskWeights", RiskScoreValidationError)
         return cls(
             security=data["security"],
             operational=data["operational"],
@@ -139,6 +146,14 @@ class RiskScore:
         overall_risk is recomputed from the dimensions and weights — the value in
         ``data`` (if present) is ignored.
         """
+        ensure_mapping("RiskScore", data, RiskScoreValidationError)
+        require_keys(
+            data,
+            _RISK_DIMENSION_FIELDS + ("weights",),
+            "RiskScore",
+            RiskScoreValidationError,
+        )
+        reject_unknown_keys(data, _RISK_SCORE_KEYS, "RiskScore", RiskScoreValidationError)
         return cls(
             security_risk=data["security_risk"],
             operational_risk=data["operational_risk"],

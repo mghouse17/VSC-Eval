@@ -235,6 +235,38 @@ def test_blast_radius_to_dict_round_trip():
     assert recovered == br
 
 
+def test_blast_radius_from_dict_rejects_non_dict():
+    with pytest.raises(DecisionEngineError, match="BlastRadius must be a dictionary"):
+        BlastRadius.from_dict("bad")  # type: ignore[arg-type]
+
+
+def test_blast_radius_from_dict_rejects_missing_key():
+    data = {
+        "affected_systems": ["github"],
+        "affected_resources": ["repo:org/project"],
+        "scope": "repository",
+    }
+
+    with pytest.raises(DecisionEngineError, match="Missing required BlastRadius field"):
+        BlastRadius.from_dict(data)
+
+
+def test_blast_radius_from_dict_rejects_unknown_key():
+    data = _make_blast_radius().to_dict()
+    data["extra"] = "not allowed"
+
+    with pytest.raises(DecisionEngineError, match="Unknown BlastRadius field"):
+        BlastRadius.from_dict(data)
+
+
+def test_blast_radius_from_dict_rejects_invalid_nested_shape():
+    data = _make_blast_radius().to_dict()
+    data["affected_systems"] = ["github", None]
+
+    with pytest.raises(DecisionEngineError, match="affected_systems"):
+        BlastRadius.from_dict(data)
+
+
 def test_blast_radius_estimated_users_none_serializes():
     d = _make_blast_radius().to_dict()
 

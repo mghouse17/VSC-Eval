@@ -52,6 +52,16 @@ from voscus.engine.decision_engine import (
     DecisionResult,
     make_decision,
 )
+from voscus.engine.risk_engine import (
+    RISK_ENGINE_WEIGHTS,
+    RiskEngineError,
+    calculate_compliance_risk,
+    calculate_financial_risk,
+    calculate_operational_risk,
+    calculate_risk_score,
+    calculate_security_risk,
+)
+from voscus.engine.orchestrator import EvaluationError, evaluate_action
 
 __all__ = [
     "ACTION_FIELDS",
@@ -64,6 +74,7 @@ __all__ = [
     "PERMISSIONS_FIELDS",
     "POLICY_LEVEL_PRIORITY",
     "REVERSIBILITY_FIELDS",
+    "RISK_ENGINE_WEIGHTS",
     "SCHEMA_VERSION",
     "SUPPORTED_DIRECT_CONDITION_FIELDS",
     "Action",
@@ -76,6 +87,7 @@ __all__ = [
     "DecisionEngineError",
     "DecisionResult",
     "ExecutionScope",
+    "EvaluationError",
     "FinalDecision",
     "PolicyDecision",
     "PolicyEvaluationResult",
@@ -83,10 +95,17 @@ __all__ = [
     "PolicySet",
     "PolicyValidationError",
     "ReversibilityDifficulty",
+    "RiskEngineError",
     "RiskScore",
     "RiskScoreValidationError",
     "RiskWeights",
+    "calculate_compliance_risk",
+    "calculate_financial_risk",
+    "calculate_operational_risk",
+    "calculate_risk_score",
+    "calculate_security_risk",
     "evaluate_policy",
+    "evaluate_action",
     "is_valid_action_type",
     "is_valid_execution_scope",
     "load_policy_file",

@@ -15,10 +15,14 @@ from voscus.engine.action_schema import Action
 from voscus.engine.policy_engine import PolicyEvaluationResult
 from voscus.engine.risk_score import RiskScore
 from voscus.engine.types import FinalDecision, PolicyDecision
+from voscus.engine.validation import ensure_mapping, reject_unknown_keys, require_keys
 
 _RISK_THRESHOLD_HIGH: float = 0.85
 _RISK_THRESHOLD_MEDIUM: float = 0.50
 _VALID_RISK_THRESHOLDS: frozenset[str | None] = frozenset({None, "gt_0.85", "gt_0.50"})
+_BLAST_RADIUS_FIELDS = frozenset(
+    {"affected_systems", "affected_resources", "scope", "reversible", "estimated_users_affected"}
+)
 
 
 class DecisionEngineError(ValueError):
@@ -82,6 +86,14 @@ class BlastRadius:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BlastRadius:
         """Construct a BlastRadius from a plain dictionary."""
+        ensure_mapping("BlastRadius", data, DecisionEngineError)
+        require_keys(
+            data,
+            ("affected_systems", "affected_resources", "scope", "reversible"),
+            "BlastRadius",
+            DecisionEngineError,
+        )
+        reject_unknown_keys(data, _BLAST_RADIUS_FIELDS, "BlastRadius", DecisionEngineError)
         return cls(
             affected_systems=data["affected_systems"],
             affected_resources=data["affected_resources"],

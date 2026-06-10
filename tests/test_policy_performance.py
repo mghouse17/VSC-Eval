@@ -1,0 +1,36 @@
+"""Lightweight performance-shape regression tests for policy evaluation."""
+
+import re
+
+from tests.factories import make_action, make_policy_set, make_rule
+from voscus.engine.policy_engine import (
+    MAX_PAYLOAD_SCAN_NODES,
+    MAX_RULES_PER_LEVEL,
+    _eval_payload_contains_regex,
+    evaluate_policy,
+)
+from voscus.engine.types import PolicyDecision
+
+
+def test_evaluate_policy_collects_all_matches_at_max_rule_count():
+    rules = [
+        make_rule(id=f"warn-{i:04d}", conditions={"action_type": "code_write"})
+        for i in range(MAX_RULES_PER_LEVEL)
+    ]
+    policy = make_policy_set(warn=rules)
+
+    result = evaluate_policy(make_action(action_type="code_write"), policy)
+
+    assert result.decision == PolicyDecision.WARN
+    assert result.matched_count == MAX_RULES_PER_LEVEL
+    assert result.matched_policy_ids[0] == "warn-0000"
+    assert result.matched_policy_ids[-1] == f"warn-{MAX_RULES_PER_LEVEL - 1:04d}"
+
+
+def test_payload_scan_limit_remains_bounded_for_large_payloads():
+    payload = {f"key_{i}": f"harmless_{i}" for i in range(MAX_PAYLOAD_SCAN_NODES)}
+    payload["late_secret"] = "SECRET_TOKEN"
+
+    result = _eval_payload_contains_regex(payload, re.compile("SECRET_TOKEN"))
+
+    assert result is False
