@@ -176,6 +176,14 @@ def evaluate_policy(action: Action, policy_set: PolicySet) -> PolicyEvaluationRe
     """Evaluate a policy set against an action and return a deterministic result."""
     for level_name, decision in POLICY_LEVEL_PRIORITY:
         rules: list[PolicyRule] = getattr(policy_set, level_name)
+        # All rules at this level are evaluated intentionally — auditability over short-circuit.
+        # Early exit on the first match would hide subsequent rule triggers from audit logs and
+        # weaken multi-rule explanation coverage.
+        # Worst-case bound per level: MAX_RULES_PER_LEVEL × MAX_PAYLOAD_SCAN_NODES evaluations.
+        # pylint: disable=fixme
+        # TODO: Future option: evaluation_mode="audit" | "fast".
+        #       audit: collect all matches (current default). fast: stop after first match.
+        # pylint: enable=fixme
         matched = sorted(
             [r for r in rules if _matches_rule(action, r)],
             key=lambda r: r.id,
@@ -459,7 +467,7 @@ def _scan_payload_for_regex(
 ) -> bool:
     """Recursively scan all string values in a payload structure for a regex match."""
     state.nodes_scanned += 1
-    if state.nodes_scanned > MAX_PAYLOAD_SCAN_NODES:
+    if state.nodes_scanned >= MAX_PAYLOAD_SCAN_NODES:
         return False
     if depth >= MAX_PAYLOAD_PATH_DEPTH:
         return False
@@ -666,8 +674,8 @@ def _resolve_payload_path(payload: dict[str, Any], path: str) -> Any:
 
 
 def _values_equal(actual: Any, expected: Any) -> bool:
-    """Compare actual and expected condition values, normalising via str() as a fallback."""
-    return actual == expected or str(actual) == str(expected)
+    """Compare actual and expected condition values using strict equality."""
+    return actual == expected
 
 
 def _matches_rule(action: Action, rule: PolicyRule) -> bool:

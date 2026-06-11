@@ -7,12 +7,17 @@ No LLMs, ML models, external APIs, database calls, or network access.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable, NamedTuple
 
 from voscus.engine.action_schema import Action
-from voscus.engine.validation import ensure_mapping, reject_unknown_keys, require_keys
+from voscus.engine.serialization import JsonSerializable
+from voscus.engine.validation import (
+    ensure_mapping,
+    reject_unknown_keys,
+    require_keys,
+    validate_non_negative_int,
+)
 
 BLAST_RADIUS_VERSION = "1.0"
 
@@ -51,9 +56,29 @@ class BlastRadiusError(ValueError):
     """Raised when blast-radius inputs are invalid or a connector payload is malformed."""
 
 
+class _PathRule(NamedTuple):
+    prefix: str
+    extract: Callable[[str], str | None]
+
+
+def _extract_second_segment(path: str) -> str | None:
+    parts = path.split("/")
+    return parts[1] if len(parts) >= 2 and parts[1] else None
+
+
+# Ordered list of path prefix rules — first matching prefix wins per path.
+# Each rule maps a path prefix to the inferred system name or None (skip this path).
+_PATH_INFERENCE_RULES: list[_PathRule] = [
+    _PathRule("services/", _extract_second_segment),
+    _PathRule("apps/", _extract_second_segment),
+    _PathRule("infra/", lambda _: "infra"),
+    _PathRule(".github/workflows/", lambda _: "ci"),
+]
+
+
 @dataclass(frozen=True, kw_only=True)
 # pylint: disable=too-many-instance-attributes
-class SoftwareBlastRadius:
+class SoftwareBlastRadius(JsonSerializable):
     """Rich software-domain blast-radius estimate produced by calculate_software_blast_radius.
 
     This is a connector output consumed downstream by the decision engine.
@@ -90,14 +115,9 @@ class SoftwareBlastRadius:
                     f"SoftwareBlastRadius.affected_systems[{i}] must be a non-empty string"
                 )
 
-        if isinstance(self.affected_users, bool):
-            raise BlastRadiusError(
-                "SoftwareBlastRadius.affected_users must be an int, got bool"
-            )
-        if not isinstance(self.affected_users, int):
-            raise BlastRadiusError("SoftwareBlastRadius.affected_users must be an int")
-        if self.affected_users < 0:
-            raise BlastRadiusError("SoftwareBlastRadius.affected_users must be >= 0")
+        validate_non_negative_int(
+            "SoftwareBlastRadius.affected_users", self.affected_users, BlastRadiusError
+        )
 
         if not isinstance(self.is_reversible, bool):
             raise BlastRadiusError("SoftwareBlastRadius.is_reversible must be a bool")
@@ -108,18 +128,11 @@ class SoftwareBlastRadius:
                 f"SoftwareBlastRadius.recovery_difficulty must be one of: {allowed}"
             )
 
-        if isinstance(self.recovery_time_minutes, bool):
-            raise BlastRadiusError(
-                "SoftwareBlastRadius.recovery_time_minutes must be an int, got bool"
-            )
-        if not isinstance(self.recovery_time_minutes, int):
-            raise BlastRadiusError(
-                "SoftwareBlastRadius.recovery_time_minutes must be an int"
-            )
-        if self.recovery_time_minutes < 0:
-            raise BlastRadiusError(
-                "SoftwareBlastRadius.recovery_time_minutes must be >= 0"
-            )
+        validate_non_negative_int(
+            "SoftwareBlastRadius.recovery_time_minutes",
+            self.recovery_time_minutes,
+            BlastRadiusError,
+        )
 
         if not isinstance(self.human_summary, str) or not self.human_summary.strip():
             raise BlastRadiusError(
@@ -192,22 +205,13 @@ class SoftwareBlastRadius:
             calculation_source=data.get("calculation_source", "heuristic"),
         )
 
-    def to_json(self) -> str:
-        """Serialize to a JSON string. Output is deterministic across calls."""
-        return json.dumps(self.to_dict())
 
-    @classmethod
-    def from_json(cls, json_str: str) -> SoftwareBlastRadius:
-        """Deserialize from a JSON string."""
-        return cls.from_dict(json.loads(json_str))
-
-
-def _infer_affected_systems(action: Action, payload: dict[str, Any]) -> list[str]:  # pylint: disable=too-many-branches
+def _infer_affected_systems(action: Action, payload: dict[str, Any]) -> list[str]:
     """Infer affected systems from payload fields using deterministic heuristics.
 
     Priority order (exclusive — first non-empty result wins):
       1. payload["services"] if present → filter to valid strings → use if non-empty
-      2. files_changed + target_files path inference
+      2. files_changed + target_files path inference via _PATH_INFERENCE_RULES
       3. action.target_system fallback
 
     Malformed payload (wrong type for services/files_changed/target_files) raises
@@ -243,18 +247,12 @@ def _infer_affected_systems(action: Action, payload: dict[str, Any]) -> list[str
     for path in all_files:
         if not isinstance(path, str):
             continue
-        if path.startswith("services/"):
-            parts = path.split("/")
-            if len(parts) >= 2 and parts[1]:
-                inferred.add(parts[1])
-        elif path.startswith("apps/"):
-            parts = path.split("/")
-            if len(parts) >= 2 and parts[1]:
-                inferred.add(parts[1])
-        elif path.startswith("infra/"):
-            inferred.add("infra")
-        elif path.startswith(".github/workflows/"):
-            inferred.add("ci")
+        for rule in _PATH_INFERENCE_RULES:
+            if path.startswith(rule.prefix):
+                result = rule.extract(path)
+                if result:
+                    inferred.add(result)
+                break
 
     if inferred:
         return sorted(inferred)
@@ -388,17 +386,8 @@ def calculate_software_blast_radius(action: Action) -> SoftwareBlastRadius:  # p
     users_raw = payload.get("users_affected")
     if users_raw is None:
         affected_users = 0
-    elif isinstance(users_raw, bool):
-        raise BlastRadiusError(
-            "payload.users_affected must be an int, got bool"
-        )
-    elif not isinstance(users_raw, int):
-        raise BlastRadiusError(
-            f"payload.users_affected must be an int, got {type(users_raw).__name__!r}"
-        )
-    elif users_raw < 0:
-        raise BlastRadiusError("payload.users_affected must be >= 0")
     else:
+        validate_non_negative_int("payload.users_affected", users_raw, BlastRadiusError)
         affected_users = users_raw
 
     scope = _calculate_scope(action, affected_systems, payload)

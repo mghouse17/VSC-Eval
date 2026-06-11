@@ -74,7 +74,7 @@ from voscus.engine.risk_engine import (
     calculate_risk_score,
     calculate_security_risk,
 )
-from voscus.engine.orchestrator import EvaluationError, evaluate_action
+from voscus.engine.orchestrator import EvaluationError, EvaluationResult, evaluate_action
 
 __all__ = [
     "ACTION_FIELDS",
@@ -106,6 +106,7 @@ __all__ = [
     "DecisionResult",
     "ExecutionScope",
     "EvaluationError",
+    "EvaluationResult",
     "FinalDecision",
     "PolicyDecision",
     "PolicyEvaluationResult",

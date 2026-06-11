@@ -196,7 +196,7 @@ def test_blast_radius_negative_estimated_users_raises():
 
 
 def test_blast_radius_non_int_estimated_users_raises():
-    with pytest.raises(DecisionEngineError, match="int or None"):
+    with pytest.raises(DecisionEngineError, match="must be an int"):
         _make_blast_radius(estimated_users_affected=3.5)  # type: ignore[arg-type]
 
 

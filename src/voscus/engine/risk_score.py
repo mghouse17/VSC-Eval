@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from voscus.engine.serialization import JsonSerializable
 from voscus.engine.validation import ensure_mapping, reject_unknown_keys, require_keys
 
 _WEIGHTS_SUM_TOLERANCE = 1e-9
@@ -91,7 +91,7 @@ DEFAULT_RISK_WEIGHTS = RiskWeights(
 
 
 @dataclass(frozen=True, kw_only=True)
-class RiskScore:
+class RiskScore(JsonSerializable):
     """Immutable risk score across four dimensions with a computed weighted overall score.
 
     Callers provide the four risk dimensions and a RiskWeights instance.
@@ -162,11 +162,3 @@ class RiskScore:
             weights=RiskWeights.from_dict(data["weights"]),
         )
 
-    def to_json(self) -> str:
-        """Serialize to a JSON string."""
-        return json.dumps(self.to_dict())
-
-    @classmethod
-    def from_json(cls, raw: str) -> RiskScore:
-        """Deserialize from a JSON string."""
-        return cls.from_dict(json.loads(raw))

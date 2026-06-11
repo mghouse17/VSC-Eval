@@ -5,6 +5,16 @@ from __future__ import annotations
 from typing import Any
 
 
+def validate_non_negative_int(name: str, value: Any, error_type: type[ValueError]) -> None:
+    """Raise error_type if value is a bool, not an int, or is negative."""
+    if isinstance(value, bool):
+        raise error_type(f"{name} must be an int, got bool")
+    if not isinstance(value, int):
+        raise error_type(f"{name} must be an int, got {type(value).__name__!r}")
+    if value < 0:
+        raise error_type(f"{name} must be >= 0")
+
+
 def ensure_mapping(name: str, value: Any, error_type: type[ValueError]) -> None:
     """Raise a domain error when value is not a dictionary."""
     if not isinstance(value, dict):

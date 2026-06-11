@@ -2,7 +2,7 @@
 
 import pytest
 
-from tests.factories import make_action_dict, make_blast_radius_dict, make_risk_score_dict
+from tests.factories import make_action_dict
 from voscus.app import create_app
 from voscus.config import Config
 from voscus.engine.policy_engine import PolicyValidationError
@@ -10,7 +10,8 @@ from voscus.engine.policy_engine import PolicyValidationError
 
 class DecisionTestConfig(Config):
     TESTING = True
-    VOSCUS_API_KEY = "test-key"
+    VOSCUS_AGENT_KEYS = {"test-key": "test-agent"}
+    VOSCUS_ADMIN_KEY = "admin-secret"
     VOSCUS_POLICY_PATH = "policies/examples.yaml"
     MAX_CONTENT_LENGTH = 1_048_576
 
@@ -22,12 +23,11 @@ def _client(config=DecisionTestConfig):
 def _valid_payload(**overrides):
     payload = {
         "action": make_action_dict(
+            agent_id="test-agent",
             action_type="code_write",
             target_system="github",
             payload={"raw_action": "force_push", "branch": "main"},
         ),
-        "risk_score": make_risk_score_dict(0.1),
-        "blast_radius": make_blast_radius_dict(),
     }
     payload.update(overrides)
     return payload
@@ -46,6 +46,25 @@ def test_decisions_endpoint_returns_decision_for_valid_request():
     assert body["triggered_rules"] == ["block-github-main-force-push"]
 
 
+def test_decisions_endpoint_returns_software_blast_radius():
+    response = _client().post("/decisions", json=_valid_payload(), headers=_headers())
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert "software_blast_radius" in body
+    assert isinstance(body["software_blast_radius"]["affected_systems"], list)
+
+
+def test_decisions_endpoint_returns_rich_explanation():
+    response = _client().post("/decisions", json=_valid_payload(), headers=_headers())
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert "rich_explanation" in body
+    assert "narrative" in body["rich_explanation"]
+    assert "BLOCK" in body["rich_explanation"]["narrative"]
+
+
 def test_decisions_endpoint_rejects_missing_api_key():
     response = _client().post("/decisions", json=_valid_payload())
 
@@ -58,6 +77,20 @@ def test_decisions_endpoint_rejects_invalid_api_key():
 
     assert response.status_code == 403
     assert response.get_json()["error"]["code"] == "invalid_api_key"
+
+
+def test_decisions_endpoint_rejects_agent_id_mismatch():
+    payload = {
+        "action": make_action_dict(
+            agent_id="different-agent",
+            action_type="code_write",
+            target_system="github",
+        )
+    }
+    response = _client().post("/decisions", json=payload, headers=_headers())
+
+    assert response.status_code == 403
+    assert response.get_json()["error"]["code"] == "agent_id_mismatch"
 
 
 def test_decisions_endpoint_rejects_malformed_json():
@@ -73,7 +106,7 @@ def test_decisions_endpoint_rejects_malformed_json():
 
 
 def test_decisions_endpoint_rejects_schema_validation_errors():
-    payload = _valid_payload(action={**make_action_dict(), "payload": []})
+    payload = _valid_payload(action={**make_action_dict(agent_id="test-agent"), "payload": []})
 
     response = _client().post("/decisions", json=payload, headers=_headers())
 
@@ -82,14 +115,11 @@ def test_decisions_endpoint_rejects_schema_validation_errors():
     assert "payload must be a dictionary" in response.get_json()["error"]["message"]
 
 
-def test_decisions_endpoint_rejects_missing_request_fields():
-    payload = _valid_payload()
-    del payload["risk_score"]
-
-    response = _client().post("/decisions", json=payload, headers=_headers())
+def test_decisions_endpoint_rejects_missing_action_field():
+    response = _client().post("/decisions", json={}, headers=_headers())
 
     assert response.status_code == 400
-    assert response.get_json()["error"]["message"] == "Missing required request field(s): risk_score"
+    assert response.get_json()["error"]["message"] == "Missing required request field(s): action"
 
 
 def test_decisions_endpoint_rejects_oversized_payload():
@@ -113,3 +143,21 @@ def test_create_app_fails_fast_when_policy_cannot_load():
 
     with pytest.raises(PolicyValidationError, match="Cannot read policy file"):
         create_app(MissingPolicyConfig)
+
+
+def test_decisions_endpoint_allow_returns_correct_decision():
+    payload = {
+        "action": make_action_dict(
+            agent_id="test-agent",
+            action_type="code_write",
+            target_system="github",
+            target_resource="repo:org/feature-branch",
+            payload={},
+        )
+    }
+    response = _client().post("/decisions", json=payload, headers=_headers())
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["decision"] == "ALLOW"
+    assert body["triggered_rules"] == []

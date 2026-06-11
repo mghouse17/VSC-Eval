@@ -2,16 +2,37 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from voscus.engine.action_schema import Action, validate_action_dict
+from voscus.engine.blast_radius import SoftwareBlastRadius, calculate_software_blast_radius
 from voscus.engine.decision_engine import BlastRadius, DecisionResult, make_decision
-from voscus.engine.policy_engine import PolicySet, evaluate_policy
-from voscus.engine.risk_score import RiskScore
+from voscus.engine.explanation_engine import Explanation, build_explanation
+from voscus.engine.policy_engine import PolicyDecision, PolicySet, evaluate_policy
+from voscus.engine.risk_engine import calculate_risk_score
+from voscus.engine.serialization import JsonSerializable
 
 
 class EvaluationError(ValueError):
     """Raised when the evaluation orchestrator receives invalid inputs."""
+
+
+@dataclass(frozen=True, kw_only=True)
+# pylint: disable=abstract-method
+class EvaluationResult(JsonSerializable):
+    """Full evaluation output containing the decision, blast radius, and rich explanation."""
+
+    decision_result: DecisionResult
+    blast_radius: SoftwareBlastRadius
+    explanation: Explanation
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-compatible dictionary merging all three evaluation components."""
+        result = self.decision_result.to_dict()
+        result["software_blast_radius"] = self.blast_radius.to_dict()
+        result["rich_explanation"] = self.explanation.to_dict()
+        return result
 
 
 def _coerce_action(value: Action | dict[str, Any]) -> Action:
@@ -23,45 +44,47 @@ def _coerce_action(value: Action | dict[str, Any]) -> Action:
     raise EvaluationError(f"action must be an Action or dictionary, got {type(value).__name__!r}")
 
 
-def _coerce_risk_score(value: RiskScore | dict[str, Any]) -> RiskScore:
-    if isinstance(value, RiskScore):
-        return value
-    if isinstance(value, dict):
-        return RiskScore.from_dict(value)
-    raise EvaluationError(
-        f"risk_score must be a RiskScore or dictionary, got {type(value).__name__!r}"
-    )
-
-
-def _coerce_blast_radius(value: BlastRadius | dict[str, Any]) -> BlastRadius:
-    if isinstance(value, BlastRadius):
-        return value
-    if isinstance(value, dict):
-        return BlastRadius.from_dict(value)
-    raise EvaluationError(
-        f"blast_radius must be a BlastRadius or dictionary, got {type(value).__name__!r}"
-    )
-
-
 def evaluate_action(
     *,
     action: Action | dict[str, Any],
     policy_set: PolicySet,
-    risk_score: RiskScore | dict[str, Any],
-    blast_radius: BlastRadius | dict[str, Any],
-) -> DecisionResult:
-    """Evaluate an action through the canonical policy/risk/decision pipeline."""
+) -> EvaluationResult:
+    """Evaluate an action through the canonical policy/risk/blast-radius/explanation pipeline.
+
+    Raises EvaluationError for invalid action or policy_set inputs.
+    All engine errors (BlastRadiusError, RiskEngineError, etc.) propagate unchanged.
+    """
     if not isinstance(policy_set, PolicySet):
         raise EvaluationError(
             f"policy_set must be a PolicySet instance, got {type(policy_set).__name__!r}"
         )
     normalized_action = _coerce_action(action)
-    normalized_risk_score = _coerce_risk_score(risk_score)
-    normalized_blast_radius = _coerce_blast_radius(blast_radius)
+
+    sbr = calculate_software_blast_radius(normalized_action)
     policy_result = evaluate_policy(normalized_action, policy_set)
-    return make_decision(
+
+    policy_violation = policy_result.decision != PolicyDecision.ALLOW
+    risk_score = calculate_risk_score(
         normalized_action,
-        policy_result,
-        normalized_risk_score,
-        normalized_blast_radius,
+        policy_violation=policy_violation,
+        services_affected=len(sbr.affected_systems),
+        users_affected=sbr.affected_users,
+    )
+
+    # Derive the legacy BlastRadius that make_decision expects from the richer SoftwareBlastRadius.
+    legacy_blast = BlastRadius(
+        affected_systems=sbr.affected_systems,
+        affected_resources=[normalized_action.target_resource],
+        scope=sbr.scope,
+        reversible=sbr.is_reversible,
+        estimated_users_affected=sbr.affected_users if sbr.affected_users > 0 else None,
+    )
+
+    decision_result = make_decision(normalized_action, policy_result, risk_score, legacy_blast)
+    explanation = build_explanation(normalized_action, decision_result, sbr)
+
+    return EvaluationResult(
+        decision_result=decision_result,
+        blast_radius=sbr,
+        explanation=explanation,
     )

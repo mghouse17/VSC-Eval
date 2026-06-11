@@ -7,13 +7,13 @@ No randomness, external services, network calls, or LLMs participate here.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from typing import Any
 
 from voscus.engine.action_schema import Action
 from voscus.engine.blast_radius import SoftwareBlastRadius
 from voscus.engine.decision_engine import BlastRadius, DecisionResult
+from voscus.engine.serialization import JsonSerializable
 from voscus.engine.types import FinalDecision
 from voscus.engine.validation import ensure_mapping, reject_unknown_keys, require_keys
 
@@ -75,7 +75,7 @@ class ExplanationError(ValueError):
 
 
 @dataclass(frozen=True, kw_only=True)
-class TriggeredRule:
+class TriggeredRule(JsonSerializable):
     """A policy rule that triggered and influenced the decision.
 
     name is optional at construction time. When None it is coerced to id so that
@@ -118,18 +118,9 @@ class TriggeredRule:
             severity=data["severity"],
         )
 
-    def to_json(self) -> str:
-        """Serialize to a JSON string."""
-        return json.dumps(self.to_dict())
-
-    @classmethod
-    def from_json(cls, json_str: str) -> TriggeredRule:
-        """Deserialize from a JSON string."""
-        return cls.from_dict(json.loads(json_str))
-
 
 @dataclass(frozen=True, kw_only=True)
-class Explanation:
+class Explanation(JsonSerializable):
     """Human-readable explanation of a governance decision.
 
     version validation policy:
@@ -217,15 +208,6 @@ class Explanation:
             version=data.get("version", EXPLANATION_VERSION),
             source=data.get("source", "template"),
         )
-
-    def to_json(self) -> str:
-        """Serialize to a JSON string."""
-        return json.dumps(self.to_dict())
-
-    @classmethod
-    def from_json(cls, json_str: str) -> Explanation:
-        """Deserialize from a JSON string."""
-        return cls.from_dict(json.loads(json_str))
 
 
 def _get_blast_radius_summary(blast_radius: SoftwareBlastRadius | BlastRadius) -> str:

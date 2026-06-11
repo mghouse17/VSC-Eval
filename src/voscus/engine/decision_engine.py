@@ -7,15 +7,20 @@ calculate blast radius — those are the responsibility of their respective engi
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from typing import Any
 
 from voscus.engine.action_schema import Action
 from voscus.engine.policy_engine import PolicyEvaluationResult
 from voscus.engine.risk_score import RiskScore
+from voscus.engine.serialization import JsonSerializable
 from voscus.engine.types import FinalDecision, PolicyDecision
-from voscus.engine.validation import ensure_mapping, reject_unknown_keys, require_keys
+from voscus.engine.validation import (
+    ensure_mapping,
+    reject_unknown_keys,
+    require_keys,
+    validate_non_negative_int,
+)
 
 _RISK_THRESHOLD_HIGH: float = 0.85
 _RISK_THRESHOLD_MEDIUM: float = 0.50
@@ -43,7 +48,7 @@ def _validate_string_list(full_field_name: str, items: Any) -> None:
 
 
 @dataclass(frozen=True, kw_only=True)
-class BlastRadius:
+class BlastRadius(JsonSerializable):
     """Describes the scope and potential impact of an action if executed."""
 
     affected_systems: list[str]
@@ -60,18 +65,11 @@ class BlastRadius:
         if not isinstance(self.reversible, bool):
             raise DecisionEngineError("BlastRadius.reversible must be a bool")
         if self.estimated_users_affected is not None:
-            if isinstance(self.estimated_users_affected, bool):
-                raise DecisionEngineError(
-                    "BlastRadius.estimated_users_affected must be an int, got bool"
-                )
-            if not isinstance(self.estimated_users_affected, int):
-                raise DecisionEngineError(
-                    "BlastRadius.estimated_users_affected must be an int or None"
-                )
-            if self.estimated_users_affected < 0:
-                raise DecisionEngineError(
-                    "BlastRadius.estimated_users_affected must be >= 0"
-                )
+            validate_non_negative_int(
+                "BlastRadius.estimated_users_affected",
+                self.estimated_users_affected,
+                DecisionEngineError,
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible dictionary representation."""
@@ -104,8 +102,8 @@ class BlastRadius:
 
 
 @dataclass(frozen=True, kw_only=True)
-# pylint: disable=too-many-instance-attributes
-class DecisionResult:
+# pylint: disable=too-many-instance-attributes,abstract-method
+class DecisionResult(JsonSerializable):
     """Final decision combining policy evaluation, risk score, and blast radius."""
 
     decision: FinalDecision
@@ -165,10 +163,6 @@ class DecisionResult:
             "policy_decision": self.policy_decision.value,
             "risk_threshold_triggered": self.risk_threshold_triggered,
         }
-
-    def to_json(self) -> str:
-        """Serialize to a JSON string."""
-        return json.dumps(self.to_dict())
 
 
 def _build_explanation(
