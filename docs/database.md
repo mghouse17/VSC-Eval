@@ -278,6 +278,97 @@ as `sqlite3.IntegrityError` directly to the caller.
 
 ---
 
+## DatabaseService
+
+`DatabaseService` is a higher-level API over the store primitives. It owns transaction
+boundaries for all write operations and adds read operations that the store layer does not expose.
+
+### Construction
+
+```python
+from voscus.db import connect_db, initialize_db, DatabaseService
+
+conn = connect_db("voscus.db")
+initialize_db(conn)
+svc = DatabaseService(conn)
+```
+
+### Method reference
+
+| Method | Returns | Description |
+|---|---|---|
+| `log_action(action)` | `str` (action_id) | Persist a governance action |
+| `log_decision(action_id, decision_result, explanation=None)` | `str` (decision_id) | Persist a decision |
+| `log_escalation(decision_id, role, urgency)` | `str` (escalation_id) | Persist a pending escalation; auto-emits `escalation_created` audit event |
+| `get_pending_approvals()` | `list[dict]` | All escalations with `status='pending'`, ordered by `created_at ASC, escalation_id ASC` |
+| `approve_action(decision_id, human_id, feedback=None)` | `bool` | Resolve the pending escalation as approved; `False` if none found |
+| `reject_action(decision_id, human_id, feedback=None)` | `bool` | Resolve the pending escalation as rejected; `False` if none found |
+| `get_audit_trail(filters=None)` | `list[dict]` | Query audit_log with optional filters |
+
+### Approval and rejection flow
+
+`approve_action` / `reject_action` look up the escalation by `decision_id` where
+`status = 'pending'`. If found, they call `resolve_escalation` and return `True`.
+If no pending escalation exists (already resolved or wrong decision_id), they return `False`.
+
+`resolve_escalation` internally uses `UPDATE … WHERE escalation_id = ? AND status = 'pending'`
+and verifies `cursor.rowcount`. Concurrent resolution attempts are safely rejected once the
+escalation leaves the pending state.
+
+#### `actor_id` derivation
+
+Human approval workflows emit an `escalation_resolved` audit event whose `actor_id` is
+derived from `human_review["reviewer"]`. `DatabaseService` populates `reviewer` using the
+supplied `human_id`. To attribute an audit event to a specific human, pass a non-empty
+`human_id`.
+
+### `human_id` validation
+
+`human_id` must be a non-empty string (after `.strip()`). An empty or whitespace-only value
+raises `DatabaseError` before any database write occurs.
+
+### Audit trail filtering
+
+`get_audit_trail` accepts an optional `filters` dict with any combination of:
+
+| Key | Type | Notes |
+|---|---|---|
+| `action_id` | str | Filter by action |
+| `decision_id` | str | Filter by decision |
+| `escalation_id` | str | Filter by escalation |
+| `event_type` | str | Filter by event type |
+| `actor_id` | str | Filter by actor |
+| `limit` | int | Positive integer; truncates result set |
+
+Unknown filter keys raise `DatabaseError` immediately. `limit` must be a positive `int`;
+`bool` values are rejected (Python's `bool` is a subclass of `int`).
+
+Results are ordered `created_at ASC, audit_id ASC`. Secondary ordering by `audit_id` (UUID)
+exists solely to ensure deterministic test behavior when timestamps collide.
+
+### Transaction ownership
+
+| Method | Transaction |
+|---|---|
+| `log_action` | `with self._conn:` |
+| `log_decision` | `with self._conn:` |
+| `log_escalation` | `with self._conn:` (INSERT + auto audit INSERT) |
+| `get_pending_approvals` | None (read-only) |
+| `approve_action` | `with self._conn:` (SELECT + UPDATE + audit INSERT) |
+| `reject_action` | `with self._conn:` (SELECT + UPDATE + audit INSERT) |
+| `get_audit_trail` | None (read-only) |
+
+### Error policy
+
+Matches the store convention:
+
+| Error | When |
+|---|---|
+| `DatabaseError` | Validation: empty `human_id`, unknown filter key, invalid `limit` |
+| `sqlite3.IntegrityError` | Constraint violations (FK, PK, CHECK) — propagate raw from store |
+
+---
+
 ## Current Limitations
 
 - **SQLite only** — no distributed or server-side database

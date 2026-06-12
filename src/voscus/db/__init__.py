@@ -1,5 +1,6 @@
 """Voscus Core SQLite persistence layer."""
 
+from voscus.db.service import DatabaseService
 from voscus.db.store import (
     DatabaseError,
     append_audit_event,
@@ -13,6 +14,7 @@ from voscus.db.store import (
 
 __all__ = [
     "DatabaseError",
+    "DatabaseService",
     "append_audit_event",
     "connect_db",
     "create_escalation",
