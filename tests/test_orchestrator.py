@@ -42,7 +42,7 @@ def test_evaluate_action_allows_when_no_policy_or_risk_trigger():
     )
 
     assert result.decision_result.decision == FinalDecision.ALLOW
-    assert result.decision_result.triggered_rules == []
+    assert result.decision_result.triggered_rules == ()
 
 
 def test_evaluate_action_warns_for_warn_policy():
@@ -54,7 +54,7 @@ def test_evaluate_action_warns_for_warn_policy():
     )
 
     assert result.decision_result.decision == FinalDecision.WARN
-    assert result.decision_result.triggered_rules == ["warn-code-write"]
+    assert result.decision_result.triggered_rules == ("warn-code-write",)
 
 
 def test_evaluate_action_requires_approval_for_approval_policy():
@@ -66,7 +66,7 @@ def test_evaluate_action_requires_approval_for_approval_policy():
     )
 
     assert result.decision_result.decision == FinalDecision.REQUIRE_APPROVAL
-    assert result.decision_result.triggered_rules == ["approval-code-write"]
+    assert result.decision_result.triggered_rules == ("approval-code-write",)
 
 
 def test_evaluate_action_blocks_for_hard_block_policy():
@@ -78,7 +78,7 @@ def test_evaluate_action_blocks_for_hard_block_policy():
     )
 
     assert result.decision_result.decision == FinalDecision.BLOCK
-    assert result.decision_result.triggered_rules == ["block-code-write"]
+    assert result.decision_result.triggered_rules == ("block-code-write",)
 
 
 def test_evaluate_action_rejects_invalid_action_input():

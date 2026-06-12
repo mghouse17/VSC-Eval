@@ -154,7 +154,7 @@ def test_policy_reload_replaces_active_policy(tmp_path):
     policy_path.write_text(
         "\n".join(
             [
-                'schema_version: "1.0"',
+                'schema_version: "0.2.0"',
                 'policy_version: "first"',
                 'name: "first-policy"',
                 'source: "test"',
@@ -170,7 +170,7 @@ def test_policy_reload_replaces_active_policy(tmp_path):
     policy_path.write_text(
         "\n".join(
             [
-                'schema_version: "1.0"',
+                'schema_version: "0.2.0"',
                 'policy_version: "second"',
                 'name: "second-policy"',
                 'source: "test"',
@@ -192,7 +192,7 @@ def test_failed_policy_reload_preserves_previous_policy(tmp_path):
     policy_path.write_text(
         "\n".join(
             [
-                'schema_version: "1.0"',
+                'schema_version: "0.2.0"',
                 'policy_version: "first"',
                 'name: "first-policy"',
                 'source: "test"',

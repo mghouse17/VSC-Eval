@@ -107,7 +107,7 @@ class DecisionResult(JsonSerializable):
     """Final decision combining policy evaluation, risk score, and blast radius."""
 
     decision: FinalDecision
-    triggered_rules: list[str]
+    triggered_rules: tuple[str, ...]
     risk_scores: RiskScore
     blast_radius: BlastRadius
     explanation: str
@@ -120,7 +120,7 @@ class DecisionResult(JsonSerializable):
                 f"DecisionResult.decision must be a FinalDecision, "
                 f"got {type(self.decision).__name__!r}"
             )
-        if not isinstance(self.triggered_rules, list):
+        if not isinstance(self.triggered_rules, (list, tuple)):
             raise DecisionEngineError("DecisionResult.triggered_rules must be a list")
         for item in self.triggered_rules:
             if not isinstance(item, str):
@@ -148,6 +148,7 @@ class DecisionResult(JsonSerializable):
                 f"DecisionResult.risk_threshold_triggered must be None, 'gt_0.85', or 'gt_0.50', "
                 f"got {self.risk_threshold_triggered!r}"
             )
+        object.__setattr__(self, "triggered_rules", tuple(self.triggered_rules))
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible dictionary representation.

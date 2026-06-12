@@ -7,7 +7,7 @@ def _write_policy(path, *, name: str, version: str = "2026.06.12") -> None:
     path.write_text(
         "\n".join(
             [
-                'schema_version: "1.0"',
+                'schema_version: "0.2.0"',
                 f'policy_version: "{version}"',
                 f'name: "{name}"',
                 'source: "test"',

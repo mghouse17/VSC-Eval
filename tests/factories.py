@@ -58,7 +58,7 @@ def make_rule(**overrides) -> PolicyRule:
 
 def make_policy_set(**overrides) -> PolicySet:
     defaults = {
-        "schema_version": "1.0",
+        "schema_version": "0.2.0",
         "policy_version": "2026.06.09",
         "name": "test-policy",
         "source": "test",

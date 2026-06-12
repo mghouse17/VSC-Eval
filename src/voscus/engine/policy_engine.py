@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 import yaml
 
-from voscus.engine.action_schema import Action
+from voscus.engine.action_schema import SCHEMA_VERSION, Action
 from voscus.engine.types import PolicyDecision
 from voscus.engine.validation import validate_non_empty_string
 
@@ -61,8 +61,13 @@ PII_COLUMN_MODES = frozenset({"contains_any", "contains_all"})
 
 # Maximum nodes visited during payload_contains_regex recursive scan.
 # Protects against wide or deeply nested payloads causing excessive work.
-# When exceeded, the scan returns no-match (conservative — block requires an explicit match).
+# When exceeded, the scan conservatively returns True (assume match) to prevent bypassing blocks.
 MAX_PAYLOAD_SCAN_NODES = 10_000
+
+# Detects groups containing a quantifier that are themselves quantified — the classic
+# ReDoS structure (e.g., (a+)+, ([a-z]*)+, (a*)*). Not exhaustive; full protection
+# requires a safe-regex engine (RE2/timeout) in a later phase.
+_NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*][^)]*\)[+*{]")
 
 _MISSING = object()
 
@@ -161,8 +166,8 @@ class PolicyEvaluationResult:
     """Outcome of evaluating a PolicySet against an Action."""
 
     decision: PolicyDecision
-    matched_policy_ids: list[str]
-    reasons: list[str]
+    matched_policy_ids: tuple[str, ...]
+    reasons: tuple[str, ...]
     level: str | None
     policy_name: str
     policy_version: str
@@ -180,6 +185,8 @@ class PolicyEvaluationResult:
                 f"PolicyEvaluationResult.level {self.level!r} is inconsistent "
                 f"with decision {self.decision!r} (expected {expected_level!r})"
             )
+        object.__setattr__(self, "matched_policy_ids", tuple(self.matched_policy_ids))
+        object.__setattr__(self, "reasons", tuple(self.reasons))
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the result to a JSON-compatible dictionary."""
@@ -269,6 +276,10 @@ def _parse_policy_dict(data: Any) -> PolicySet:
         if required not in data:
             raise PolicyValidationError(f"Policy is missing required field: {required!r}")
     schema_version = _validate_non_empty_string("schema_version", data["schema_version"])
+    if schema_version != SCHEMA_VERSION:
+        raise PolicyValidationError(
+            f"Unsupported policy schema_version {schema_version!r}; expected {SCHEMA_VERSION!r}"
+        )
     policy_version = _validate_non_empty_string("policy_version", data["policy_version"])
     name = _validate_non_empty_string("name", data["name"])
     source = _validate_non_empty_string("source", data["source"])
@@ -388,6 +399,7 @@ def _validate_and_compile_regex(
             f"Rule {rule_id!r}: regex pattern for {key!r} exceeds "
             f"maximum length of {MAX_REGEX_PATTERN_LENGTH}"
         )
+    _check_regex_safety(value, rule_id, key)
     try:
         compiled = re.compile(value)
     except re.error as exc:
@@ -400,6 +412,18 @@ def _validate_and_compile_regex(
             f"maximum group count of {MAX_REGEX_GROUPS}"
         )
     dest[key] = compiled
+
+
+def _check_regex_safety(pattern_str: str, rule_id: str, key: str) -> None:
+    """Reject patterns with obvious nested-quantifier structure (Phase 0 ReDoS guard).
+
+    Full protection requires RE2 or a timeout-capable regex engine in a later phase.
+    """
+    if _NESTED_QUANTIFIER_RE.search(pattern_str):
+        raise PolicyValidationError(
+            f"Rule {rule_id!r}: regex for {key!r} contains nested quantifiers "
+            f"that may cause catastrophic backtracking"
+        )
 
 
 def _parse_payload_contains_regex(
@@ -504,26 +528,26 @@ def _scan_payload_for_regex(  # pylint: disable=too-many-return-statements,too-m
     if state.nodes_scanned >= MAX_PAYLOAD_SCAN_NODES:
         if stats is not None:
             stats.payload_scan_stop_reason = "node_limit"
-        return False
+        return True  # conservative: assume match when scan is truncated
     if depth >= MAX_PAYLOAD_PATH_DEPTH:
         if stats is not None:
             stats.payload_scan_stop_reason = "depth_limit"
-        return False
+        return True  # conservative: assume match when scan is truncated
     if isinstance(value, str):
         return _apply_regex(pattern, value)
-    if isinstance(value, dict):
+    if isinstance(value, (dict, MappingProxyType)):
         for v in value.values():
             if _scan_payload_for_regex(v, pattern, depth + 1, state, stats):
                 return True
             if state.nodes_scanned >= MAX_PAYLOAD_SCAN_NODES:
-                return False
+                return True  # conservative
         return False
     if isinstance(value, list):
         for item in value:
             if _scan_payload_for_regex(item, pattern, depth + 1, state, stats):
                 return True
             if state.nodes_scanned >= MAX_PAYLOAD_SCAN_NODES:
-                return False
+                return True  # conservative
         return False
     # int, float, bool, None — skip
     return False
@@ -707,14 +731,14 @@ def _validate_non_empty_string(field_name: str, value: Any) -> str:
     return validate_non_empty_string(field_name, value, PolicyValidationError)
 
 
-def _resolve_payload_path(payload: dict[str, Any], path: str) -> Any:
+def _resolve_payload_path(payload: Any, path: str) -> Any:
     """Resolve a dot-separated path into a payload dict, returning _MISSING if absent."""
     parts = path.split(".")
     if len(parts) > MAX_PAYLOAD_PATH_DEPTH:
         return _MISSING
     current: Any = payload
     for part in parts:
-        if not isinstance(current, dict):
+        if not isinstance(current, (dict, MappingProxyType)):
             return _MISSING
         current = current.get(part, _MISSING)
         if current is _MISSING:

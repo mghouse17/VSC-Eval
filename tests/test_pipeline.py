@@ -47,7 +47,7 @@ def test_pipeline_allow_low_risk_no_policy_match():
     result = make_decision(action, policy_result, make_risk_score(0.1), make_blast_radius())
 
     assert result.decision == FinalDecision.ALLOW
-    assert result.triggered_rules == []
+    assert result.triggered_rules == ()
     assert result.risk_threshold_triggered is None
 
 
@@ -77,7 +77,7 @@ def test_pipeline_require_approval_via_high_risk():
     result = make_decision(action, policy_result, make_risk_score(0.95), make_blast_radius())
 
     assert result.decision == FinalDecision.REQUIRE_APPROVAL
-    assert result.triggered_rules == []
+    assert result.triggered_rules == ()
     assert result.risk_threshold_triggered == "gt_0.85"
 
 
@@ -127,7 +127,7 @@ def test_full_chain_allow_low_risk():
     result = evaluate_action(action=action, policy_set=policy_set)
 
     assert result.decision_result.decision == FinalDecision.ALLOW
-    assert result.decision_result.triggered_rules == []
+    assert result.decision_result.triggered_rules == ()
     assert result.explanation.triggered_rule is None
     assert "ALLOW" in result.explanation.narrative
 

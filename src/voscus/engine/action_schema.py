@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import UTC, datetime
-from typing import Any, Self
+from types import MappingProxyType
+from typing import Any, Mapping, Self
 from uuid import UUID, uuid4
 
 from voscus.engine.types import (
@@ -133,9 +134,9 @@ def _serialize(value: Any) -> Any:
             schema_field.name: _serialize(getattr(value, schema_field.name))
             for schema_field in fields(value)
         }
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [_serialize(item) for item in value]
-    if isinstance(value, dict):
+    if isinstance(value, (dict, MappingProxyType)):
         return {key: _serialize(item) for key, item in value.items()}
     return value
 
@@ -176,17 +177,18 @@ class ActionContext:
 class ActionPermissions:
     """Permission posture that applies to an action."""
 
-    roles: list[str]
+    roles: tuple[str, ...]
     can_override: bool
     requires_approval: bool
 
     def __post_init__(self) -> None:
         """Validate permission invariants immediately after construction."""
         self.validate()
+        object.__setattr__(self, "roles", tuple(self.roles))
 
     def validate(self) -> None:
         """Validate permission fields."""
-        if not isinstance(self.roles, list) or not all(
+        if not isinstance(self.roles, (list, tuple)) or not all(
             isinstance(role, str) for role in self.roles
         ):
             raise ActionValidationError("permissions.roles must be a list of strings")
@@ -265,7 +267,7 @@ class Action:
     context: ActionContext
     permissions: ActionPermissions
     reversibility: ActionReversibility
-    payload: dict[str, Any]
+    payload: Mapping[str, Any]
 
     def __post_init__(self) -> None:
         """Normalize supported input forms and validate the action."""
@@ -287,6 +289,7 @@ class Action:
             _parse_nested(ActionReversibility, self.reversibility, "reversibility"),
         )
         self.validate()
+        object.__setattr__(self, "payload", MappingProxyType(dict(self.payload)))
 
     def validate(self) -> None:
         """Validate required fields and basic schema types."""
@@ -297,7 +300,7 @@ class Action:
         self._validate_permissions()
         self._validate_reversibility()
 
-        if not isinstance(self.payload, dict):
+        if not isinstance(self.payload, (dict, MappingProxyType)):
             raise ActionValidationError("payload must be a dictionary")
 
     def _validate_required_fields(self) -> None:

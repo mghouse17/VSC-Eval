@@ -60,7 +60,7 @@ def _make_action(**overrides) -> Action:
 
 def _make_policy_yaml(extra: str = "") -> str:
     return (
-        'schema_version: "1.0"\n'
+        'schema_version: "0.2.0"\n'
         'policy_version: "2026.06.09"\n'
         'name: "test-policy"\n'
         'source: "test"\n'
@@ -69,7 +69,7 @@ def _make_policy_yaml(extra: str = "") -> str:
 
 def _make_policy_set(**overrides) -> PolicySet:
     defaults = {
-        "schema_version": "1.0",
+        "schema_version": "0.2.0",
         "policy_version": "2026.06.09",
         "name": "test-policy",
         "source": "test",
@@ -240,22 +240,20 @@ def test_payload_contains_regex_no_match_empty_payload():
 
 
 def test_payload_contains_regex_node_limit_stops_scan():
-    """A secret positioned past MAX_PAYLOAD_SCAN_NODES nodes is not matched (graceful truncation)."""
-    # Flat dict: MAX_PAYLOAD_SCAN_NODES non-matching values, then the secret at the end.
-    # Scan visits 1 node for the dict call, then N nodes for values.
-    # Node counting: call 1 = outer dict, calls 2..N+1 = values.
-    # At call MAX_PAYLOAD_SCAN_NODES + 1, counter exceeds limit → return False.
+    """Scan returns True (conservative match) when the node limit is exceeded."""
+    # Flat dict: MAX_PAYLOAD_SCAN_NODES non-matching values triggers the limit.
+    # Conservative: return True so blocking rules cannot be bypassed by large payloads.
     large_payload: dict = {f"key_{i}": f"harmless_{i}" for i in range(MAX_PAYLOAD_SCAN_NODES)}
     large_payload["match_target"] = "SECRET_TOKEN"
 
     pattern = re.compile("SECRET_TOKEN")
     result = _eval_payload_contains_regex(large_payload, pattern)
 
-    assert result is False
+    assert result is True
 
 
 def test_payload_contains_regex_depth_limit_stops_scan():
-    """A secret nested past MAX_PAYLOAD_PATH_DEPTH levels is not matched (depth guard)."""
+    """Scan returns True (conservative match) when the depth limit is exceeded."""
     # Build a chain MAX_PAYLOAD_PATH_DEPTH + 1 levels deep.
     deep_payload: dict = {}
     current: dict = deep_payload
@@ -263,13 +261,13 @@ def test_payload_contains_regex_depth_limit_stops_scan():
         inner: dict = {}
         current["nested"] = inner
         current = inner
-    # Place the secret one level below the depth limit (unreachable).
+    # Place the secret one level below the depth limit (unreachable from above).
     current["secret"] = "MATCH_ME"
 
     pattern = re.compile("MATCH_ME")
     result = _eval_payload_contains_regex(deep_payload, pattern)
 
-    assert result is False
+    assert result is True
 
 
 def test_payload_contains_regex_not_counted_in_regex_limit():
@@ -644,7 +642,7 @@ def test_no_policies_returns_allow():
     result = evaluate_policy(_make_action(), policy)
 
     assert result.decision == PolicyDecision.ALLOW
-    assert result.matched_policy_ids == []
+    assert result.matched_policy_ids == ()
     assert result.level is None
 
 

@@ -49,7 +49,7 @@ def _make_action(**overrides) -> Action:
 def _make_policy_yaml(**overrides) -> str:
     """Return a minimal valid policy YAML string with optional field overrides."""
     fields = {
-        "schema_version": "1.0",
+        "schema_version": "0.2.0",
         "policy_version": "2026.05.19",
         "name": "test-policy",
         "source": "test",
@@ -64,7 +64,7 @@ def _make_policy_yaml(**overrides) -> str:
 def _make_policy_set(**overrides) -> PolicySet:
     """Return a minimal PolicySet with optional overrides."""
     defaults = {
-        "schema_version": "1.0",
+        "schema_version": "0.2.0",
         "policy_version": "2026.05.01",
         "name": "test-policy",
         "source": "test",
@@ -100,7 +100,7 @@ def test_load_valid_yaml_returns_policy_set():
 
     assert isinstance(result, PolicySet)
     assert result.name == "test-policy"
-    assert result.schema_version == "1.0"
+    assert result.schema_version == "0.2.0"
     assert result.policy_version == "2026.05.19"
     assert result.source == "test"
     assert result.hard_blocks == ()
@@ -126,7 +126,7 @@ def test_invalid_yaml_syntax_raises():
 @pytest.mark.parametrize("missing_field", ["schema_version", "policy_version", "name", "source"])
 def test_missing_required_field_raises(missing_field):
     base = {
-        "schema_version": "1.0",
+        "schema_version": "0.2.0",
         "policy_version": "2026.05.19",
         "name": "test-policy",
         "source": "test",
@@ -136,6 +136,33 @@ def test_missing_required_field_raises(missing_field):
 
     with pytest.raises(PolicyValidationError, match=missing_field):
         load_policy_yaml(yaml_str)
+
+
+# ---------------------------------------------------------------------------
+# Loading — schema_version enforcement
+# ---------------------------------------------------------------------------
+
+
+def test_wrong_schema_version_raises():
+    yaml_str = _make_policy_yaml(schema_version="0.1.0")
+
+    with pytest.raises(PolicyValidationError, match="Unsupported policy schema_version"):
+        load_policy_yaml(yaml_str)
+
+
+def test_wrong_schema_version_error_mentions_versions():
+    yaml_str = _make_policy_yaml(schema_version="9.9.9")
+
+    with pytest.raises(PolicyValidationError, match="9.9.9"):
+        load_policy_yaml(yaml_str)
+
+
+def test_correct_schema_version_succeeds():
+    yaml_str = _make_policy_yaml()  # uses "0.2.0" by default
+
+    result = load_policy_yaml(yaml_str)
+
+    assert result.schema_version == "0.2.0"
 
 
 # ---------------------------------------------------------------------------
@@ -402,7 +429,7 @@ def test_no_match_returns_allow():
 
     assert result.decision == PolicyDecision.ALLOW
     assert result.level is None
-    assert result.matched_policy_ids == []
+    assert result.matched_policy_ids == ()
 
 
 # ---------------------------------------------------------------------------
@@ -423,7 +450,7 @@ def test_hard_block_beats_approval_and_warn():
     result = evaluate_policy(_make_action(), policy)
 
     assert result.decision == PolicyDecision.BLOCK
-    assert result.matched_policy_ids == ["block-rule"]
+    assert result.matched_policy_ids == ("block-rule",)
 
 
 def test_approval_beats_warn():
@@ -434,7 +461,7 @@ def test_approval_beats_warn():
     result = evaluate_policy(_make_action(), policy)
 
     assert result.decision == PolicyDecision.ESCALATE
-    assert result.matched_policy_ids == ["approval-rule"]
+    assert result.matched_policy_ids == ("approval-rule",)
 
 
 # ---------------------------------------------------------------------------
@@ -449,8 +476,8 @@ def test_multiple_matching_rules_sorted_by_id():
 
     result = evaluate_policy(_make_action(), policy)
 
-    assert result.matched_policy_ids == ["a-rule", "z-rule"]
-    assert result.reasons == ["A", "Z"]
+    assert result.matched_policy_ids == ("a-rule", "z-rule")
+    assert result.reasons == ("A", "Z")
 
 
 # ---------------------------------------------------------------------------

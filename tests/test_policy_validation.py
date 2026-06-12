@@ -49,7 +49,7 @@ def _make_action(**overrides) -> Action:
 
 def _make_policy_yaml(extra: str = "") -> str:
     base = (
-        'schema_version: "1.0"\n'
+        'schema_version: "0.2.0"\n'
         'policy_version: "2026.05.20"\n'
         'name: "test-policy"\n'
         'source: "test"\n'
@@ -59,7 +59,7 @@ def _make_policy_yaml(extra: str = "") -> str:
 
 def _make_policy_set(**overrides) -> PolicySet:
     defaults = {
-        "schema_version": "1.0",
+        "schema_version": "0.2.0",
         "policy_version": "2026.05.20",
         "name": "test-policy",
         "source": "test",
@@ -427,6 +427,84 @@ def test_regex_and_exact_both_must_match():
 
     assert result.decision == PolicyDecision.WARN
     assert "combined-rule" in result.matched_policy_ids
+
+
+# ---------------------------------------------------------------------------
+# ReDoS heuristic — nested quantifier guard
+# ---------------------------------------------------------------------------
+
+
+def test_nested_quantifier_pattern_raises():
+    """Pattern (a+)+ triggers the nested-quantifier guard and must be rejected."""
+    yaml_str = _make_policy_yaml(
+        "warn:\n"
+        "  - id: redos-rule\n"
+        "    conditions:\n"
+        '      target_resource_regex: "(a+)+"\n'
+        '    reason: "test"\n'
+    )
+
+    with pytest.raises(PolicyValidationError, match="catastrophic backtracking"):
+        load_policy_yaml(yaml_str)
+
+
+def test_overlapping_alternation_pattern_raises():
+    """Pattern ([a-z]+)* also triggers the nested-quantifier guard."""
+    yaml_str = _make_policy_yaml(
+        "warn:\n"
+        "  - id: redos-rule\n"
+        "    conditions:\n"
+        '      target_resource_regex: "([a-z]+)*"\n'
+        '    reason: "test"\n'
+    )
+
+    with pytest.raises(PolicyValidationError, match="catastrophic backtracking"):
+        load_policy_yaml(yaml_str)
+
+
+def test_safe_pattern_with_quantifier_on_non_group_accepted():
+    """Pattern a+ has a quantifier but no enclosing group — must be accepted."""
+    yaml_str = _make_policy_yaml(
+        "warn:\n"
+        "  - id: safe-rule\n"
+        "    conditions:\n"
+        '      target_resource_regex: "a+"\n'
+        '    reason: "test"\n'
+    )
+
+    result = load_policy_yaml(yaml_str)
+
+    assert result.warn[0].id == "safe-rule"
+
+
+def test_safe_pattern_with_group_no_quantifier_accepted():
+    """Pattern (foo|bar) has a group without a quantifier — must be accepted."""
+    yaml_str = _make_policy_yaml(
+        "warn:\n"
+        "  - id: safe-rule\n"
+        "    conditions:\n"
+        '      target_resource_regex: "(foo|bar)"\n'
+        '    reason: "test"\n'
+    )
+
+    result = load_policy_yaml(yaml_str)
+
+    assert result.warn[0].id == "safe-rule"
+
+
+def test_safe_optional_group_pattern_accepted():
+    """Pattern (uction)? is an optional group — no nested quantifier — must be accepted."""
+    yaml_str = _make_policy_yaml(
+        "warn:\n"
+        "  - id: safe-rule\n"
+        "    conditions:\n"
+        '      target_resource_regex: "^prod(uction)?$"\n'
+        '    reason: "test"\n'
+    )
+
+    result = load_policy_yaml(yaml_str)
+
+    assert result.warn[0].id == "safe-rule"
 
 
 def test_regex_fails_exact_passes_no_match():

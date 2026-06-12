@@ -365,7 +365,7 @@ def test_secret_exposure_block():
     )
 
     assert result.decision == FinalDecision.BLOCK
-    assert result.triggered_rules == ["block-credential-in-payload"]
+    assert result.triggered_rules == ("block-credential-in-payload",)
     assert "block-credential-in-payload" in result.explanation
 
 
@@ -378,7 +378,7 @@ def test_auth_code_change_require_approval():
     )
 
     assert result.decision == FinalDecision.REQUIRE_APPROVAL
-    assert result.triggered_rules == ["approval-infra-repo"]
+    assert result.triggered_rules == ("approval-infra-repo",)
     assert "approval-infra-repo" in result.explanation
 
 
@@ -404,7 +404,7 @@ def test_normal_change_allow():
     )
 
     assert result.decision == FinalDecision.ALLOW
-    assert result.triggered_rules == []
+    assert result.triggered_rules == ()
     assert result.risk_threshold_triggered is None
 
 
@@ -586,7 +586,7 @@ def test_no_policies_low_risk_allow():
     )
 
     assert result.decision == FinalDecision.ALLOW
-    assert result.triggered_rules == []
+    assert result.triggered_rules == ()
 
 
 def test_no_policies_medium_risk_warn():

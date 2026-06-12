@@ -50,7 +50,7 @@ def test_payload_scan_limit_remains_bounded_for_large_payloads():
 
     result = _eval_payload_contains_regex(payload, re.compile("SECRET_TOKEN"), stats=stats)
 
-    assert result is False
+    assert result is True  # conservative match: assume match when scan is truncated
     assert stats.payload_nodes_scanned == MAX_PAYLOAD_SCAN_NODES
     assert stats.max_payload_depth == 1
     assert stats.payload_scan_stop_reason == "node_limit"
