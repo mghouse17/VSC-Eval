@@ -64,8 +64,9 @@ def evaluate_action(
 ) -> EvaluationResult:
     """Evaluate an action through the canonical policy/risk/blast-radius/explanation pipeline.
 
-    Raises EvaluationError for invalid action or policy_set inputs.
-    All engine errors (BlastRadiusError, RiskEngineError, etc.) propagate unchanged.
+    Raises EvaluationError for invalid policy_set or context inputs.
+    Raises ActionValidationError (from _coerce_action) for an invalid action dict.
+    All other engine errors (BlastRadiusError, RiskEngineError, etc.) propagate unchanged.
     """
     if not isinstance(policy_set, PolicySet):
         raise EvaluationError(

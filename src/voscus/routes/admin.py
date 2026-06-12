@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from flask import Blueprint, current_app, jsonify
 
 from voscus.engine.policy_engine import PolicyValidationError
@@ -9,6 +11,7 @@ from voscus.policy_provider import PolicyProvider
 from voscus.routes.support import authorize_admin, error_response, require_admin_principal
 
 admin_blueprint = Blueprint("admin", __name__)
+_log = logging.getLogger(__name__)
 
 
 @admin_blueprint.post("/admin/reload-policy")
@@ -29,9 +32,17 @@ def reload_policy():
     try:
         policy_set = provider.reload()
     except PolicyValidationError as exc:
+        _log.warning("voscus.admin.reload_failed path=%s error=%s", provider.path, exc)
         return error_response(422, "reload_failed", str(exc))
 
     snapshot = provider.snapshot()
+    _log.info(
+        "voscus.admin.reload_ok policy=%s version=%s provider_version=%d duration_ms=%.1f",
+        policy_set.name,
+        policy_set.policy_version,
+        snapshot.version,
+        snapshot.last_load_duration_ms,
+    )
     return jsonify(
         {
             "status": "ok",

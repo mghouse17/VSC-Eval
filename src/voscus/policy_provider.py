@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 from time import perf_counter
 
 from voscus.engine.policy_engine import PolicySet, load_policy_file
@@ -39,6 +39,7 @@ class PolicyProvider:
         self._last_loaded_at = datetime.now(UTC)
         self._last_load_duration_ms = last_load_duration_ms
         self._lock = RLock()
+        self._reload_lock = Lock()  # serialises concurrent reloads; not reentrant by design
 
     @classmethod
     def from_file(cls, path: str | Path) -> PolicyProvider:
@@ -64,13 +65,14 @@ class PolicyProvider:
             )
 
     def reload(self) -> PolicySet:
-        started = perf_counter()
-        policy_set = load_policy_file(self.path)
-        duration_ms = (perf_counter() - started) * 1000.0
-        loaded_at = datetime.now(UTC)
-        with self._lock:
-            self._policy_set = policy_set
-            self._version += 1
-            self._last_loaded_at = loaded_at
-            self._last_load_duration_ms = duration_ms
-        return policy_set
+        with self._reload_lock:
+            started = perf_counter()
+            policy_set = load_policy_file(self.path)  # parse outside read lock; inside reload lock
+            duration_ms = (perf_counter() - started) * 1000.0
+            loaded_at = datetime.now(UTC)
+            with self._lock:
+                self._policy_set = policy_set
+                self._version += 1
+                self._last_loaded_at = loaded_at
+                self._last_load_duration_ms = duration_ms
+            return policy_set

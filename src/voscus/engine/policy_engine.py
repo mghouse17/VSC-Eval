@@ -101,6 +101,8 @@ class PolicyEvaluationStats:
     rules_evaluated: int = 0
     payload_regex_scans: int = 0
     payload_nodes_scanned: int = 0
+    # Count of rules that matched at the triggering level only (not cumulative across levels).
+    # evaluate_policy returns on the first matching level, so only one level ever contributes.
     matched_rules: int = 0
     level_evaluated: str | None = None
     max_payload_depth: int = 0
