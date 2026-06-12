@@ -6,6 +6,7 @@ from tests.factories import make_action, make_policy_set, make_rule
 from voscus.engine.policy_engine import (
     MAX_PAYLOAD_SCAN_NODES,
     MAX_RULES_PER_LEVEL,
+    PolicyEvaluationStats,
     _eval_payload_contains_regex,
     evaluate_policy,
 )
@@ -27,10 +28,25 @@ def test_evaluate_policy_collects_all_matches_at_max_rule_count():
     assert result.matched_policy_ids[-1] == f"warn-{MAX_RULES_PER_LEVEL - 1:04d}"
 
 
+def test_evaluate_policy_stats_count_rules_evaluated():
+    rules = [
+        make_rule(id=f"warn-{i:04d}", conditions={"action_type": "code_write"})
+        for i in range(MAX_RULES_PER_LEVEL)
+    ]
+    policy = make_policy_set(warn=rules)
+    stats = PolicyEvaluationStats()
+
+    evaluate_policy(make_action(action_type="code_write"), policy, stats=stats)
+
+    assert stats.rules_evaluated == MAX_RULES_PER_LEVEL
+
+
 def test_payload_scan_limit_remains_bounded_for_large_payloads():
     payload = {f"key_{i}": f"harmless_{i}" for i in range(MAX_PAYLOAD_SCAN_NODES)}
     payload["late_secret"] = "SECRET_TOKEN"
+    stats = PolicyEvaluationStats()
 
-    result = _eval_payload_contains_regex(payload, re.compile("SECRET_TOKEN"))
+    result = _eval_payload_contains_regex(payload, re.compile("SECRET_TOKEN"), stats=stats)
 
     assert result is False
+    assert stats.payload_nodes_scanned == MAX_PAYLOAD_SCAN_NODES

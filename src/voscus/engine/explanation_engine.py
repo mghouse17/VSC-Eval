@@ -216,8 +216,8 @@ def _get_blast_radius_summary(blast_radius: SoftwareBlastRadius | BlastRadius) -
     SoftwareBlastRadius carries a pre-built human_summary; BlastRadius does not, so
     we build one from its to_dict() fields.
     """
-    if hasattr(blast_radius, "human_summary"):
-        return blast_radius.human_summary  # type: ignore[union-attr]
+    if isinstance(blast_radius, SoftwareBlastRadius):
+        return blast_radius.human_summary
 
     d = blast_radius.to_dict()
     scope = d.get("scope", "unknown")

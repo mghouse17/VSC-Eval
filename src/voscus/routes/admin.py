@@ -2,45 +2,30 @@
 
 from __future__ import annotations
 
-from flask import Blueprint, current_app, jsonify, request
-from werkzeug.exceptions import BadRequest
+from flask import Blueprint, current_app, jsonify
 
-from voscus.engine.policy_engine import PolicyValidationError, load_policy_file
+from voscus.engine.policy_engine import PolicyValidationError
+from voscus.policy_provider import PolicyProvider
+from voscus.routes.support import authorize_admin, error_response
 
 admin_blueprint = Blueprint("admin", __name__)
-
-
-def _error_response(status_code: int, code: str, message: str):
-    response = jsonify({"error": {"code": code, "message": message}})
-    response.status_code = status_code
-    return response
-
-
-def _authorize_admin():
-    expected = current_app.config.get("VOSCUS_ADMIN_KEY")
-    if not expected:
-        return _error_response(
-            503, "admin_key_not_configured", "Admin key is not configured"
-        )
-    supplied = request.headers.get("X-Voscus-Admin-Key")
-    if not supplied:
-        return _error_response(401, "missing_admin_key", "Missing X-Voscus-Admin-Key header")
-    if supplied != expected:
-        return _error_response(403, "invalid_admin_key", "Invalid admin key")
-    return None
 
 
 @admin_blueprint.post("/admin/reload-policy")
 def reload_policy():
     """Reload the policy file from disk without restarting the server."""
-    auth_error = _authorize_admin()
+    auth_error = authorize_admin()
     if auth_error is not None:
         return auth_error
 
+    provider: PolicyProvider | None = current_app.config.get("VOSCUS_POLICY_PROVIDER")
+    if provider is None:
+        return error_response(503, "policy_not_loaded", "Policy provider is not configured")
+
     try:
-        policy_set = load_policy_file(current_app.config["VOSCUS_POLICY_PATH"])
-    except (PolicyValidationError, BadRequest) as exc:
-        return _error_response(422, "reload_failed", str(exc))
+        policy_set = provider.reload()
+    except PolicyValidationError as exc:
+        return error_response(422, "reload_failed", str(exc))
 
     current_app.config["VOSCUS_POLICY_SET"] = policy_set
     return jsonify(

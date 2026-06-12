@@ -19,12 +19,17 @@ def _parse_agent_keys(raw: str) -> dict[str, str]:
     for pair in raw.split(","):
         pair = pair.strip()
         if "=" not in pair:
-            continue
+            raise ValueError(
+                f"Invalid VOSCUS_AGENT_KEYS entry {pair!r}; expected agent_id=api_key"
+            )
         agent_id, _, api_key = pair.partition("=")
         agent_id = agent_id.strip()
         api_key = api_key.strip()
-        if agent_id and api_key:
-            result[api_key] = agent_id
+        if not agent_id:
+            raise ValueError("Invalid VOSCUS_AGENT_KEYS entry: agent_id must not be empty")
+        if not api_key:
+            raise ValueError("Invalid VOSCUS_AGENT_KEYS entry: api_key must not be empty")
+        result[api_key] = agent_id
     return result
 
 

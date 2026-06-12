@@ -11,7 +11,12 @@ from tests.factories import (
 from voscus.engine.explanation_engine import Explanation
 from voscus.engine.blast_radius import SoftwareBlastRadius
 from voscus.engine.decision_engine import DecisionResult
-from voscus.engine.orchestrator import EvaluationError, EvaluationResult, evaluate_action
+from voscus.engine.orchestrator import (
+    EvaluationError,
+    EvaluationResult,
+    _to_legacy_blast_radius,
+    evaluate_action,
+)
 from voscus.engine.policy_engine import PolicySet
 from voscus.engine.types import FinalDecision
 
@@ -119,6 +124,26 @@ def test_evaluation_result_blast_radius_reflects_action():
     result = evaluate_action(action=action, policy_set=make_policy_set())
 
     assert "auth" in result.blast_radius.affected_systems
+
+
+def test_legacy_blast_radius_adapter_preserves_decision_fields():
+    action = make_action(
+        target_resource="repo:org/project",
+        payload={
+            "services": ["api", "worker"],
+            "users_affected": 10,
+            "is_reversible": False,
+        },
+    )
+    result = evaluate_action(action=action, policy_set=make_policy_set())
+
+    legacy = _to_legacy_blast_radius(action, result.blast_radius)
+
+    assert legacy.affected_systems == ["api", "worker"]
+    assert legacy.affected_resources == ["repo:org/project"]
+    assert legacy.scope == result.blast_radius.scope
+    assert legacy.reversible is False
+    assert legacy.estimated_users_affected == 10
 
 
 def test_evaluation_result_explanation_has_narrative():

@@ -146,6 +146,72 @@ def test_valid_admin_key_triggers_policy_reload():
     assert "policy" in body
 
 
+def test_policy_reload_replaces_active_policy(tmp_path):
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(
+        "\n".join(
+            [
+                'schema_version: "1.0"',
+                'policy_version: "first"',
+                'name: "first-policy"',
+                'source: "test"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    class ReloadConfig(SecurityTestConfig):
+        VOSCUS_POLICY_PATH = str(policy_path)
+
+    app = create_app(ReloadConfig)
+    policy_path.write_text(
+        "\n".join(
+            [
+                'schema_version: "1.0"',
+                'policy_version: "second"',
+                'name: "second-policy"',
+                'source: "test"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    response = app.test_client().post("/admin/reload-policy", headers=_admin_headers())
+
+    assert response.status_code == 200
+    provider = app.config["VOSCUS_POLICY_PROVIDER"]
+    assert provider.get().name == "second-policy"
+    assert provider.version == 2
+
+
+def test_failed_policy_reload_preserves_previous_policy(tmp_path):
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(
+        "\n".join(
+            [
+                'schema_version: "1.0"',
+                'policy_version: "first"',
+                'name: "first-policy"',
+                'source: "test"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    class ReloadConfig(SecurityTestConfig):
+        VOSCUS_POLICY_PATH = str(policy_path)
+
+    app = create_app(ReloadConfig)
+    provider = app.config["VOSCUS_POLICY_PROVIDER"]
+    policy_path.write_text("not: a valid policy\n", encoding="utf-8")
+
+    response = app.test_client().post("/admin/reload-policy", headers=_admin_headers())
+
+    assert response.status_code == 422
+    assert provider.get().name == "first-policy"
+    assert provider.version == 1
+
+
 # ---------------------------------------------------------------------------
 # D: Decision outcome invariants (engine-level, not HTTP)
 # ---------------------------------------------------------------------------

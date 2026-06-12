@@ -8,6 +8,7 @@ No LLMs, ML models, external APIs, database calls, or network access.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Any, Callable, NamedTuple
 
 from voscus.engine.action_schema import Action
@@ -242,9 +243,8 @@ def _infer_affected_systems(action: Action, payload: dict[str, Any]) -> list[str
         if filtered:
             return sorted(set(filtered))
 
-    all_files: list[Any] = list(files_changed_raw or []) + list(target_files_raw or [])
     inferred: set[str] = set()
-    for path in all_files:
+    for path in chain(files_changed_raw or [], target_files_raw or []):
         if not isinstance(path, str):
             continue
         for rule in _PATH_INFERENCE_RULES:

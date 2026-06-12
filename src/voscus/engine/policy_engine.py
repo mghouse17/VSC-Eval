@@ -93,6 +93,15 @@ class ScanState:
     nodes_scanned: int = 0
 
 
+@dataclass
+class PolicyEvaluationStats:
+    """Optional counters for observing policy evaluation cost in tests or telemetry."""
+
+    rules_evaluated: int = 0
+    payload_regex_scans: int = 0
+    payload_nodes_scanned: int = 0
+
+
 # When adding a new operator:
 #   1. Add the key to SPECIALIZED_CONDITION_KEYS
 #   2. Add a condition type here (if the operator has structured state)
@@ -172,7 +181,12 @@ class PolicyEvaluationResult:
         }
 
 
-def evaluate_policy(action: Action, policy_set: PolicySet) -> PolicyEvaluationResult:
+def evaluate_policy(
+    action: Action,
+    policy_set: PolicySet,
+    *,
+    stats: PolicyEvaluationStats | None = None,
+) -> PolicyEvaluationResult:
     """Evaluate a policy set against an action and return a deterministic result."""
     for level_name, decision in POLICY_LEVEL_PRIORITY:
         rules: list[PolicyRule] = getattr(policy_set, level_name)
@@ -185,7 +199,7 @@ def evaluate_policy(action: Action, policy_set: PolicySet) -> PolicyEvaluationRe
         #       audit: collect all matches (current default). fast: stop after first match.
         # pylint: enable=fixme
         matched = sorted(
-            [r for r in rules if _matches_rule(action, r)],
+            [r for r in rules if _matches_rule(action, r, stats=stats)],
             key=lambda r: r.id,
         )
         if matched:
@@ -459,14 +473,17 @@ def _parse_pii_columns(
     )
 
 
-def _scan_payload_for_regex(
+def _scan_payload_for_regex(  # pylint: disable=too-many-return-statements
     value: Any,
     pattern: re.Pattern[str],
     depth: int,
     state: ScanState,
+    stats: PolicyEvaluationStats | None = None,
 ) -> bool:
     """Recursively scan all string values in a payload structure for a regex match."""
     state.nodes_scanned += 1
+    if stats is not None:
+        stats.payload_nodes_scanned += 1
     if state.nodes_scanned >= MAX_PAYLOAD_SCAN_NODES:
         return False
     if depth >= MAX_PAYLOAD_PATH_DEPTH:
@@ -474,25 +491,33 @@ def _scan_payload_for_regex(
     if isinstance(value, str):
         return _apply_regex(pattern, value)
     if isinstance(value, dict):
-        return any(
-            _scan_payload_for_regex(v, pattern, depth + 1, state)
-            for v in value.values()
-        )
+        for v in value.values():
+            if _scan_payload_for_regex(v, pattern, depth + 1, state, stats):
+                return True
+            if state.nodes_scanned >= MAX_PAYLOAD_SCAN_NODES:
+                return False
+        return False
     if isinstance(value, list):
-        return any(
-            _scan_payload_for_regex(item, pattern, depth + 1, state)
-            for item in value
-        )
+        for item in value:
+            if _scan_payload_for_regex(item, pattern, depth + 1, state, stats):
+                return True
+            if state.nodes_scanned >= MAX_PAYLOAD_SCAN_NODES:
+                return False
+        return False
     # int, float, bool, None — skip
     return False
 
 
 def _eval_payload_contains_regex(
-    payload: dict[str, Any], pattern: re.Pattern[str]
+    payload: dict[str, Any],
+    pattern: re.Pattern[str],
+    stats: PolicyEvaluationStats | None = None,
 ) -> bool:
     """Evaluate a payload_contains_regex condition against a payload."""
+    if stats is not None:
+        stats.payload_regex_scans += 1
     state = ScanState()
-    return _scan_payload_for_regex(payload, pattern, depth=0, state=state)
+    return _scan_payload_for_regex(payload, pattern, depth=0, state=state, stats=stats)
 
 
 def _cmp_gt(a: float, b: float) -> bool:
@@ -542,10 +567,12 @@ def _eval_pii_columns(
 
 
 def _apply_payload_contains_regex(
-    action: Action, spec: SpecializedConditionValue
+    action: Action,
+    spec: SpecializedConditionValue,
+    stats: PolicyEvaluationStats | None = None,
 ) -> bool:
     """Adapter: evaluate payload_contains_regex against an action."""
-    return _eval_payload_contains_regex(action.payload, spec)  # type: ignore[arg-type]
+    return _eval_payload_contains_regex(action.payload, spec, stats=stats)  # type: ignore[arg-type]
 
 
 def _apply_row_count(
@@ -678,8 +705,15 @@ def _values_equal(actual: Any, expected: Any) -> bool:
     return actual == expected
 
 
-def _matches_rule(action: Action, rule: PolicyRule) -> bool:
+def _matches_rule(  # pylint: disable=too-many-branches
+    action: Action,
+    rule: PolicyRule,
+    *,
+    stats: PolicyEvaluationStats | None,
+) -> bool:
     """Return True if all rule conditions (exact, regex, and specialized) match the action."""
+    if stats is not None:
+        stats.rules_evaluated += 1
     for key, expected in rule.conditions.items():
         if key in SUPPORTED_DIRECT_CONDITION_FIELDS:
             if not _values_equal(getattr(action, key), expected):
@@ -702,6 +736,10 @@ def _matches_rule(action: Action, rule: PolicyRule) -> bool:
         if not _apply_regex(pattern, actual_str):
             return False
     for key, spec in rule.specialized_conditions.items():
-        if not _SPECIALIZED_CONDITION_EVALUATORS[key](action, spec):
+        if key == "payload_contains_regex":
+            matched = _apply_payload_contains_regex(action, spec, stats=stats)
+        else:
+            matched = _SPECIALIZED_CONDITION_EVALUATORS[key](action, spec)
+        if not matched:
             return False
     return True

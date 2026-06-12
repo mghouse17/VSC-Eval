@@ -71,14 +71,7 @@ def evaluate_action(
         users_affected=sbr.affected_users,
     )
 
-    # Derive the legacy BlastRadius that make_decision expects from the richer SoftwareBlastRadius.
-    legacy_blast = BlastRadius(
-        affected_systems=sbr.affected_systems,
-        affected_resources=[normalized_action.target_resource],
-        scope=sbr.scope,
-        reversible=sbr.is_reversible,
-        estimated_users_affected=sbr.affected_users if sbr.affected_users > 0 else None,
-    )
+    legacy_blast = _to_legacy_blast_radius(normalized_action, sbr)
 
     decision_result = make_decision(normalized_action, policy_result, risk_score, legacy_blast)
     explanation = build_explanation(normalized_action, decision_result, sbr)
@@ -87,4 +80,17 @@ def evaluate_action(
         decision_result=decision_result,
         blast_radius=sbr,
         explanation=explanation,
+    )
+
+
+def _to_legacy_blast_radius(action: Action, blast_radius: SoftwareBlastRadius) -> BlastRadius:
+    """Adapt SoftwareBlastRadius to the legacy DecisionEngine BlastRadius input."""
+    return BlastRadius(
+        affected_systems=blast_radius.affected_systems,
+        affected_resources=[action.target_resource],
+        scope=blast_radius.scope,
+        reversible=blast_radius.is_reversible,
+        estimated_users_affected=(
+            blast_radius.affected_users if blast_radius.affected_users > 0 else None
+        ),
     )

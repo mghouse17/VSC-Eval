@@ -20,6 +20,25 @@ from voscus.engine.types import (
     ActionValidationError,
     ExecutionScope,
 )
+from voscus.engine.validation import (
+    ensure_mapping,
+    reject_unknown_keys,
+    require_keys,
+)
+
+__all__ = [
+    "SCHEMA_VERSION",
+    "Action",
+    "ActionContext",
+    "ActionPermissions",
+    "ActionReversibility",
+    "ActionValidationError",
+    "is_valid_action_type",
+    "is_valid_execution_scope",
+    "normalize_action_type",
+    "normalize_execution_scope",
+    "validate_action_dict",
+]
 
 SCHEMA_VERSION = "0.2.0"
 
@@ -142,9 +161,9 @@ class ActionContext:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
         """Create an action context from a dictionary."""
-        _ensure_mapping("context", data)
-        _reject_unknown_keys(data, CONTEXT_FIELDS, "context")
-        _require_keys(data, ["goal", "environment"], "context")
+        ensure_mapping("context", data, ActionValidationError)
+        reject_unknown_keys(data, CONTEXT_FIELDS, "context", ActionValidationError)
+        require_keys(data, ["goal", "environment"], "context", ActionValidationError)
         return cls(
             goal=data["goal"],
             plan=data.get("plan"),
@@ -176,9 +195,14 @@ class ActionPermissions:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
         """Create action permissions from a dictionary."""
-        _ensure_mapping("permissions", data)
-        _reject_unknown_keys(data, PERMISSIONS_FIELDS, "permissions")
-        _require_keys(data, ["roles", "can_override", "requires_approval"], "permissions")
+        ensure_mapping("permissions", data, ActionValidationError)
+        reject_unknown_keys(data, PERMISSIONS_FIELDS, "permissions", ActionValidationError)
+        require_keys(
+            data,
+            ["roles", "can_override", "requires_approval"],
+            "permissions",
+            ActionValidationError,
+        )
         return cls(
             roles=data["roles"],
             can_override=data["can_override"],
@@ -210,9 +234,14 @@ class ActionReversibility:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
         """Create action reversibility details from a dictionary."""
-        _ensure_mapping("reversibility", data)
-        _reject_unknown_keys(data, REVERSIBILITY_FIELDS, "reversibility")
-        _require_keys(data, ["is_reversible", "difficulty"], "reversibility")
+        ensure_mapping("reversibility", data, ActionValidationError)
+        reject_unknown_keys(data, REVERSIBILITY_FIELDS, "reversibility", ActionValidationError)
+        require_keys(
+            data,
+            ["is_reversible", "difficulty"],
+            "reversibility",
+            ActionValidationError,
+        )
         return cls(
             is_reversible=data["is_reversible"],
             difficulty=data["difficulty"],
@@ -319,9 +348,9 @@ class Action:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
         """Create an action from a dictionary, normalizing missing id/timestamp."""
-        _ensure_mapping("action", data)
-        _reject_unknown_keys(data, ACTION_FIELDS, "action")
-        _require_keys(data, sorted(NORMALIZABLE_ACTION_FIELDS), "action")
+        ensure_mapping("action", data, ActionValidationError)
+        reject_unknown_keys(data, ACTION_FIELDS, "action", ActionValidationError)
+        require_keys(data, sorted(NORMALIZABLE_ACTION_FIELDS), "action", ActionValidationError)
         return cls(
             id=data.get("id"),
             timestamp=data.get("timestamp"),
@@ -342,7 +371,7 @@ def validate_action_dict(data: dict[str, Any]) -> None:
 
     Unlike from_dict, this requires id and timestamp to be explicitly present.
     """
-    _ensure_mapping("action", data)
+    ensure_mapping("action", data, ActionValidationError)
     for field_name in ["id", "timestamp"]:
         if field_name not in data or data[field_name] is None:
             raise ActionValidationError(f"Missing required action field(s): {field_name}")
@@ -369,24 +398,3 @@ def _validate_non_empty_string(name: str, value: Any) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ActionValidationError(f"{name} must be a non-empty string")
 
-
-def _ensure_mapping(name: str, value: Any) -> None:
-    """Raise a validation error when a value is not a dictionary."""
-    if not isinstance(value, dict):
-        raise ActionValidationError(f"{name} must be a dictionary")
-
-
-def _require_keys(data: dict[str, Any], keys: list[str], scope: str) -> None:
-    """Raise a validation error when required dictionary keys are missing."""
-    missing = [key for key in keys if key not in data]
-    if missing:
-        missing_fields = ", ".join(missing)
-        raise ActionValidationError(f"Missing required {scope} field(s): {missing_fields}")
-
-
-def _reject_unknown_keys(data: dict[str, Any], allowed_keys: frozenset[str], scope: str) -> None:
-    """Raise a validation error when a dictionary contains fields outside the schema."""
-    unknown = sorted(set(data) - allowed_keys)
-    if unknown:
-        unknown_fields = ", ".join(unknown)
-        raise ActionValidationError(f"Unknown {scope} field(s): {unknown_fields}")
