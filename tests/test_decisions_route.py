@@ -111,7 +111,7 @@ def test_decisions_endpoint_rejects_schema_validation_errors():
     response = _client().post("/decisions", json=payload, headers=_headers())
 
     assert response.status_code == 400
-    assert response.get_json()["error"]["code"] == "validation_error"
+    assert response.get_json()["error"]["code"] == "invalid_action"
     assert "payload must be a dictionary" in response.get_json()["error"]["message"]
 
 
@@ -163,12 +163,17 @@ def test_decisions_endpoint_allow_returns_correct_decision():
     assert body["triggered_rules"] == []
 
 
-def test_decisions_endpoint_records_internal_policy_stats():
-    app = create_app(DecisionTestConfig)
-    response = app.test_client().post("/decisions", json=_valid_payload(), headers=_headers())
+def test_decisions_endpoint_engine_error_returns_500():
+    """Engine-level errors (RiskEngineError, etc.) must return 500, not 400."""
+    from unittest.mock import patch
 
-    assert response.status_code == 200
-    stats = app.config["VOSCUS_LAST_POLICY_EVALUATION_STATS"]
-    assert stats.rules_evaluated > 0
-    assert stats.matched_rules >= 1
-    assert stats.level_evaluated == "hard_blocks"
+    from voscus.engine.risk_engine import RiskEngineError
+
+    with patch(
+        "voscus.routes.decisions.evaluate_action",
+        side_effect=RiskEngineError("simulated engine failure"),
+    ):
+        response = _client().post("/decisions", json=_valid_payload(), headers=_headers())
+
+    assert response.status_code == 500
+    assert response.get_json()["error"]["code"] == "engine_error"

@@ -32,6 +32,31 @@ def test_check_agent_api_key_returns_principal_for_valid_key():
     assert result.principal == AuthenticatedPrincipal(kind="agent", id="agent-1")
 
 
+def test_check_agent_api_key_matches_second_key_in_multi_key_config():
+    app = Flask(__name__)
+    app.config["VOSCUS_AGENT_KEYS"] = {"first-key": "agent-first", "second-key": "agent-second"}
+    app.config["VOSCUS_ADMIN_KEY"] = "admin-key"
+
+    with app.test_request_context(headers={"X-Voscus-API-Key": "second-key"}):
+        result = check_agent_api_key()
+
+    assert result.error is None
+    assert result.principal == AuthenticatedPrincipal(kind="agent", id="agent-second")
+
+
+def test_check_agent_api_key_rejects_invalid_key_even_with_multiple_configured():
+    app = Flask(__name__)
+    app.config["VOSCUS_AGENT_KEYS"] = {"key-a": "agent-a", "key-b": "agent-b"}
+    app.config["VOSCUS_ADMIN_KEY"] = "admin-key"
+
+    with app.test_request_context(headers={"X-Voscus-API-Key": "not-a-key"}):
+        result = check_agent_api_key()
+
+    assert result.principal is None
+    assert result.error is not None
+    assert result.error.status_code == 403
+
+
 def test_check_agent_api_key_returns_error_for_missing_key():
     app = _app()
 

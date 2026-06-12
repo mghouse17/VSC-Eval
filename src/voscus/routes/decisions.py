@@ -28,7 +28,7 @@ def handle_request_entity_too_large(_: RequestEntityTooLarge):
 
 
 @decisions_blueprint.post("/decisions")
-def create_decision():
+def create_decision():  # pylint: disable=too-many-return-statements
     auth_result = check_agent_api_key()
     if auth_result.error is not None:
         return auth_result.error
@@ -57,15 +57,9 @@ def create_decision():
             policy_set=policy_set,
             context=EvaluationContext(policy_stats=policy_stats),
         )
-    except (
-        ActionValidationError,
-        BlastRadiusError,
-        DecisionEngineError,
-        EvaluationError,
-        PolicyValidationError,
-        RiskEngineError,
-    ) as exc:
-        return error_response(400, "validation_error", str(exc))
+    except (ActionValidationError, BlastRadiusError) as exc:
+        return error_response(400, "invalid_action", str(exc))
+    except (RiskEngineError, PolicyValidationError, DecisionEngineError, EvaluationError) as exc:
+        return error_response(500, "engine_error", str(exc))
 
-    current_app.config["VOSCUS_LAST_POLICY_EVALUATION_STATS"] = policy_stats
     return jsonify(result.to_dict())

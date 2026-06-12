@@ -54,10 +54,15 @@ def check_agent_api_key() -> AuthResult:
         return AuthResult(
             error=error_response(401, "missing_api_key", "Missing X-Voscus-API-Key header")
         )
-    agent_id = agent_keys.get(supplied)
-    if agent_id is None:
+    # Iterate all keys with constant-time comparison to prevent timing attacks.
+    # No early break on match — always evaluate every key.
+    matched_agent_id: str | None = None
+    for known_key, agent_id in agent_keys.items():
+        if hmac.compare_digest(supplied, known_key):
+            matched_agent_id = agent_id
+    if matched_agent_id is None:
         return AuthResult(error=error_response(403, "invalid_api_key", "Invalid API key"))
-    return AuthResult(principal=AuthenticatedPrincipal(kind="agent", id=agent_id))
+    return AuthResult(principal=AuthenticatedPrincipal(kind="agent", id=matched_agent_id))
 
 
 def authorize_admin() -> AuthResult:

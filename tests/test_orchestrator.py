@@ -148,6 +148,24 @@ def test_legacy_blast_radius_adapter_preserves_decision_fields():
     assert legacy.estimated_users_affected == 10
 
 
+def test_legacy_blast_radius_adapter_preserves_zero_users():
+    from voscus.engine.blast_radius import SoftwareBlastRadius
+
+    action = make_action(target_resource="repo:org/project")
+    sbr = SoftwareBlastRadius(
+        scope="local",
+        affected_systems=["github"],
+        affected_users=0,
+        is_reversible=True,
+        recovery_difficulty="trivial",
+        recovery_time_minutes=5,
+        human_summary="No users affected.",
+    )
+    legacy = _to_legacy_blast_radius(action, sbr)
+
+    assert legacy.estimated_users_affected == 0
+
+
 def test_evaluation_result_explanation_has_narrative():
     result = evaluate_action(
         action=make_action(),

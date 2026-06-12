@@ -111,7 +111,5 @@ def _to_legacy_blast_radius(action: Action, blast_radius: SoftwareBlastRadius) -
         affected_resources=[action.target_resource],
         scope=blast_radius.scope,
         reversible=blast_radius.is_reversible,
-        estimated_users_affected=(
-            blast_radius.affected_users if blast_radius.affected_users > 0 else None
-        ),
+        estimated_users_affected=blast_radius.affected_users,
     )
