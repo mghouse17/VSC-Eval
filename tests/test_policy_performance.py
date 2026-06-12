@@ -39,6 +39,8 @@ def test_evaluate_policy_stats_count_rules_evaluated():
     evaluate_policy(make_action(action_type="code_write"), policy, stats=stats)
 
     assert stats.rules_evaluated == MAX_RULES_PER_LEVEL
+    assert stats.matched_rules == MAX_RULES_PER_LEVEL
+    assert stats.level_evaluated == "warn"
 
 
 def test_payload_scan_limit_remains_bounded_for_large_payloads():
@@ -50,3 +52,5 @@ def test_payload_scan_limit_remains_bounded_for_large_payloads():
 
     assert result is False
     assert stats.payload_nodes_scanned == MAX_PAYLOAD_SCAN_NODES
+    assert stats.max_payload_depth == 1
+    assert stats.payload_scan_stop_reason == "node_limit"

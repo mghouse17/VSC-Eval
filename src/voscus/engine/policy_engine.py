@@ -12,6 +12,7 @@ import yaml
 
 from voscus.engine.action_schema import Action
 from voscus.engine.types import PolicyDecision
+from voscus.engine.validation import validate_non_empty_string
 
 PolicyConditionValue = str | bool | int | float | None
 PolicyConditions = dict[str, PolicyConditionValue]
@@ -100,6 +101,10 @@ class PolicyEvaluationStats:
     rules_evaluated: int = 0
     payload_regex_scans: int = 0
     payload_nodes_scanned: int = 0
+    matched_rules: int = 0
+    level_evaluated: str | None = None
+    max_payload_depth: int = 0
+    payload_scan_stop_reason: str | None = None
 
 
 # When adding a new operator:
@@ -137,9 +142,15 @@ class PolicySet:
     policy_version: str
     name: str
     source: str
-    hard_blocks: list[PolicyRule]
-    require_approval: list[PolicyRule]
-    warn: list[PolicyRule]
+    hard_blocks: tuple[PolicyRule, ...]
+    require_approval: tuple[PolicyRule, ...]
+    warn: tuple[PolicyRule, ...]
+
+    def __post_init__(self) -> None:
+        for field_name in ("hard_blocks", "require_approval", "warn"):
+            raw = getattr(self, field_name)
+            if not isinstance(raw, tuple):
+                object.__setattr__(self, field_name, tuple(raw))
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -189,7 +200,7 @@ def evaluate_policy(
 ) -> PolicyEvaluationResult:
     """Evaluate a policy set against an action and return a deterministic result."""
     for level_name, decision in POLICY_LEVEL_PRIORITY:
-        rules: list[PolicyRule] = getattr(policy_set, level_name)
+        rules: tuple[PolicyRule, ...] = getattr(policy_set, level_name)
         # All rules at this level are evaluated intentionally — auditability over short-circuit.
         # Early exit on the first match would hide subsequent rule triggers from audit logs and
         # weaken multi-rule explanation coverage.
@@ -202,6 +213,9 @@ def evaluate_policy(
             [r for r in rules if _matches_rule(action, r, stats=stats)],
             key=lambda r: r.id,
         )
+        if stats is not None and matched:
+            stats.matched_rules = len(matched)
+            stats.level_evaluated = level_name
         if matched:
             return PolicyEvaluationResult(
                 decision=decision,
@@ -258,7 +272,7 @@ def _parse_policy_dict(data: Any) -> PolicySet:
     source = _validate_non_empty_string("source", data["source"])
     seen_ids: dict[str, str] = {}
 
-    def _get_level(key: str) -> list[PolicyRule]:
+    def _get_level(key: str) -> tuple[PolicyRule, ...]:
         raw = data.get(key)
         return _parse_rule_list(raw if raw is not None else [], key, seen_ids)
 
@@ -273,7 +287,7 @@ def _parse_policy_dict(data: Any) -> PolicySet:
     )
 
 
-def _parse_rule_list(rules: Any, level: str, seen_ids: dict[str, str]) -> list[PolicyRule]:
+def _parse_rule_list(rules: Any, level: str, seen_ids: dict[str, str]) -> tuple[PolicyRule, ...]:
     """Validate and parse a list of rule dicts for a given policy level."""
     if not isinstance(rules, list):
         raise PolicyValidationError(f"{level!r} must be a list")
@@ -281,7 +295,7 @@ def _parse_rule_list(rules: Any, level: str, seen_ids: dict[str, str]) -> list[P
         raise PolicyValidationError(
             f"{level!r} exceeds maximum rule count of {MAX_RULES_PER_LEVEL}"
         )
-    return [_parse_rule(rule, level, seen_ids) for rule in rules]
+    return tuple(_parse_rule(rule, level, seen_ids) for rule in rules)
 
 
 def _parse_rule(data: Any, level: str, seen_ids: dict[str, str]) -> PolicyRule:
@@ -473,7 +487,7 @@ def _parse_pii_columns(
     )
 
 
-def _scan_payload_for_regex(  # pylint: disable=too-many-return-statements
+def _scan_payload_for_regex(  # pylint: disable=too-many-return-statements,too-many-branches
     value: Any,
     pattern: re.Pattern[str],
     depth: int,
@@ -484,9 +498,14 @@ def _scan_payload_for_regex(  # pylint: disable=too-many-return-statements
     state.nodes_scanned += 1
     if stats is not None:
         stats.payload_nodes_scanned += 1
+        stats.max_payload_depth = max(stats.max_payload_depth, depth)
     if state.nodes_scanned >= MAX_PAYLOAD_SCAN_NODES:
+        if stats is not None:
+            stats.payload_scan_stop_reason = "node_limit"
         return False
     if depth >= MAX_PAYLOAD_PATH_DEPTH:
+        if stats is not None:
+            stats.payload_scan_stop_reason = "depth_limit"
         return False
     if isinstance(value, str):
         return _apply_regex(pattern, value)
@@ -576,16 +595,22 @@ def _apply_payload_contains_regex(
 
 
 def _apply_row_count(
-    action: Action, spec: SpecializedConditionValue
+    action: Action,
+    spec: SpecializedConditionValue,
+    stats: PolicyEvaluationStats | None = None,
 ) -> bool:
     """Adapter: evaluate row_count against an action."""
+    _ = stats
     return _eval_row_count(action.payload, spec)  # type: ignore[arg-type]
 
 
 def _apply_pii_columns(
-    action: Action, spec: SpecializedConditionValue
+    action: Action,
+    spec: SpecializedConditionValue,
+    stats: PolicyEvaluationStats | None = None,
 ) -> bool:
     """Adapter: evaluate pii_columns against an action."""
+    _ = stats
     return _eval_pii_columns(action.payload, spec)  # type: ignore[arg-type]
 
 
@@ -614,7 +639,7 @@ _SPECIALIZED_CONDITION_PARSERS: MappingProxyType[
 
 _SPECIALIZED_CONDITION_EVALUATORS: MappingProxyType[
     str,
-    Callable[[Action, SpecializedConditionValue], bool],
+    Callable[[Action, SpecializedConditionValue, PolicyEvaluationStats | None], bool],
 ] = MappingProxyType(
     {
         "payload_contains_regex": _apply_payload_contains_regex,
@@ -677,12 +702,7 @@ def _apply_regex(pattern: re.Pattern[str], value: str) -> bool:
 
 def _validate_non_empty_string(field_name: str, value: Any) -> str:
     """Validate and return a non-empty stripped string, raising PolicyValidationError if invalid."""
-    if not isinstance(value, str):
-        raise PolicyValidationError(f"{field_name} must be a string")
-    stripped = value.strip()
-    if not stripped:
-        raise PolicyValidationError(f"{field_name} must be a non-empty string")
-    return stripped
+    return validate_non_empty_string(field_name, value, PolicyValidationError)
 
 
 def _resolve_payload_path(payload: dict[str, Any], path: str) -> Any:
@@ -736,10 +756,7 @@ def _matches_rule(  # pylint: disable=too-many-branches
         if not _apply_regex(pattern, actual_str):
             return False
     for key, spec in rule.specialized_conditions.items():
-        if key == "payload_contains_regex":
-            matched = _apply_payload_contains_regex(action, spec, stats=stats)
-        else:
-            matched = _SPECIALIZED_CONDITION_EVALUATORS[key](action, spec)
+        matched = _SPECIALIZED_CONDITION_EVALUATORS[key](action, spec, stats)
         if not matched:
             return False
     return True

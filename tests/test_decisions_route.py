@@ -161,3 +161,14 @@ def test_decisions_endpoint_allow_returns_correct_decision():
     body = response.get_json()
     assert body["decision"] == "ALLOW"
     assert body["triggered_rules"] == []
+
+
+def test_decisions_endpoint_records_internal_policy_stats():
+    app = create_app(DecisionTestConfig)
+    response = app.test_client().post("/decisions", json=_valid_payload(), headers=_headers())
+
+    assert response.status_code == 200
+    stats = app.config["VOSCUS_LAST_POLICY_EVALUATION_STATS"]
+    assert stats.rules_evaluated > 0
+    assert stats.matched_rules >= 1
+    assert stats.level_evaluated == "hard_blocks"

@@ -12,6 +12,7 @@ from typing import Any
 from voscus.engine.action_schema import Action
 from voscus.engine.risk_score import RiskScore, RiskWeights
 from voscus.engine.types import ActionType
+from voscus.engine.validation import validate_non_negative_int
 
 
 class RiskEngineError(ValueError):
@@ -40,12 +41,7 @@ RISK_ENGINE_WEIGHTS = RiskWeights(
 
 def _validate_count(name: str, value: Any) -> None:
     """Raise RiskEngineError if value is not a non-negative int (bools rejected)."""
-    if isinstance(value, bool):
-        raise RiskEngineError(f"{name} must be an int, got bool")
-    if not isinstance(value, int):
-        raise RiskEngineError(f"{name} must be an int, got {type(value).__name__!r}")
-    if value < 0:
-        raise RiskEngineError(f"{name} must be >= 0, got {value!r}")
+    validate_non_negative_int(name, value, RiskEngineError)
 
 
 def _is_production(action: Action) -> bool:

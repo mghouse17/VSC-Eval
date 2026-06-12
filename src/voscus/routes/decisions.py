@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
-from flask import Blueprint, current_app, jsonify, request
-from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
+from flask import Blueprint, current_app, jsonify
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from voscus.engine.action_schema import ActionValidationError
 from voscus.engine.blast_radius import BlastRadiusError
 from voscus.engine.decision_engine import DecisionEngineError
-from voscus.engine.orchestrator import EvaluationError, evaluate_action
-from voscus.engine.policy_engine import PolicyValidationError
+from voscus.engine.orchestrator import EvaluationContext, EvaluationError, evaluate_action
+from voscus.engine.policy_engine import PolicyEvaluationStats, PolicyValidationError
 from voscus.engine.risk_engine import RiskEngineError
 from voscus.policy_provider import PolicyProvider
-from voscus.routes.support import check_agent_api_key, error_response
+from voscus.routes.support import (
+    check_agent_api_key,
+    error_response,
+    load_json_object_request,
+    require_agent_for_action,
+)
 
 decisions_blueprint = Blueprint("decisions", __name__)
 
@@ -22,54 +27,35 @@ def handle_request_entity_too_large(_: RequestEntityTooLarge):
     return error_response(413, "payload_too_large", "Request payload is too large")
 
 
-def _load_request_data():
-    try:
-        data = request.get_json(force=False, silent=False)
-    except BadRequest:
-        return None, error_response(400, "invalid_json", "Request body must be valid JSON")
-
-    if not isinstance(data, dict):
-        return None, error_response(
-            400, "invalid_request", "Request body must be a JSON object"
-        )
-
-    missing = [key for key in ("action",) if key not in data]
-    if missing:
-        message = f"Missing required request field(s): {', '.join(missing)}"
-        return None, error_response(400, "invalid_request", message)
-
-    return data, None
-
-
 @decisions_blueprint.post("/decisions")
 def create_decision():
-    agent_id, auth_error = check_agent_api_key()
-    if auth_error is not None:
-        return auth_error
+    auth_result = check_agent_api_key()
+    if auth_result.error is not None:
+        return auth_result.error
 
-    data, request_error = _load_request_data()
-    if request_error is not None:
-        return request_error
+    request_result = load_json_object_request(required_fields=("action",))
+    if request_result.error is not None:
+        return request_result.error
+    data = request_result.data
+    assert data is not None
+    assert auth_result.principal is not None
 
     action_data = data["action"]
-    if isinstance(action_data, dict):
-        action_agent_id = action_data.get("agent_id")
-        if action_agent_id != agent_id:
-            return error_response(
-                403, "agent_id_mismatch", "API key does not match action agent_id"
-            )
+    authorization = require_agent_for_action(auth_result.principal, action_data)
+    if authorization.error is not None:
+        return authorization.error
 
     provider: PolicyProvider | None = current_app.config.get("VOSCUS_POLICY_PROVIDER")
-    policy_set = (
-        provider.get() if provider is not None else current_app.config.get("VOSCUS_POLICY_SET")
-    )
-    if policy_set is None:
+    if provider is None:
         return error_response(503, "policy_not_loaded", "Policy set is not loaded")
+    policy_set = provider.get()
+    policy_stats = PolicyEvaluationStats()
 
     try:
         result = evaluate_action(
             action=action_data,
             policy_set=policy_set,
+            context=EvaluationContext(policy_stats=policy_stats),
         )
     except (
         ActionValidationError,
@@ -81,4 +67,5 @@ def create_decision():
     ) as exc:
         return error_response(400, "validation_error", str(exc))
 
+    current_app.config["VOSCUS_LAST_POLICY_EVALUATION_STATS"] = policy_stats
     return jsonify(result.to_dict())

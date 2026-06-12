@@ -12,11 +12,13 @@ from voscus.engine.explanation_engine import Explanation
 from voscus.engine.blast_radius import SoftwareBlastRadius
 from voscus.engine.decision_engine import DecisionResult
 from voscus.engine.orchestrator import (
+    EvaluationContext,
     EvaluationError,
     EvaluationResult,
     _to_legacy_blast_radius,
     evaluate_action,
 )
+from voscus.engine.policy_engine import PolicyEvaluationStats
 from voscus.engine.policy_engine import PolicySet
 from voscus.engine.types import FinalDecision
 
@@ -163,3 +165,16 @@ def test_evaluation_result_block_explanation_has_triggered_rule():
     assert result.decision_result.decision == FinalDecision.BLOCK
     assert result.explanation.triggered_rule is not None
     assert result.explanation.triggered_rule.id == "block-everything"
+
+
+def test_evaluate_action_updates_policy_stats_from_context():
+    stats = PolicyEvaluationStats()
+    context = EvaluationContext(policy_stats=stats)
+    policy = make_policy_set(warn=[make_rule(id="warn-code-write")])
+
+    result = evaluate_action(action=make_action(), policy_set=policy, context=context)
+
+    assert result.decision_result.decision == FinalDecision.WARN
+    assert stats.rules_evaluated == 1
+    assert stats.matched_rules == 1
+    assert stats.level_evaluated == "warn"

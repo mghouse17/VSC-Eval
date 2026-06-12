@@ -144,6 +144,9 @@ def test_valid_admin_key_triggers_policy_reload():
     body = response.get_json()
     assert body["status"] == "ok"
     assert "policy" in body
+    assert body["policy"]["provider_version"] == 2
+    assert body["policy"]["reload_scope"] == "process"
+    assert body["policy"]["reload_duration_ms"] >= 0.0
 
 
 def test_policy_reload_replaces_active_policy(tmp_path):
@@ -181,7 +184,7 @@ def test_policy_reload_replaces_active_policy(tmp_path):
     assert response.status_code == 200
     provider = app.config["VOSCUS_POLICY_PROVIDER"]
     assert provider.get().name == "second-policy"
-    assert provider.version == 2
+    assert provider.snapshot().version == 2
 
 
 def test_failed_policy_reload_preserves_previous_policy(tmp_path):
@@ -209,7 +212,7 @@ def test_failed_policy_reload_preserves_previous_policy(tmp_path):
 
     assert response.status_code == 422
     assert provider.get().name == "first-policy"
-    assert provider.version == 1
+    assert provider.snapshot().version == 1
 
 
 # ---------------------------------------------------------------------------

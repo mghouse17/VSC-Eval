@@ -62,9 +62,9 @@ def make_policy_set(**overrides) -> PolicySet:
         "policy_version": "2026.06.09",
         "name": "test-policy",
         "source": "test",
-        "hard_blocks": [],
-        "require_approval": [],
-        "warn": [],
+        "hard_blocks": (),
+        "require_approval": (),
+        "warn": (),
     }
     defaults.update(overrides)
     return PolicySet(**defaults)

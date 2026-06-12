@@ -9,13 +9,25 @@ from voscus.engine.action_schema import Action, validate_action_dict
 from voscus.engine.blast_radius import SoftwareBlastRadius, calculate_software_blast_radius
 from voscus.engine.decision_engine import BlastRadius, DecisionResult, make_decision
 from voscus.engine.explanation_engine import Explanation, build_explanation
-from voscus.engine.policy_engine import PolicyDecision, PolicySet, evaluate_policy
+from voscus.engine.policy_engine import (
+    PolicyDecision,
+    PolicyEvaluationStats,
+    PolicySet,
+    evaluate_policy,
+)
 from voscus.engine.risk_engine import calculate_risk_score
 from voscus.engine.serialization import JsonSerializable
 
 
 class EvaluationError(ValueError):
     """Raised when the evaluation orchestrator receives invalid inputs."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class EvaluationContext:
+    """Optional evaluation settings and diagnostics collectors."""
+
+    policy_stats: PolicyEvaluationStats | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -48,6 +60,7 @@ def evaluate_action(
     *,
     action: Action | dict[str, Any],
     policy_set: PolicySet,
+    context: EvaluationContext | None = None,
 ) -> EvaluationResult:
     """Evaluate an action through the canonical policy/risk/blast-radius/explanation pipeline.
 
@@ -58,10 +71,18 @@ def evaluate_action(
         raise EvaluationError(
             f"policy_set must be a PolicySet instance, got {type(policy_set).__name__!r}"
         )
+    if context is not None and not isinstance(context, EvaluationContext):
+        raise EvaluationError(
+            f"context must be an EvaluationContext instance, got {type(context).__name__!r}"
+        )
     normalized_action = _coerce_action(action)
 
     sbr = calculate_software_blast_radius(normalized_action)
-    policy_result = evaluate_policy(normalized_action, policy_set)
+    policy_result = evaluate_policy(
+        normalized_action,
+        policy_set,
+        stats=context.policy_stats if context is not None else None,
+    )
 
     policy_violation = policy_result.decision != PolicyDecision.ALLOW
     risk_score = calculate_risk_score(

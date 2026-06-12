@@ -14,7 +14,6 @@ def create_app(config_object: type[Config] = Config) -> Flask:
     app.config.from_object(config_object)
     provider = PolicyProvider.from_file(app.config["VOSCUS_POLICY_PATH"])
     app.config["VOSCUS_POLICY_PROVIDER"] = provider
-    app.config["VOSCUS_POLICY_SET"] = provider.get()
     app.register_blueprint(health_blueprint)
     app.register_blueprint(decisions_blueprint)
     app.register_blueprint(admin_blueprint)

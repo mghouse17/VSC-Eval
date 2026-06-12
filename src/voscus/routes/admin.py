@@ -1,4 +1,4 @@
-"""Admin endpoint for zero-downtime policy management."""
+"""Admin endpoint for process-local policy management."""
 
 from __future__ import annotations
 
@@ -6,17 +6,21 @@ from flask import Blueprint, current_app, jsonify
 
 from voscus.engine.policy_engine import PolicyValidationError
 from voscus.policy_provider import PolicyProvider
-from voscus.routes.support import authorize_admin, error_response
+from voscus.routes.support import authorize_admin, error_response, require_admin_principal
 
 admin_blueprint = Blueprint("admin", __name__)
 
 
 @admin_blueprint.post("/admin/reload-policy")
 def reload_policy():
-    """Reload the policy file from disk without restarting the server."""
-    auth_error = authorize_admin()
-    if auth_error is not None:
-        return auth_error
+    """Reload the policy file for the current Flask process."""
+    auth_result = authorize_admin()
+    if auth_result.error is not None:
+        return auth_result.error
+    assert auth_result.principal is not None
+    authorization = require_admin_principal(auth_result.principal)
+    if authorization.error is not None:
+        return authorization.error
 
     provider: PolicyProvider | None = current_app.config.get("VOSCUS_POLICY_PROVIDER")
     if provider is None:
@@ -27,13 +31,17 @@ def reload_policy():
     except PolicyValidationError as exc:
         return error_response(422, "reload_failed", str(exc))
 
-    current_app.config["VOSCUS_POLICY_SET"] = policy_set
+    snapshot = provider.snapshot()
     return jsonify(
         {
             "status": "ok",
             "policy": {
                 "name": policy_set.name,
                 "version": policy_set.policy_version,
+                "provider_version": snapshot.version,
+                "loaded_at": snapshot.last_loaded_at.isoformat(),
+                "reload_scope": "process",
+                "reload_duration_ms": snapshot.last_load_duration_ms,
             },
         }
     )

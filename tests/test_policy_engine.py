@@ -103,9 +103,9 @@ def test_load_valid_yaml_returns_policy_set():
     assert result.schema_version == "1.0"
     assert result.policy_version == "2026.05.19"
     assert result.source == "test"
-    assert result.hard_blocks == []
-    assert result.require_approval == []
-    assert result.warn == []
+    assert result.hard_blocks == ()
+    assert result.require_approval == ()
+    assert result.warn == ()
 
 
 # ---------------------------------------------------------------------------
@@ -258,7 +258,24 @@ def test_null_level_key_treated_as_empty_list():
 
     result = load_policy_yaml(yaml_str)
 
-    assert result.hard_blocks == []
+    assert result.hard_blocks == ()
+
+
+def test_policy_set_rule_collections_are_immutable_tuples():
+    yaml_str = (
+        _make_policy_yaml()
+        + "warn:\n"
+        + "  - id: rule-1\n"
+        + "    conditions:\n"
+        + "      action_type: code_write\n"
+        + "    reason: test\n"
+    )
+
+    result = load_policy_yaml(yaml_str)
+
+    assert isinstance(result.warn, tuple)
+    with pytest.raises(AttributeError):
+        result.warn.append(_make_rule())  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------

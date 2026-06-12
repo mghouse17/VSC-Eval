@@ -24,6 +24,7 @@ from voscus.engine.validation import (
     ensure_mapping,
     reject_unknown_keys,
     require_keys,
+    validate_non_empty_string,
 )
 
 __all__ = [
@@ -395,6 +396,4 @@ def _validate_bool(name: str, value: Any) -> None:
 
 def _validate_non_empty_string(name: str, value: Any) -> None:
     """Validate that a value is a non-empty string after trimming whitespace."""
-    if not isinstance(value, str) or not value.strip():
-        raise ActionValidationError(f"{name} must be a non-empty string")
-
+    validate_non_empty_string(name, value, ActionValidationError)

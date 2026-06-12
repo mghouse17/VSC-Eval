@@ -15,6 +15,16 @@ def validate_non_negative_int(name: str, value: Any, error_type: type[ValueError
         raise error_type(f"{name} must be >= 0")
 
 
+def validate_non_empty_string(name: str, value: Any, error_type: type[ValueError]) -> str:
+    """Return stripped string or raise error_type when value is not a non-empty string."""
+    if not isinstance(value, str):
+        raise error_type(f"{name} must be a string")
+    stripped = value.strip()
+    if not stripped:
+        raise error_type(f"{name} must be a non-empty string")
+    return stripped
+
+
 def ensure_mapping(name: str, value: Any, error_type: type[ValueError]) -> None:
     """Raise a domain error when value is not a dictionary."""
     if not isinstance(value, dict):

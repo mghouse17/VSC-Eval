@@ -19,8 +19,10 @@ def test_health_returns_healthy_status():
     response = client.get("/health")
 
     assert response.status_code == 200
-    assert response.get_json() == {
-        "service": "voscus-core",
-        "status": "healthy",
-        "schema_version": SCHEMA_VERSION,
-    }
+    body = response.get_json()
+    assert body["service"] == "voscus-core"
+    assert body["status"] == "healthy"
+    assert body["schema_version"] == SCHEMA_VERSION
+    assert body["policy"]["provider_version"] == 1
+    assert body["policy"]["name"] == "default-policy"
+    assert body["policy"]["reload_scope"] == "process"

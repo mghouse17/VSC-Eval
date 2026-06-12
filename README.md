@@ -36,6 +36,15 @@ docker-compose up --build
 
 Open `http://localhost:5000/health`.
 
+## Policy Reload Semantics
+
+Phase 0 policy reloads are process-local. `POST /admin/reload-policy` reparses
+the configured policy file and swaps the in-memory policy for the Flask process
+that handles the request. In multi-worker deployments, each worker must be
+reloaded or restarted to guarantee a consistent policy version across workers.
+The `/health` and `/admin/reload-policy` responses include the in-process
+provider version to make this visible during operations.
+
 ## Project Structure
 
 ```text
