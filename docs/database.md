@@ -278,6 +278,109 @@ as `sqlite3.IntegrityError` directly to the caller.
 
 ---
 
+## Audit Trail Lifecycle
+
+Every write operation emits a corresponding audit event within the same transaction.
+The primary row (action/decision/escalation) and the audit event are atomic — both committed
+or both rolled back.
+
+### Event types
+
+| Event type | Emitted by | Layer | Actor |
+|---|---|---|---|
+| `action_recorded` | `log_action` | Service | `agent` / `action.agent_id` |
+| `decision_recorded` | `log_decision` | Service | `system` / `"voscus"` |
+| `escalation_created` | `create_escalation` (auto) | Store | `system` / `"voscus"` |
+| `escalation_resolved` | `resolve_escalation` (auto) | Store | `human` / `human_id` |
+| `human_review_recorded` | `approve_action` / `reject_action` | Service | `human` / `human_id` |
+| `policy_reloaded` | caller via `append_audit_event` | Any | caller-supplied |
+
+### Dual-event pattern for approvals
+
+Approving or rejecting an escalation emits **two distinct audit rows** in the same transaction:
+
+| Event | Layer | Meaning |
+|---|---|---|
+| `escalation_resolved` | store (`resolve_escalation`) | State machine transition: `pending` → `approved` / `rejected` |
+| `human_review_recorded` | service (`approve_action` / `reject_action`) | Reviewer intent: who decided, what, why, and when |
+
+Both rows are intentional. `escalation_resolved` tracks the state change; `human_review_recorded`
+captures the human actor with full attribution (including `reviewed_at` timestamp).
+Do not collapse them into a single row.
+
+### `human_review_recorded` event shape
+
+`human_review_json` contains:
+```json
+{
+  "audit_schema_version": "1.0",
+  "human_id": "alice",
+  "decision": "approved",
+  "feedback": "Reviewed and approved",
+  "reviewed_at": "2026-06-12T15:10:43+00:00"
+}
+```
+
+`reviewed_at` provides an explicit reviewer timestamp answering WHO/WHAT/WHEN/WHY.
+
+### Audit event versioning
+
+`metadata_json` and `human_review_json` carry `"audit_schema_version": "1.0"`.
+Consumers should check this field before parsing shape-sensitive fields. When the shape
+changes in a future version, increment the version string and document the migration.
+
+### `log_review` helper
+
+`log_review(decision_id, human_id, decision, feedback=None)` is a convenience wrapper:
+
+- `decision` must be `"approved"` or `"rejected"` — raises `DatabaseError` otherwise
+- `human_id` must be a non-empty string — raises `DatabaseError` otherwise
+- `feedback` must be a string or `None` — raises `DatabaseError` otherwise
+- Returns `True` if a pending escalation was found and resolved; `False` otherwise
+- Internally delegates to `approve_action` or `reject_action`
+
+### Append-only immutability
+
+**Phase 0 (Tasks 2.6–2.7):** API-enforced — no `update_audit_event` or `delete_audit_event`
+functions exist.
+
+**Phase 1 (Task 2.8, this task):** Database-enforced via SQLite triggers in
+`migrations/002_audit_triggers.sql`:
+
+```sql
+CREATE TRIGGER prevent_audit_log_update BEFORE UPDATE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+
+CREATE TRIGGER prevent_audit_log_delete BEFORE DELETE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+```
+
+Trigger violations raise `sqlite3.OperationalError` (not `DatabaseError` or `IntegrityError`).
+Both triggers are active on all connections that call `initialize_db`.
+
+### `append_audit_event` — serialization ownership
+
+`append_audit_event` is the single serialization boundary for all audit JSON columns.
+Pass raw Python objects (dicts, lists); the function serializes internally using `dumps_json`
+from `voscus.db.serialization`. Never pre-serialize values before passing them.
+
+```python
+# Correct:
+append_audit_event(conn, ..., triggered_rules=["rule-1"], risk_scores=scores_dict)
+
+# Wrong — double-encodes:
+append_audit_event(conn, ..., triggered_rules=json.dumps(["rule-1"]))
+```
+
+### Audit trail limitations
+
+- No retention policy — `audit_log` grows unbounded
+- No external audit sink — events are stored locally in SQLite only
+- JSON fields are stored as deterministic strings, not parsed on read
+- No encryption-at-rest at the application layer
+
+---
+
 ## DatabaseService
 
 `DatabaseService` is a higher-level API over the store primitives. It owns transaction

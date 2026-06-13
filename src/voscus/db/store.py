@@ -6,13 +6,13 @@ entirely to the caller. Use ``with conn:`` to wrap multi-step atomic flows.
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from voscus.db.serialization import dumps_json
 from voscus.engine.action_schema import Action
 from voscus.engine.decision_engine import DecisionResult
 from voscus.engine.explanation_engine import Explanation
@@ -38,10 +38,6 @@ class DatabaseError(ValueError):
     This is an application-level validation error. SQLite constraint violations
     (FK, PK, CHECK) propagate as ``sqlite3.IntegrityError`` and are never wrapped.
     """
-
-
-def _dumps(obj: Any) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
 
 
 def connect_db(path: str | Path) -> sqlite3.Connection:
@@ -78,7 +74,7 @@ def record_action(conn: sqlite3.Connection, action: Action) -> str:
             f"action must be an Action instance, got {type(action).__name__!r}"
         )
     d = action.to_dict()
-    payload_json = _dumps(d["payload"])
+    payload_json = dumps_json(d["payload"])
     conn.execute(
         """
         INSERT INTO actions
@@ -121,10 +117,10 @@ def record_decision(
             f"got {type(decision_result).__name__!r}"
         )
     decision_id = str(uuid4())
-    triggered_rules_json = _dumps(list(decision_result.triggered_rules))
-    risk_scores_json = _dumps(decision_result.risk_scores.to_dict())
-    blast_radius_json = _dumps(decision_result.blast_radius.to_dict())
-    explanation_json = _dumps(explanation.to_dict()) if explanation is not None else None
+    triggered_rules_json = dumps_json(list(decision_result.triggered_rules))
+    risk_scores_json = dumps_json(decision_result.risk_scores.to_dict())
+    blast_radius_json = dumps_json(decision_result.blast_radius.to_dict())
+    explanation_json = dumps_json(explanation.to_dict()) if explanation is not None else None
     conn.execute(
         """
         INSERT INTO decisions
@@ -180,7 +176,13 @@ def create_escalation(
             escalation_id=escalation_id,
             event_type="escalation_created",
             actor_type="system",
-            actor_id="voscus-store",
+            actor_id="voscus",
+            metadata_json=dumps_json({
+                "audit_schema_version": "1.0",
+                "role": role,
+                "urgency": urgency,
+                "status": "pending",
+            }),
         )
     return escalation_id
 
@@ -231,7 +233,7 @@ def resolve_escalation(
         )
     if human_review is not None:
         try:
-            human_review_json = _dumps(human_review)
+            human_review_json = dumps_json(human_review)
         except TypeError as exc:
             raise DatabaseError(
                 f"human_review is not JSON-serializable: {exc}"
@@ -249,7 +251,7 @@ def resolve_escalation(
             )
 
 
-# pylint: disable=too-many-arguments
+# pylint: disable=too-many-arguments,too-many-locals
 def append_audit_event(
     conn: sqlite3.Connection,
     *,
@@ -260,19 +262,21 @@ def append_audit_event(
     decision_id: str | None = None,
     escalation_id: str | None = None,
     decision: str | None = None,
-    triggered_rules_json: str | None = None,
-    risk_scores_json: str | None = None,
-    blast_radius_json: str | None = None,
-    human_review_json: str | None = None,
-    metadata: dict[str, Any] | None = None,
+    triggered_rules: Any | None = None,
+    risk_scores: Any | None = None,
+    blast_radius: Any | None = None,
+    human_review: Any | None = None,
+    metadata: Any | None = None,
 ) -> str:
     """Append an event to the audit log and return the generated audit_id.
 
     This is the only public entry point for writing to audit_log.
     No update or delete helpers exist — audit_log is append-only through this API.
+    All JSON fields accept raw Python objects (dicts, lists); serialization is
+    handled internally. Callers must never pre-serialize values.
 
-    Phase 0: application-enforced append-only (no update/delete functions).
-    Phase 1 candidate: SQLite BEFORE UPDATE/DELETE triggers for DB-level enforcement.
+    DB-level immutability: BEFORE UPDATE/DELETE triggers on audit_log raise
+    sqlite3.OperationalError for any mutation attempt.
 
     Caller owns the transaction.
     """
@@ -284,14 +288,14 @@ def append_audit_event(
         raise DatabaseError(
             f"actor_type must be one of {sorted(_VALID_ACTOR_TYPE)!r}, got {actor_type!r}"
         )
-    metadata_json: str | None = None
-    if metadata is not None:
-        try:
-            metadata_json = _dumps(metadata)
-        except TypeError as exc:
-            raise DatabaseError(
-                f"metadata is not JSON-serializable: {exc}"
-            ) from exc
+    try:
+        triggered_rules_json = dumps_json(triggered_rules) if triggered_rules is not None else None
+        risk_scores_json = dumps_json(risk_scores) if risk_scores is not None else None
+        blast_radius_json = dumps_json(blast_radius) if blast_radius is not None else None
+        human_review_json = dumps_json(human_review) if human_review is not None else None
+        metadata_json = dumps_json(metadata) if metadata is not None else None
+    except TypeError as exc:
+        raise DatabaseError(f"audit field is not JSON-serializable: {exc}") from exc
     return _insert_audit_event(
         conn,
         action_id=action_id,

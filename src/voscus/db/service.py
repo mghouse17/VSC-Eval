@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timezone
 from typing import Any
 
 from voscus.db.store import (
     DatabaseError,
+    append_audit_event,
     create_escalation,
     record_action,
     record_decision,
@@ -20,6 +22,8 @@ _AUDIT_FILTER_COLUMNS: frozenset[str] = frozenset(
     {"action_id", "decision_id", "escalation_id", "event_type", "actor_id"}
 )
 
+_VALID_REVIEW_DECISIONS: frozenset[str] = frozenset({"approved", "rejected"})
+
 
 class DatabaseService:
     """Workflow-level API over the SQLite store primitives.
@@ -27,6 +31,10 @@ class DatabaseService:
     Owns transaction boundaries for all write operations. Read operations
     run without a transaction (SQLite guarantees a consistent snapshot
     within a single SELECT).
+
+    Every write operation emits a corresponding audit event within the same
+    transaction, guaranteeing atomicity: either both the primary row and the
+    audit event are committed, or neither is.
     """
 
     def __init__(self, conn: sqlite3.Connection) -> None:
@@ -38,7 +46,16 @@ class DatabaseService:
 
     def log_action(self, action: Action) -> str:
         with self._conn:
-            return record_action(self._conn, action)
+            action_id = record_action(self._conn, action)
+            append_audit_event(
+                self._conn,
+                action_id=action_id,
+                event_type="action_recorded",
+                actor_type="agent",
+                actor_id=action.agent_id,
+                metadata={"audit_schema_version": "1.0", "action": action.to_dict()},
+            )
+            return action_id
 
     def log_decision(
         self,
@@ -47,7 +64,28 @@ class DatabaseService:
         explanation: Explanation | None = None,
     ) -> str:
         with self._conn:
-            return record_decision(self._conn, action_id, decision_result, explanation)
+            decision_id = record_decision(self._conn, action_id, decision_result, explanation)
+            meta: dict[str, Any] = {
+                "audit_schema_version": "1.0",
+                "policy_decision": decision_result.policy_decision.value,
+                "risk_threshold_triggered": decision_result.risk_threshold_triggered,
+            }
+            if explanation is not None:
+                meta["explanation"] = explanation.to_dict()
+            append_audit_event(
+                self._conn,
+                action_id=action_id,
+                event_type="decision_recorded",
+                actor_type="system",
+                actor_id="voscus",
+                decision_id=decision_id,
+                decision=decision_result.decision.value,
+                triggered_rules=list(decision_result.triggered_rules),
+                risk_scores=decision_result.risk_scores.to_dict(),
+                blast_radius=decision_result.blast_radius.to_dict(),
+                metadata=meta,
+            )
+            return decision_id
 
     def log_escalation(self, decision_id: str, role: str, urgency: str) -> str:
         with self._conn:
@@ -63,8 +101,9 @@ class DatabaseService:
             raise DatabaseError("human_id must be a non-empty string")
         with self._conn:
             row = self._conn.execute(
-                "SELECT escalation_id FROM escalations"
-                " WHERE decision_id = ? AND status = 'pending'",
+                "SELECT e.escalation_id, d.action_id FROM escalations e"
+                " JOIN decisions d ON e.decision_id = d.decision_id"
+                " WHERE e.decision_id = ? AND e.status = 'pending'",
                 (decision_id,),
             ).fetchone()
             if row is None:
@@ -73,11 +112,24 @@ class DatabaseService:
                 self._conn,
                 row["escalation_id"],
                 status="approved",
+                human_review={"reviewer": human_id, "decision": "approved", "feedback": feedback},
+            )
+            append_audit_event(
+                self._conn,
+                action_id=row["action_id"],
+                event_type="human_review_recorded",
+                actor_type="human",
+                actor_id=human_id,
+                decision_id=decision_id,
+                escalation_id=row["escalation_id"],
                 human_review={
-                    "reviewer": human_id,
+                    "audit_schema_version": "1.0",
+                    "human_id": human_id,
                     "decision": "approved",
                     "feedback": feedback,
+                    "reviewed_at": datetime.now(timezone.utc).isoformat(),
                 },
+                metadata={"audit_schema_version": "1.0", "status": "approved"},
             )
             return True
 
@@ -91,8 +143,9 @@ class DatabaseService:
             raise DatabaseError("human_id must be a non-empty string")
         with self._conn:
             row = self._conn.execute(
-                "SELECT escalation_id FROM escalations"
-                " WHERE decision_id = ? AND status = 'pending'",
+                "SELECT e.escalation_id, d.action_id FROM escalations e"
+                " JOIN decisions d ON e.decision_id = d.decision_id"
+                " WHERE e.decision_id = ? AND e.status = 'pending'",
                 (decision_id,),
             ).fetchone()
             if row is None:
@@ -101,13 +154,50 @@ class DatabaseService:
                 self._conn,
                 row["escalation_id"],
                 status="rejected",
+                human_review={"reviewer": human_id, "decision": "rejected", "feedback": feedback},
+            )
+            append_audit_event(
+                self._conn,
+                action_id=row["action_id"],
+                event_type="human_review_recorded",
+                actor_type="human",
+                actor_id=human_id,
+                decision_id=decision_id,
+                escalation_id=row["escalation_id"],
                 human_review={
-                    "reviewer": human_id,
+                    "audit_schema_version": "1.0",
+                    "human_id": human_id,
                     "decision": "rejected",
                     "feedback": feedback,
+                    "reviewed_at": datetime.now(timezone.utc).isoformat(),
                 },
+                metadata={"audit_schema_version": "1.0", "status": "rejected"},
             )
             return True
+
+    def log_review(
+        self,
+        decision_id: str,
+        human_id: str,
+        decision: str,
+        feedback: str | None = None,
+    ) -> bool:
+        """Resolve a pending escalation with an explicit decision value.
+
+        Returns True if a pending escalation was found and resolved, False otherwise.
+        Raises DatabaseError for invalid decision, empty human_id, or non-string feedback.
+        """
+        if decision not in _VALID_REVIEW_DECISIONS:
+            raise DatabaseError(
+                f"decision must be 'approved' or 'rejected', got {decision!r}"
+            )
+        if not isinstance(human_id, str) or not human_id.strip():
+            raise DatabaseError("human_id must be a non-empty string")
+        if feedback is not None and not isinstance(feedback, str):
+            raise DatabaseError("feedback must be a string or None")
+        if decision == "approved":
+            return self.approve_action(decision_id, human_id=human_id, feedback=feedback)
+        return self.reject_action(decision_id, human_id=human_id, feedback=feedback)
 
     # ------------------------------------------------------------------
     # Read methods

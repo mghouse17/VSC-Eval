@@ -95,3 +95,17 @@ CREATE INDEX idx_audit_decision_id  ON audit_log (decision_id);
 CREATE INDEX idx_audit_event_type   ON audit_log (event_type);
 CREATE INDEX idx_audit_actor_id     ON audit_log (actor_id);
 CREATE INDEX idx_audit_created_at   ON audit_log (created_at);
+
+-- Append-only enforcement triggers (applied via migrations/002_audit_triggers.sql).
+-- Violations raise sqlite3.IntegrityError in Python's sqlite3 module.
+CREATE TRIGGER prevent_audit_log_update
+BEFORE UPDATE ON audit_log
+BEGIN
+    SELECT RAISE(ABORT, 'audit_log is append-only');
+END;
+
+CREATE TRIGGER prevent_audit_log_delete
+BEFORE DELETE ON audit_log
+BEGIN
+    SELECT RAISE(ABORT, 'audit_log is append-only');
+END;
