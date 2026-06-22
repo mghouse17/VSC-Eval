@@ -42,5 +42,6 @@ class Config:
         os.getenv("VOSCUS_AGENT_KEYS", "")
     )
     VOSCUS_POLICY_PATH = os.getenv("VOSCUS_POLICY_PATH", str(Path("policies/default.yaml")))
+    VOSCUS_DB_PATH = os.getenv("VOSCUS_DB_PATH", "data/voscus.db")
     MAX_CONTENT_LENGTH = _int_from_env("VOSCUS_MAX_CONTENT_LENGTH", 1_048_576)
     JSON_SORT_KEYS = False

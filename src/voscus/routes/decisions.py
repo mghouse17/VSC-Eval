@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+
 from flask import Blueprint, current_app, jsonify
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from voscus.engine.action_schema import ActionValidationError
+from voscus.db import DatabaseService
+from voscus.engine.action_schema import Action, ActionValidationError
 from voscus.engine.blast_radius import BlastRadiusError
 from voscus.engine.decision_engine import DecisionEngineError
 from voscus.engine.orchestrator import EvaluationContext, EvaluationError, evaluate_action
@@ -18,6 +21,8 @@ from voscus.routes.support import (
     load_json_object_request,
     require_agent_for_action,
 )
+
+_log = logging.getLogger(__name__)
 
 decisions_blueprint = Blueprint("decisions", __name__)
 
@@ -61,5 +66,20 @@ def create_decision():  # pylint: disable=too-many-return-statements
         return error_response(400, "invalid_action", str(exc))
     except (RiskEngineError, PolicyValidationError, DecisionEngineError, EvaluationError) as exc:
         return error_response(500, "engine_error", str(exc))
+
+    svc: DatabaseService | None = current_app.config.get("VOSCUS_DB_SERVICE")
+    if svc is None:
+        return error_response(503, "db_not_configured", "Database service is not available")
+    try:
+        action = Action.from_dict(action_data)
+        svc.persist_evaluation(
+            action=action,
+            decision_result=result.decision_result,
+            blast_radius=result.blast_radius,
+            explanation=result.explanation,
+        )
+    except Exception as exc:
+        _log.error("voscus.decisions.persistence_error error=%s", exc)
+        return error_response(500, "persistence_error", "Failed to persist decision record")
 
     return jsonify(result.to_dict())

@@ -417,6 +417,56 @@ def test_get_audit_trail_ordered_by_created_at(conn, svc, saved_action):
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# 11. persist_evaluation atomicity
+# ---------------------------------------------------------------------------
+
+
+def test_persist_evaluation_is_atomic(svc, conn):
+    """persist_evaluation() atomicity: last-step failure rolls back all prior writes."""
+    from unittest.mock import patch
+
+    from voscus.engine.blast_radius import SoftwareBlastRadius
+    from voscus.engine.explanation_engine import build_explanation
+
+    action = make_action()
+    sbr = SoftwareBlastRadius(
+        scope="team",
+        affected_systems=["github"],
+        affected_users=0,
+        is_reversible=True,
+        recovery_difficulty="easy",
+        recovery_time_minutes=30,
+        human_summary="Test action affects github.",
+    )
+    dr = DecisionResult(
+        decision=FinalDecision.REQUIRE_APPROVAL,
+        triggered_rules=("test-rule",),
+        risk_scores=make_risk_score(),
+        blast_radius=make_blast_radius(),
+        explanation="Requires approval",
+        policy_decision=PolicyDecision.ESCALATE,
+        risk_threshold_triggered=None,
+    )
+    explanation = build_explanation(action, dr, sbr)
+
+    with patch(
+        "voscus.db.service.create_escalation",
+        side_effect=sqlite3.OperationalError("escalation fail"),
+    ):
+        with pytest.raises(sqlite3.OperationalError):
+            svc.persist_evaluation(action, dr, sbr, explanation)
+
+    assert conn.execute("SELECT COUNT(*) FROM actions").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 0
+
+
+# ---------------------------------------------------------------------------
+# 12. Full flow
+# ---------------------------------------------------------------------------
+
+
 def test_full_service_flow(conn, svc):
     action = make_action()
     action_id = svc.log_action(action)

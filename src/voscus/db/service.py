@@ -15,8 +15,17 @@ from voscus.db.store import (
     resolve_escalation,
 )
 from voscus.engine.action_schema import Action
+from voscus.engine.blast_radius import SoftwareBlastRadius
 from voscus.engine.decision_engine import DecisionResult
 from voscus.engine.explanation_engine import Explanation
+from voscus.engine.types import FinalDecision
+
+_SCOPE_TO_URGENCY: dict[str, str] = {
+    "critical": "critical",
+    "organization": "high",
+    "team": "medium",
+    "local": "low",
+}
 
 _AUDIT_FILTER_COLUMNS: frozenset[str] = frozenset(
     {"action_id", "decision_id", "escalation_id", "event_type", "actor_id"}
@@ -38,13 +47,97 @@ class DatabaseService:
     """
 
     def __init__(self, conn: sqlite3.Connection) -> None:
-        self._conn = conn
+        self._conn: sqlite3.Connection | None = conn
+
+    # ------------------------------------------------------------------
+    # Connection lifecycle
+    # ------------------------------------------------------------------
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """Exposed for tests and diagnostics only.
+
+        Application code must use DatabaseService APIs. Bypassing the service
+        layer via this property defeats the atomicity guarantee.
+        """
+        return self._conn
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection. Safe to call multiple times."""
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
+            finally:
+                self._conn = None
 
     # ------------------------------------------------------------------
     # Write methods
     # ------------------------------------------------------------------
 
+    def persist_evaluation(
+        self,
+        action: Action,
+        decision_result: DecisionResult,
+        blast_radius: SoftwareBlastRadius,
+        explanation: Explanation,
+    ) -> tuple[str, str, str | None]:
+        """Persist action, decision, audit events, and optional escalation atomically.
+
+        This is the ONLY public API for route persistence. All writes share one
+        transaction — either all commit or none do. Routes must not call
+        record_action, record_decision, create_escalation, or append_audit_event
+        directly.
+
+        Returns (action_id, decision_id, escalation_id | None).
+        """
+        with self._conn:
+            action_id = record_action(self._conn, action)
+            append_audit_event(
+                self._conn,
+                action_id=action_id,
+                event_type="action_recorded",
+                actor_type="agent",
+                actor_id=action.agent_id,
+                metadata={"audit_schema_version": "1.0", "action": action.to_dict()},
+            )
+            decision_id = record_decision(
+                self._conn, action_id, decision_result, explanation
+            )
+            meta: dict[str, Any] = {
+                "audit_schema_version": "1.0",
+                "policy_decision": decision_result.policy_decision.value,
+                "risk_threshold_triggered": decision_result.risk_threshold_triggered,
+                "explanation": explanation.to_dict(),
+            }
+            append_audit_event(
+                self._conn,
+                action_id=action_id,
+                event_type="decision_recorded",
+                actor_type="system",
+                actor_id="voscus",
+                decision_id=decision_id,
+                decision=decision_result.decision.value,
+                triggered_rules=list(decision_result.triggered_rules),
+                risk_scores=decision_result.risk_scores.to_dict(),
+                blast_radius=decision_result.blast_radius.to_dict(),
+                metadata=meta,
+            )
+            escalation_id: str | None = None
+            if decision_result.decision == FinalDecision.REQUIRE_APPROVAL:
+                urgency = _SCOPE_TO_URGENCY.get(blast_radius.scope, "high")
+                escalation_id = create_escalation(
+                    self._conn, decision_id, role="admin", urgency=urgency
+                )
+            return action_id, decision_id, escalation_id
+
     def log_action(self, action: Action) -> str:
+        """Persist a governance action in its own transaction.
+
+        Lower-level primitive — not atomic with log_decision or log_escalation.
+        Prefer persist_evaluation() for route persistence.
+        """
         with self._conn:
             action_id = record_action(self._conn, action)
             append_audit_event(
@@ -63,6 +156,11 @@ class DatabaseService:
         decision_result: DecisionResult,
         explanation: Explanation | None = None,
     ) -> str:
+        """Persist a decision in its own transaction.
+
+        Lower-level primitive — not atomic with log_action or log_escalation.
+        Prefer persist_evaluation() for route persistence.
+        """
         with self._conn:
             decision_id = record_decision(self._conn, action_id, decision_result, explanation)
             meta: dict[str, Any] = {
@@ -88,6 +186,11 @@ class DatabaseService:
             return decision_id
 
     def log_escalation(self, decision_id: str, role: str, urgency: str) -> str:
+        """Persist a pending escalation in its own transaction.
+
+        Lower-level primitive — not atomic with log_action or log_decision.
+        Prefer persist_evaluation() for route persistence.
+        """
         with self._conn:
             return create_escalation(self._conn, decision_id, role, urgency)
 

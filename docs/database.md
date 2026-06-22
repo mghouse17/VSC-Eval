@@ -6,9 +6,6 @@ Voscus Phase 0 uses an embedded SQLite database as its persistence layer for
 governance events. The store records normalized actions, final decisions,
 escalation records, and an append-only audit trail.
 
-This layer is **schema + storage primitives only**. It is not wired into the
-`/decisions` route yet; that integration is deferred to a later phase.
-
 ---
 
 ## Connection and Initialization
@@ -52,6 +49,52 @@ with conn:
 
 This single transaction model prevents confusion between caller-owned and
 internally-owned transactions and makes flows composable.
+
+---
+
+## Route Integration — `/decisions` Persistence
+
+`/decisions` persists every evaluation result atomically before returning a response, via
+`DatabaseService.persist_evaluation()`. All writes share one `with self._conn:` transaction:
+
+- `record_action` + `action_recorded` audit event
+- `record_decision` + `decision_recorded` audit event
+- `create_escalation` + `escalation_created` audit event (only when decision == REQUIRE_APPROVAL)
+
+Either all succeed and commit, or none do. The route returns 500 `persistence_error` if any
+write fails. **A 200 response guarantees the decision is durable.**
+
+### Architectural invariant
+
+`persist_evaluation()` is the only transaction boundary for evaluation persistence.
+No route — and no other service method — may call `record_action`, `record_decision`,
+`create_escalation`, or `append_audit_event` directly to persist evaluation results.
+
+Any new persistence workflow must either:
+1. Call `persist_evaluation()`, or
+2. Introduce its own named atomic persistence API with an equivalent docstring invariant.
+
+Direct composition of low-level store primitives outside a named atomic method is prohibited.
+This prevents future contributors from accidentally reintroducing partial-write regressions.
+
+### Phase 0 persistence limitations
+
+- **Single-writer, single-worker required** — One SQLite connection per Flask process, no
+  connection pooling. `connect_db` does not set `check_same_thread=False`. Running multiple
+  Gunicorn workers (`--workers > 1`) or enabling threaded SQLite access is currently
+  unsupported and may cause inconsistent policy state or database access errors. Run Gunicorn
+  with `--workers 1` and no `--threads`.
+- **No DB-level audit immutability** — `audit_log` append-only guarantee is API-enforced only.
+  Database trigger enforcement is planned for Phase 1.
+- **No encryption-at-rest** at the application layer.
+- **No multi-worker reload consistency** — policy reloads on one worker are not visible to
+  others; single-worker required.
+- **Future work** — Evaluate SQLite WAL mode and a connection-per-request architecture before
+  enabling multi-worker deployments. WAL mode allows concurrent readers with a single writer,
+  which may support limited parallelism without full connection pooling. A connection-per-request
+  pattern would use `@app.teardown_appcontext` for cleanup (not appropriate for Phase 0's
+  single long-lived connection, where it would prematurely close the connection after the
+  first request).
 
 ---
 
@@ -478,7 +521,6 @@ Matches the store convention:
 - **No ORM** — raw `sqlite3` module; schema changes require manual migration files
 - **No automatic retention policy** — `audit_log` grows unbounded
 - **No encryption-at-rest** at the application layer
-- **No route integration** — not wired into `/decisions` yet (Phase 0 scope)
 - **No trigger-level audit enforcement** — append-only is API-level in Phase 0
 - **Single-writer** — no connection pooling; `check_same_thread=False` required
   for multi-threaded use (not needed in Phase 0)

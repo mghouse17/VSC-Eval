@@ -1,8 +1,12 @@
 """Application factory for Voscus Core."""
 
+import atexit
+from pathlib import Path
+
 from flask import Flask
 
 from voscus.config import Config
+from voscus.db import DatabaseService, connect_db, initialize_db
 from voscus.policy_provider import PolicyProvider
 from voscus.routes.admin import admin_blueprint
 from voscus.routes.decisions import decisions_blueprint
@@ -12,6 +16,19 @@ from voscus.routes.health import health_blueprint
 def create_app(config_object: type[Config] = Config) -> Flask:
     app = Flask(__name__)
     app.config.from_object(config_object)
+
+    # Phase 0: one connection per process.
+    # Future: move to connection-per-request or a small connection factory
+    # before enabling multi-worker deployments.
+    db_path = app.config["VOSCUS_DB_PATH"]
+    if str(db_path) != ":memory:":
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    db_conn = connect_db(db_path)
+    initialize_db(db_conn)
+    svc = DatabaseService(db_conn)
+    app.config["VOSCUS_DB_SERVICE"] = svc
+    atexit.register(svc.close)  # close() is idempotent; safe for reloader
+
     provider = PolicyProvider.from_file(app.config["VOSCUS_POLICY_PATH"])
     app.config["VOSCUS_POLICY_PROVIDER"] = provider
     app.register_blueprint(health_blueprint)
