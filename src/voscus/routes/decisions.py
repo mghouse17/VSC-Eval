@@ -57,8 +57,9 @@ def create_decision():  # pylint: disable=too-many-return-statements
     policy_stats = PolicyEvaluationStats()
 
     try:
+        action = Action.from_dict(action_data)
         result = evaluate_action(
-            action=action_data,
+            action=action,
             policy_set=policy_set,
             context=EvaluationContext(policy_stats=policy_stats),
         )
@@ -71,7 +72,6 @@ def create_decision():  # pylint: disable=too-many-return-statements
     if svc is None:
         return error_response(503, "db_not_configured", "Database service is not available")
     try:
-        action = Action.from_dict(action_data)
         svc.persist_evaluation(
             action=action,
             decision_result=result.decision_result,

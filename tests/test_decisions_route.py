@@ -5,6 +5,7 @@ import pytest
 from tests.factories import make_action_dict
 from voscus.app import create_app
 from voscus.config import Config
+from voscus.engine.action_schema import Action
 from voscus.engine.policy_engine import PolicyValidationError
 
 
@@ -178,3 +179,38 @@ def test_decisions_endpoint_engine_error_returns_500():
 
     assert response.status_code == 500
     assert response.get_json()["error"]["code"] == "engine_error"
+
+
+def test_action_parsed_exactly_once_and_identity_preserved():
+    """Action.from_dict() must be called once per request; persisted action must match evaluated one."""
+    from unittest.mock import patch
+
+    app = create_app(DecisionTestConfig)
+    client = app.test_client()
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+
+    captured: list[Action] = []
+    real_from_dict = Action.from_dict
+
+    def tracking_from_dict(data):
+        action = real_from_dict(data)
+        captured.append(action)
+        return action
+
+    with patch.object(Action, "from_dict", side_effect=tracking_from_dict):
+        response = client.post("/decisions", json=_valid_payload(), headers=_headers())
+
+    assert response.status_code == 200
+    assert len(captured) == 1
+
+    row = conn.execute("SELECT action_id, timestamp FROM actions").fetchone()
+    assert str(captured[0].id) == row["action_id"]
+    assert captured[0].timestamp.isoformat() == row["timestamp"]
+
+
+def test_invalid_action_still_returns_400():
+    """Moving Action.from_dict earlier must not break the 400 response for invalid actions."""
+    bad_payload = {"action": {"agent_id": "test-agent"}}  # missing required fields
+    response = _client().post("/decisions", json=bad_payload, headers=_headers())
+    assert response.status_code == 400
+    assert response.get_json()["error"]["code"] == "invalid_action"
