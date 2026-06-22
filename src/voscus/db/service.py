@@ -109,6 +109,7 @@ class DatabaseService:
                 "audit_schema_version": "1.0",
                 "policy_decision": decision_result.policy_decision.value,
                 "risk_threshold_triggered": decision_result.risk_threshold_triggered,
+                "payload_scan_stop_reason": decision_result.payload_scan_stop_reason,
                 "explanation": explanation.to_dict(),
             }
             append_audit_event(
@@ -167,6 +168,7 @@ class DatabaseService:
                 "audit_schema_version": "1.0",
                 "policy_decision": decision_result.policy_decision.value,
                 "risk_threshold_triggered": decision_result.risk_threshold_triggered,
+                "payload_scan_stop_reason": decision_result.payload_scan_stop_reason,
             }
             if explanation is not None:
                 meta["explanation"] = explanation.to_dict()

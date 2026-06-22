@@ -226,11 +226,33 @@ hard_blocks:
 
 **Depth limit:** Traversal stops at `MAX_PAYLOAD_PATH_DEPTH = 10` nesting levels from the root payload. Consistent with the depth limit on payload dot-path conditions.
 
-**Node limit:** Traversal stops after visiting `MAX_PAYLOAD_SCAN_NODES = 10,000` nodes. When exceeded, the scan returns **no-match** (not an error). This is intentionally conservative — a BLOCK requires an explicit match, not a truncated scan.
+**Node limit:** Traversal stops after visiting `MAX_PAYLOAD_SCAN_NODES = 10,000` nodes. When exceeded, the condition is treated as **matched** (fail closed) — see [Truncation behavior](#truncation-behavior--fail-closed) below.
 
-**Scan order:** Traversal follows Python dict iteration order (insertion order, Python 3.7+) and list index order. Values appearing earlier in the payload are scanned first. This matters because node-limit truncation is order-dependent — a secret early in the payload is found before the limit; a secret late in a very large payload may not be.
+**Scan order:** Traversal follows Python dict iteration order (insertion order, Python 3.7+) and list index order. Values appearing earlier in the payload are scanned first.
 
-**Known limitation:** The engine cannot distinguish between "no string matched" and "scan aborted due to node limit." If a secret is positioned past `MAX_PAYLOAD_SCAN_NODES` nodes, it will not be detected. Very large payloads should be restructured or pre-screened if comprehensive scanning is required.
+### Truncation behavior — fail closed
+
+`payload_contains_regex` is primarily used in hard-block security rules. Failing closed prevents
+attackers from constructing intentionally large or deeply-nested payloads that evade inspection by
+exceeding traversal limits.
+
+If scanning reaches `MAX_PAYLOAD_SCAN_NODES` (10,000 nodes visited) or `MAX_PAYLOAD_PATH_DEPTH`
+(10 nesting levels), the scan stops and the condition is treated as **matched**. The decision
+result and audit log will contain:
+
+| `payload_scan_stop_reason` | Meaning |
+|---|---|
+| `"node_limit"` | Scan stopped: too many nodes visited |
+| `"depth_limit"` | Scan stopped: nesting exceeded depth limit |
+| `null` | Scan completed without truncation (includes actual matches and no matches) |
+
+A block with a non-null `payload_scan_stop_reason` does not mean the regex was found; it means
+scanning was truncated and the rule matched conservatively. Operators can distinguish this from
+an actual regex match by checking `payload_scan_stop_reason` in the decision response JSON and
+audit log `metadata_json`.
+
+**Future work:** per-rule `on_truncation: fail_closed | fail_open | error` override (not yet
+implemented; C.3 always uses `fail_closed`).
 
 **Validation bounds:** Same as regex conditions — non-empty string, length ≤ `MAX_REGEX_PATTERN_LENGTH`, groups ≤ `MAX_REGEX_GROUPS`, valid Python `re` syntax.
 

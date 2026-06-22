@@ -172,6 +172,7 @@ class PolicyEvaluationResult:
     policy_name: str
     policy_version: str
     matched_count: int
+    payload_scan_stop_reason: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.decision, PolicyDecision):
@@ -198,6 +199,7 @@ class PolicyEvaluationResult:
             "policy_name": self.policy_name,
             "policy_version": self.policy_version,
             "matched_count": self.matched_count,
+            "payload_scan_stop_reason": self.payload_scan_stop_reason,
         }
 
 
@@ -234,6 +236,7 @@ def evaluate_policy(
                 policy_name=policy_set.name,
                 policy_version=policy_set.policy_version,
                 matched_count=len(matched),
+                payload_scan_stop_reason=stats.payload_scan_stop_reason if stats is not None else None,
             )
     return PolicyEvaluationResult(
         decision=PolicyDecision.ALLOW,
@@ -243,6 +246,7 @@ def evaluate_policy(
         policy_name=policy_set.name,
         policy_version=policy_set.policy_version,
         matched_count=0,
+        payload_scan_stop_reason=stats.payload_scan_stop_reason if stats is not None else None,
     )
 
 
@@ -520,19 +524,24 @@ def _scan_payload_for_regex(  # pylint: disable=too-many-return-statements,too-m
     state: ScanState,
     stats: PolicyEvaluationStats | None = None,
 ) -> bool:
-    """Recursively scan all string values in a payload structure for a regex match."""
+    """Recursively scan all string values in a payload structure for a regex match.
+
+    Fail closed: payload_contains_regex is used in hard-block security rules.
+    Failing closed prevents attackers from evading inspection by constructing
+    intentionally large or deeply-nested payloads that exceed traversal limits.
+    """
     state.nodes_scanned += 1
     if stats is not None:
         stats.payload_nodes_scanned += 1
         stats.max_payload_depth = max(stats.max_payload_depth, depth)
     if state.nodes_scanned >= MAX_PAYLOAD_SCAN_NODES:
-        if stats is not None:
+        if stats is not None and stats.payload_scan_stop_reason is None:
             stats.payload_scan_stop_reason = "node_limit"
-        return True  # conservative: assume match when scan is truncated
+        return True  # Fail closed: scan truncated, treat as matched
     if depth >= MAX_PAYLOAD_PATH_DEPTH:
-        if stats is not None:
+        if stats is not None and stats.payload_scan_stop_reason is None:
             stats.payload_scan_stop_reason = "depth_limit"
-        return True  # conservative: assume match when scan is truncated
+        return True  # Fail closed: scan truncated, treat as matched
     if isinstance(value, str):
         return _apply_regex(pattern, value)
     if isinstance(value, (dict, MappingProxyType)):
@@ -540,15 +549,18 @@ def _scan_payload_for_regex(  # pylint: disable=too-many-return-statements,too-m
             if _scan_payload_for_regex(v, pattern, depth + 1, state, stats):
                 return True
             if state.nodes_scanned >= MAX_PAYLOAD_SCAN_NODES:
-                return True  # conservative
+                if stats is not None and stats.payload_scan_stop_reason is None:
+                    stats.payload_scan_stop_reason = "node_limit"
+                return True  # Fail closed: scan truncated, treat as matched
         return False
     if isinstance(value, list):
         for item in value:
             if _scan_payload_for_regex(item, pattern, depth + 1, state, stats):
                 return True
             if state.nodes_scanned >= MAX_PAYLOAD_SCAN_NODES:
-                return True  # conservative
-        return False
+                if stats is not None and stats.payload_scan_stop_reason is None:
+                    stats.payload_scan_stop_reason = "node_limit"
+                return True  # Fail closed: scan truncated, treat as matched
     # int, float, bool, None — skip
     return False
 

@@ -113,6 +113,7 @@ class DecisionResult(JsonSerializable):
     explanation: str
     policy_decision: PolicyDecision
     risk_threshold_triggered: str | None
+    payload_scan_stop_reason: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.decision, FinalDecision):
@@ -163,6 +164,7 @@ class DecisionResult(JsonSerializable):
             "explanation": self.explanation,
             "policy_decision": self.policy_decision.value,
             "risk_threshold_triggered": self.risk_threshold_triggered,
+            "payload_scan_stop_reason": self.payload_scan_stop_reason,
         }
 
 
@@ -257,4 +259,5 @@ def make_decision(
         explanation=explanation,
         policy_decision=policy_decision,
         risk_threshold_triggered=threshold,
+        payload_scan_stop_reason=policy_result.payload_scan_stop_reason,
     )

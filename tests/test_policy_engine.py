@@ -1,6 +1,7 @@
 """Tests for the Voscus policy engine."""
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -13,9 +14,11 @@ from voscus.engine.action_schema import (
 )
 from voscus.engine.policy_engine import (
     PolicyEvaluationResult,
+    PolicyEvaluationStats,
     PolicyRule,
     PolicySet,
     PolicyValidationError,
+    _eval_payload_contains_regex,
     evaluate_policy,
     load_policy_file,
     load_policy_yaml,
@@ -546,3 +549,81 @@ def test_default_policy_has_at_least_two_rules_per_level():
     assert len(policy.hard_blocks) >= 2
     assert len(policy.require_approval) >= 2
     assert len(policy.warn) >= 2
+
+
+# ── payload_contains_regex unit tests ────────────────────────────────────────
+
+
+def test_payload_contains_regex_node_limit_fails_closed():
+    payload = {f"k{i}": "safe" for i in range(10_001)}
+    stats = PolicyEvaluationStats()
+    result = _eval_payload_contains_regex(payload, re.compile("secret"), stats)
+    assert result is True
+    assert stats.payload_scan_stop_reason == "node_limit"
+
+
+def test_payload_contains_regex_depth_limit_fails_closed():
+    payload: dict = {}
+    node = payload
+    for _ in range(11):
+        node["child"] = {}
+        node = node["child"]
+    node["leaf"] = "safe"
+    stats = PolicyEvaluationStats()
+    result = _eval_payload_contains_regex(payload, re.compile("secret"), stats)
+    assert result is True
+    assert stats.payload_scan_stop_reason == "depth_limit"
+
+
+def test_payload_contains_regex_real_match_has_no_stop_reason():
+    payload = {"key": "my_secret_value"}
+    stats = PolicyEvaluationStats()
+    result = _eval_payload_contains_regex(payload, re.compile("secret"), stats)
+    assert result is True
+    assert stats.payload_scan_stop_reason is None
+
+
+def test_payload_scan_completes_normally_no_stop_reason():
+    stats = PolicyEvaluationStats()
+    result = _eval_payload_contains_regex({"key": "safe"}, re.compile("secret"), stats)
+    assert result is False
+    assert stats.payload_scan_stop_reason is None
+
+
+def test_payload_node_limit_before_secret_reports_node_limit():
+    # Secret is appended after the node limit has already been exceeded during traversal.
+    payload = {f"k{i}": "safe" for i in range(10_001)}
+    payload["actual_secret"] = "my_secret"
+    stats = PolicyEvaluationStats()
+    result = _eval_payload_contains_regex(payload, re.compile("secret"), stats)
+    assert result is True
+    assert stats.payload_scan_stop_reason == "node_limit"
+
+
+def test_policy_evaluation_result_serializes_payload_scan_stop_reason():
+    r = PolicyEvaluationResult(
+        decision=PolicyDecision.BLOCK,
+        matched_policy_ids=("rule-1",),
+        reasons=("matched",),
+        level="hard_blocks",
+        policy_name="test",
+        policy_version="1.0",
+        matched_count=1,
+        payload_scan_stop_reason="node_limit",
+    )
+    assert r.to_dict()["payload_scan_stop_reason"] == "node_limit"
+
+
+def test_policy_evaluation_result_to_dict_none_stop_reason():
+    r = PolicyEvaluationResult(
+        decision=PolicyDecision.ALLOW,
+        matched_policy_ids=(),
+        reasons=(),
+        level=None,
+        policy_name="test",
+        policy_version="1.0",
+        matched_count=0,
+    )
+    d = r.to_dict()
+    assert "payload_scan_stop_reason" in d
+    assert d["payload_scan_stop_reason"] is None

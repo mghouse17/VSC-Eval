@@ -19,6 +19,7 @@ class SecurityTestConfig(Config):
     VOSCUS_AGENT_KEYS = {"agent-key": "test-agent", "other-key": "other-agent"}
     VOSCUS_ADMIN_KEY = "admin-secret"
     VOSCUS_POLICY_PATH = "policies/examples.yaml"
+    VOSCUS_DB_PATH = ":memory:"
     MAX_CONTENT_LENGTH = 1_048_576
 
 
