@@ -8,6 +8,7 @@ from tests.factories import (
     make_policy_set,
     make_rule,
 )
+from voscus.engine.connector_observation import ConnectorObservation
 from voscus.engine.explanation_engine import Explanation
 from voscus.engine.blast_radius import SoftwareBlastRadius
 from voscus.engine.decision_engine import DecisionResult
@@ -129,15 +130,18 @@ def test_evaluation_result_blast_radius_reflects_action():
 
 
 def test_legacy_blast_radius_adapter_preserves_decision_fields():
+    # TRUST BOUNDARY: was reading from payload["services"/"users_affected"/"is_reversible"]
+    obs = ConnectorObservation(
+        source="test",
+        services=["api", "worker"],
+        users_affected=10,
+        is_reversible=False,
+    )
     action = make_action(
         target_resource="repo:org/project",
-        payload={
-            "services": ["api", "worker"],
-            "users_affected": 10,
-            "is_reversible": False,
-        },
+        reversibility={"is_reversible": False, "difficulty": "hard"},
     )
-    result = evaluate_action(action=action, policy_set=make_policy_set())
+    result = evaluate_action(action=action, policy_set=make_policy_set(), observation=obs)
 
     legacy = _to_legacy_blast_radius(action, result.blast_radius)
 
@@ -146,6 +150,15 @@ def test_legacy_blast_radius_adapter_preserves_decision_fields():
     assert legacy.scope == result.blast_radius.scope
     assert legacy.reversible is False
     assert legacy.estimated_users_affected == 10
+
+
+def test_evaluate_action_rejects_invalid_observation_input():
+    with pytest.raises(EvaluationError, match="observation must be"):
+        evaluate_action(
+            action=make_action(),
+            policy_set=make_policy_set(),
+            observation="not-an-observation",  # type: ignore[arg-type]
+        )
 
 
 def test_legacy_blast_radius_adapter_preserves_zero_users():

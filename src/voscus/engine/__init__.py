@@ -12,6 +12,11 @@ from voscus.engine.action_schema import (
     normalize_execution_scope,
     validate_action_dict,
 )
+from voscus.engine.connector_observation import (
+    UNKNOWN_USERS_AFFECTED,
+    ConnectorObservation,
+    ConnectorObservationError,
+)
 from voscus.engine.domain_mappings import map_domain_action_to_action_type
 from voscus.engine.types import (
     ACTION_FIELDS,
@@ -77,6 +82,9 @@ from voscus.engine.risk_engine import (
 from voscus.engine.orchestrator import EvaluationError, EvaluationResult, evaluate_action
 
 __all__ = [
+    "UNKNOWN_USERS_AFFECTED",
+    "ConnectorObservation",
+    "ConnectorObservationError",
     "ACTION_FIELDS",
     "ALLOWED_ACTION_TYPES",
     "ALLOWED_EXECUTION_SCOPES",

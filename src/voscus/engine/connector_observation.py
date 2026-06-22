@@ -1,0 +1,203 @@
+"""Connector-derived observations for Voscus Core trust boundary enforcement.
+
+SECURITY NOTE:
+ConnectorObservation exists because agents cannot be trusted to self-report
+risk-relevant attributes. Any field added here must represent information that
+can be independently observed or derived by a connector, not supplied by the agent.
+
+This object currently models Phase 0 risk-relevant observations only. It may
+evolve into a more generic observation framework as the connector ecosystem grows.
+
+Future work: per-field provenance (DERIVED / ASSERTED / INFERRED) to replace the
+single-object model when mixed-trust observations are needed.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+from voscus.engine.validation import (
+    ensure_mapping,
+    reject_unknown_keys,
+    require_keys,
+    validate_non_empty_string,
+    validate_non_negative_int,
+)
+
+# Sentinel: 0 means "unknown / no trusted observation", NOT "verified zero users affected".
+# Callers that need to distinguish these cases must check whether a ConnectorObservation
+# with users_affected=0 was explicitly provided, or whether this default was applied.
+# Future work: BlastRadiusConfidence enum (HIGH / MEDIUM / LOW / UNKNOWN) to make
+# the distinction machine-readable downstream.
+UNKNOWN_USERS_AFFECTED: int = 0
+
+_ALLOWED_BOOL_FIELDS = frozenset(
+    {"secrets_detected", "ssl_disabled", "permission_escalation", "is_reversible", "critical"}
+)
+
+_CONNECTOR_OBS_FIELDS = frozenset(
+    {
+        "source",
+        "observed_at",
+        "secrets_detected",
+        "ssl_disabled",
+        "permission_escalation",
+        "environment",
+        "is_reversible",
+        "services",
+        "users_affected",
+        "critical",
+        "recovery_time_minutes",
+    }
+)
+
+
+class ConnectorObservationError(ValueError):
+    """Raised when a ConnectorObservation fails validation."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConnectorObservation:
+    """Independently derived risk-relevant observations from a connector.
+
+    Connectors (GitHub, cloud, banking, CI) populate this object from external
+    system state, independent of what the agent declared in action.payload.
+    Only values in this object are trusted for risk and blast-radius calculations.
+
+    All fields are optional. Only fields that are not None are used by the engines.
+    When no observation is available, engines fall back to conservative defaults
+    derived from action structural fields (action_type, execution_scope, reversibility,
+    context.environment) — never from action.payload.
+
+    Phase 0 note:
+    There is no runtime enforcement that the connector actually observed these values
+    independently. The trust guarantee is architectural: only ConnectorObservation
+    values flow into risk/blast-radius calculations. Connectors are responsible for
+    populating this from independent system state, not from agent self-report.
+    Future phases may add attestation or cryptographic verification.
+    """
+
+    # Provenance
+    source: str  # connector identifier e.g. "github", "cloud", "banking"
+    observed_at: datetime | None = None
+
+    # Security signals — independently detected by connector (e.g. secret scanner, TLS check)
+    secrets_detected: bool | None = None
+    ssl_disabled: bool | None = None
+    permission_escalation: bool | None = None
+
+    # Operational — independently verified environment name
+    environment: str | None = None
+
+    # Reversibility — connector-determined (e.g. DB has WAL, git commit is revertible)
+    is_reversible: bool | None = None
+
+    # Blast-radius signals — independently determined by connector
+    services: list[str] | None = None
+    users_affected: int | None = None  # None = unknown; 0 = trusted-zero
+    critical: bool | None = None
+    recovery_time_minutes: int | None = None
+
+    def __post_init__(self) -> None:
+        validate_non_empty_string("source", self.source, ConnectorObservationError)
+
+        if self.observed_at is not None and not isinstance(self.observed_at, datetime):
+            raise ConnectorObservationError("observed_at must be a datetime or None")
+
+        for bool_field in _ALLOWED_BOOL_FIELDS:
+            val = getattr(self, bool_field)
+            if val is not None and not isinstance(val, bool):
+                raise ConnectorObservationError(
+                    f"{bool_field} must be a bool or None, got {type(val).__name__!r}"
+                )
+
+        if self.environment is not None:
+            validate_non_empty_string("environment", self.environment, ConnectorObservationError)
+
+        if self.services is not None:
+            if not isinstance(self.services, list):
+                raise ConnectorObservationError(
+                    f"services must be a list or None, got {type(self.services).__name__!r}"
+                )
+            for i, svc in enumerate(self.services):
+                if not isinstance(svc, str) or not svc.strip():
+                    raise ConnectorObservationError(
+                        f"services[{i}] must be a non-empty string"
+                    )
+
+        if self.users_affected is not None:
+            validate_non_negative_int("users_affected", self.users_affected, ConnectorObservationError)
+
+        if self.recovery_time_minutes is not None:
+            validate_non_negative_int(
+                "recovery_time_minutes", self.recovery_time_minutes, ConnectorObservationError
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-compatible dictionary representation."""
+        return {
+            "source": self.source,
+            "observed_at": self.observed_at.isoformat() if self.observed_at else None,
+            "secrets_detected": self.secrets_detected,
+            "ssl_disabled": self.ssl_disabled,
+            "permission_escalation": self.permission_escalation,
+            "environment": self.environment,
+            "is_reversible": self.is_reversible,
+            "services": list(self.services) if self.services is not None else None,
+            "users_affected": self.users_affected,
+            "critical": self.critical,
+            "recovery_time_minutes": self.recovery_time_minutes,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ConnectorObservation:
+        """Construct a ConnectorObservation from a plain dictionary."""
+        ensure_mapping("ConnectorObservation", data, ConnectorObservationError)
+        require_keys(data, ["source"], "ConnectorObservation", ConnectorObservationError)
+        reject_unknown_keys(
+            data, _CONNECTOR_OBS_FIELDS, "ConnectorObservation", ConnectorObservationError
+        )
+
+        observed_at_raw = data.get("observed_at")
+        observed_at: datetime | None = None
+        if observed_at_raw is not None:
+            if isinstance(observed_at_raw, str):
+                try:
+                    parsed = datetime.fromisoformat(observed_at_raw.replace("Z", "+00:00"))
+                    observed_at = parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+                except ValueError as exc:
+                    raise ConnectorObservationError(
+                        "observed_at must be an ISO 8601 datetime string"
+                    ) from exc
+            elif isinstance(observed_at_raw, datetime):
+                observed_at = observed_at_raw
+            else:
+                raise ConnectorObservationError(
+                    "observed_at must be an ISO 8601 datetime string or None"
+                )
+
+        return cls(
+            source=data["source"],
+            observed_at=observed_at,
+            secrets_detected=data.get("secrets_detected"),
+            ssl_disabled=data.get("ssl_disabled"),
+            permission_escalation=data.get("permission_escalation"),
+            environment=data.get("environment"),
+            is_reversible=data.get("is_reversible"),
+            services=data.get("services"),
+            users_affected=data.get("users_affected"),
+            critical=data.get("critical"),
+            recovery_time_minutes=data.get("recovery_time_minutes"),
+        )
+
+    def to_json(self) -> str:
+        """Serialize to a JSON string."""
+        return json.dumps(self.to_dict())
+
+    @classmethod
+    def from_json(cls, json_str: str) -> ConnectorObservation:
+        """Deserialize from a JSON string."""
+        return cls.from_dict(json.loads(json_str))

@@ -7,6 +7,7 @@ from typing import Any
 
 from voscus.engine.action_schema import Action, validate_action_dict
 from voscus.engine.blast_radius import SoftwareBlastRadius, calculate_software_blast_radius
+from voscus.engine.connector_observation import ConnectorObservation
 from voscus.engine.decision_engine import BlastRadius, DecisionResult, make_decision
 from voscus.engine.explanation_engine import Explanation, build_explanation
 from voscus.engine.policy_engine import (
@@ -61,10 +62,15 @@ def evaluate_action(
     action: Action | dict[str, Any],
     policy_set: PolicySet,
     context: EvaluationContext | None = None,
+    observation: ConnectorObservation | None = None,
 ) -> EvaluationResult:
     """Evaluate an action through the canonical policy/risk/blast-radius/explanation pipeline.
 
-    Raises EvaluationError for invalid policy_set or context inputs.
+    observation: independently derived risk signals from a connector. When provided, its
+    fields take precedence over action.payload for all risk and blast-radius calculations.
+    Without an observation, engines fall back to action structural fields — never payload.
+
+    Raises EvaluationError for invalid policy_set, context, or observation inputs.
     Raises ActionValidationError (from _coerce_action) for an invalid action dict.
     All other engine errors (BlastRadiusError, RiskEngineError, etc.) propagate unchanged.
     """
@@ -76,9 +82,13 @@ def evaluate_action(
         raise EvaluationError(
             f"context must be an EvaluationContext instance, got {type(context).__name__!r}"
         )
+    if observation is not None and not isinstance(observation, ConnectorObservation):
+        raise EvaluationError(
+            f"observation must be a ConnectorObservation instance, got {type(observation).__name__!r}"
+        )
     normalized_action = _coerce_action(action)
 
-    sbr = calculate_software_blast_radius(normalized_action)
+    sbr = calculate_software_blast_radius(normalized_action, observation)
     policy_result = evaluate_policy(
         normalized_action,
         policy_set,
@@ -91,6 +101,7 @@ def evaluate_action(
         policy_violation=policy_violation,
         services_affected=len(sbr.affected_systems),
         users_affected=sbr.affected_users,
+        observation=observation,
     )
 
     legacy_blast = _to_legacy_blast_radius(normalized_action, sbr)

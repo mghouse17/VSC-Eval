@@ -1,8 +1,14 @@
 """Software-domain blast-radius calculator for Voscus Core.
 
 Produces a deterministic SoftwareBlastRadius from an Action using heuristics
-derived from payload fields, execution scope, and reversibility metadata.
-No LLMs, ML models, external APIs, database calls, or network access.
+derived from ConnectorObservation, action structural fields, and payload path
+inference. No LLMs, ML models, external APIs, database calls, or network access.
+
+Trust boundary: risk-relevant fields (services, users_affected, critical,
+is_reversible, recovery_time_minutes) come ONLY from ConnectorObservation or
+action structural fields — never from action.payload. The single payload exception
+is structural path inference from files_changed and target_files, which can only
+add services to the blast radius (never reduce it below the target_system fallback).
 """
 
 from __future__ import annotations
@@ -12,6 +18,7 @@ from itertools import chain
 from typing import Any, Callable, NamedTuple
 
 from voscus.engine.action_schema import Action
+from voscus.engine.connector_observation import UNKNOWN_USERS_AFFECTED, ConnectorObservation
 from voscus.engine.serialization import JsonSerializable
 from voscus.engine.validation import (
     ensure_mapping,
@@ -207,28 +214,38 @@ class SoftwareBlastRadius(JsonSerializable):
         )
 
 
-def _infer_affected_systems(action: Action, payload: dict[str, Any]) -> list[str]:
-    """Infer affected systems from payload fields using deterministic heuristics.
+def _infer_affected_systems(
+    action: Action,
+    payload: dict[str, Any],
+    observation: ConnectorObservation | None = None,
+) -> list[str]:
+    """Infer affected systems using the trust priority chain.
 
     Priority order (exclusive — first non-empty result wins):
-      1. payload["services"] if present → filter to valid strings → use if non-empty
-      2. files_changed + target_files path inference via _PATH_INFERENCE_RULES
+      1. observation.services (trusted connector data) — if provided and non-empty
+      2. files_changed + target_files path inference from payload (structural only)
       3. action.target_system fallback
 
-    Malformed payload (wrong type for services/files_changed/target_files) raises
+    payload["services"] is NOT read — it is untrusted agent self-report. An agent
+    can understate services to reduce blast radius scope; only connectors supply this.
+
+    payload["files_changed"] and payload["target_files"] remain because path-based
+    inference can only ADD services to the blast radius (never reduce it below the
+    target_system fallback), making it safe to use as structural information.
+
+    Malformed payload (wrong type for files_changed/target_files) raises
     BlastRadiusError immediately — connector bugs must not be silently suppressed.
 
     Output is sorted and deduplicated for deterministic results across runs.
-    Alphabetical ordering is preferred over insertion order to prevent flaky tests.
     """
-    services_raw = payload.get("services")
+    if observation is not None and observation.services is not None:
+        filtered = [s for s in observation.services if isinstance(s, str) and s.strip()]
+        if filtered:
+            return sorted(set(filtered))
+
     files_changed_raw = payload.get("files_changed")
     target_files_raw = payload.get("target_files")
 
-    if services_raw is not None and not isinstance(services_raw, list):
-        raise BlastRadiusError(
-            f"payload.services must be a list, got {type(services_raw).__name__!r}"
-        )
     if files_changed_raw is not None and not isinstance(files_changed_raw, list):
         raise BlastRadiusError(
             f"payload.files_changed must be a list, got {type(files_changed_raw).__name__!r}"
@@ -237,11 +254,6 @@ def _infer_affected_systems(action: Action, payload: dict[str, Any]) -> list[str
         raise BlastRadiusError(
             f"payload.target_files must be a list, got {type(target_files_raw).__name__!r}"
         )
-
-    if services_raw is not None:
-        filtered = [s for s in services_raw if isinstance(s, str) and s.strip()]
-        if filtered:
-            return sorted(set(filtered))
 
     inferred: set[str] = set()
     for path in chain(files_changed_raw or [], target_files_raw or []):
@@ -261,14 +273,20 @@ def _infer_affected_systems(action: Action, payload: dict[str, Any]) -> list[str
 
 
 def _calculate_scope(
-    action: Action, systems: list[str], payload: dict[str, Any]
+    action: Action,
+    systems: list[str],
+    observation: ConnectorObservation | None = None,
 ) -> str:
-    """Classify scope using deterministic rules. First matching condition wins."""
+    """Classify scope using deterministic rules. First matching condition wins.
+
+    critical flag comes ONLY from observation.critical — not from payload["critical"].
+    """
     execution_scope = action.execution_scope
+    critical_flag = observation is not None and observation.critical is True
 
     is_critical = (
         execution_scope == "global"
-        or payload.get("critical") is True
+        or critical_flag
         or (
             "infra" in systems
             and execution_scope in {"production", "organization", "global"}
@@ -309,24 +327,16 @@ def _calculate_recovery_difficulty(
     return difficulty
 
 
-def _calculate_recovery_time(difficulty: str, payload: dict[str, Any]) -> int:
-    """Return recovery time in minutes from payload or default estimates."""
-    raw = payload.get("recovery_time_minutes")
-    if raw is not None:
-        if isinstance(raw, bool):
-            raise BlastRadiusError(
-                "payload.recovery_time_minutes must be an int, got bool"
-            )
-        if not isinstance(raw, int):
-            raise BlastRadiusError(
-                f"payload.recovery_time_minutes must be an int, "
-                f"got {type(raw).__name__!r}"
-            )
-        if raw < 0:
-            raise BlastRadiusError(
-                "payload.recovery_time_minutes must be >= 0"
-            )
-        return raw
+def _calculate_recovery_time(
+    difficulty: str,
+    observation: ConnectorObservation | None = None,
+) -> int:
+    """Return recovery time in minutes from observation or default heuristic estimates.
+
+    recovery_time_minutes comes ONLY from observation — not from payload["recovery_time_minutes"].
+    """
+    if observation is not None and observation.recovery_time_minutes is not None:
+        return observation.recovery_time_minutes
     return _DEFAULT_RECOVERY_TIMES[difficulty]
 
 
@@ -363,16 +373,22 @@ def _build_human_summary(  # pylint: disable=too-many-arguments
     return summary
 
 
-def calculate_software_blast_radius(action: Action) -> SoftwareBlastRadius:  # pylint: disable=too-many-branches
+def calculate_software_blast_radius(
+    action: Action,
+    observation: ConnectorObservation | None = None,
+) -> SoftwareBlastRadius:  # pylint: disable=too-many-branches
     """Calculate a deterministic software blast-radius estimate for an action.
 
-    Uses heuristics derived from the action's payload, execution_scope, and
-    reversibility metadata. No external calls, ML models, or database access.
+    Trust boundary: risk-relevant fields come ONLY from ConnectorObservation or
+    action structural fields. payload values for services, users_affected, critical,
+    is_reversible, and recovery_time_minutes are IGNORED.
+
+    Structural path inference from payload["files_changed"] and payload["target_files"]
+    is preserved because it can only add services to blast radius, never reduce it.
 
     Raises BlastRadiusError if:
       - action is not an Action instance
-      - payload fields have wrong types (malformed connector payload)
-      - payload numeric fields are out of range or wrong type
+      - payload path fields have wrong types (malformed connector payload)
     """
     if not isinstance(action, Action):
         raise BlastRadiusError(
@@ -381,32 +397,29 @@ def calculate_software_blast_radius(action: Action) -> SoftwareBlastRadius:  # p
 
     payload = action.payload
 
-    affected_systems = _infer_affected_systems(action, payload)
+    affected_systems = _infer_affected_systems(action, payload, observation)
 
-    users_raw = payload.get("users_affected")
-    if users_raw is None:
-        affected_users = 0
+    # users_affected: from observation only; UNKNOWN_USERS_AFFECTED (0) when not observed.
+    # This means "unknown" not "verified zero". payload["users_affected"] is NOT read.
+    if observation is not None and observation.users_affected is not None:
+        affected_users = observation.users_affected
     else:
-        validate_non_negative_int("payload.users_affected", users_raw, BlastRadiusError)
-        affected_users = users_raw
+        affected_users = UNKNOWN_USERS_AFFECTED
 
-    scope = _calculate_scope(action, affected_systems, payload)
+    scope = _calculate_scope(action, affected_systems, observation)
 
-    payload_reversible = payload.get("is_reversible")
-    if payload_reversible is not None:
-        if not isinstance(payload_reversible, bool):
-            raise BlastRadiusError(
-                f"payload.is_reversible must be a bool, "
-                f"got {type(payload_reversible).__name__!r}"
-            )
-        is_reversible = payload_reversible
+    # is_reversible: from observation if provided; otherwise from action.reversibility.
+    # payload["is_reversible"] is NOT read — an agent cannot claim an irreversible action
+    # is reversible by placing is_reversible: true in payload.
+    if observation is not None and observation.is_reversible is not None:
+        is_reversible = observation.is_reversible
     else:
         is_reversible = action.reversibility.is_reversible
 
     recovery_difficulty = _calculate_recovery_difficulty(
         is_reversible, action.reversibility.difficulty, scope
     )
-    recovery_time_minutes = _calculate_recovery_time(recovery_difficulty, payload)
+    recovery_time_minutes = _calculate_recovery_time(recovery_difficulty, observation)
     human_summary = _build_human_summary(
         affected_systems, scope, affected_users,
         recovery_difficulty, recovery_time_minutes, is_reversible,

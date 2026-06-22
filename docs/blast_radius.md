@@ -49,20 +49,38 @@ All validation errors raise `BlastRadiusError(ValueError)`.
 
 ---
 
+## Trust Boundary
+
+**Risk-relevant fields come ONLY from `ConnectorObservation` or action structural fields — never from `action.payload`.** See [trust_boundary.md](trust_boundary.md) for the full invariant.
+
+The single payload exception: `files_changed` and `target_files` are kept for structural path inference because path-based rules can only ADD services to the blast radius (never reduce it below the `target_system` fallback). All other risk-relevant fields (`services`, `users_affected`, `critical`, `is_reversible`, `recovery_time_minutes`) must come from `ConnectorObservation`.
+
+```python
+from voscus.engine.connector_observation import ConnectorObservation
+
+obs = ConnectorObservation(
+    source="github",
+    services=["auth", "payments"],
+    users_affected=50_000,
+    critical=False,
+    is_reversible=True,
+    recovery_time_minutes=30,
+)
+sbr = calculate_software_blast_radius(action, observation=obs)
+```
+
 ## Affected Systems Inference
 
-Systems are inferred from the connector payload using the following priority chain.
+Systems are inferred using the following trust priority chain.
 **The first non-empty result wins** — lower-priority sources are not combined with higher ones.
 
 ```
-payload["services"] present?
+observation.services present and non-empty?
     ↓ yes
-    filter to valid strings (non-empty str)
-    ↓ non-empty result?
-        → use services (done)
-    ↓ all blank after filtering
+    → use observation.services (done)
+    [payload["services"] is NOT read — it is untrusted agent self-report]
 
-files_changed + target_files (path inference)
+files_changed + target_files (path inference from payload)
     ↓ for each valid string path:
         services/<name>/...  → <name>
         apps/<name>/...      → <name>
@@ -76,18 +94,32 @@ files_changed + target_files (path inference)
 action.target_system fallback
 ```
 
+### Why path inference is kept in payload
+
+`files_changed` and `target_files` are structural metadata: they can only ADD services to the blast radius, never reduce it. The `target_system` fallback ensures at least one service is always counted. An agent cannot understate blast radius using path data — omitting files only causes the fallback to kick in.
+
+`services`, by contrast, is an explicit enumeration. An agent could list only 1 of 20 affected services. This is why it was moved to `ConnectorObservation`.
+
 ### Malformed payload (wrong type) → immediate error
 
-Connectors must pass list types. These raise `BlastRadiusError` immediately:
+Connectors must pass list types for path fields. These raise `BlastRadiusError` immediately:
 
 ```python
-payload = {"services": "auth"}              # str, not list → BlastRadiusError
 payload = {"files_changed": "README.md"}    # str, not list → BlastRadiusError
 payload = {"target_files": 123}             # int, not list → BlastRadiusError
 ```
 
 This is intentional. Voscus Core is governance software — connector bugs must be visible,
 not silently degraded.
+
+### ConnectorObservation services validation
+
+`ConnectorObservation` rejects invalid service entries at construction:
+
+```python
+ConnectorObservation(source="test", services="auth")        # str not list → ConnectorObservationError
+ConnectorObservation(source="test", services=["auth", ""])  # blank item  → ConnectorObservationError
+```
 
 ### Output normalisation
 
@@ -101,16 +133,18 @@ connector runs and prevent flaky tests.
 
 Scope is determined by evaluating conditions in priority order. The first matching condition wins.
 
-| Priority | Condition | Scope |
-|---|---|---|
-| 1 | `execution_scope == "global"` | `critical` |
-| 1 | `payload["critical"] is True` | `critical` |
-| 1 | `"infra" in systems` AND `execution_scope in {"production","organization","global"}` | `critical` |
-| 2 | `execution_scope in {"organization","production"}` | `organization` |
-| 2 | `len(systems) > 5` | `organization` |
-| 3 | `2 <= len(systems) <= 5` | `team` |
-| 3 | `execution_scope == "repository"` | `team` |
-| 4 | default | `local` |
+| Priority | Condition | Trusted Source | Scope |
+|---|---|---|---|
+| 1 | `execution_scope == "global"` | action structural field | `critical` |
+| 1 | `observation.critical is True` | `ConnectorObservation` | `critical` |
+| 1 | `"infra" in systems` AND `execution_scope in {"production","organization","global"}` | inferred + structural | `critical` |
+| 2 | `execution_scope in {"organization","production"}` | action structural field | `organization` |
+| 2 | `len(systems) > 5` | inferred systems | `organization` |
+| 3 | `2 <= len(systems) <= 5` | inferred systems | `team` |
+| 3 | `execution_scope == "repository"` | action structural field | `team` |
+| 4 | default | — | `local` |
+
+**`payload["critical"]` is no longer read.** An agent cannot self-escalate its own blast radius to critical scope.
 
 ---
 
@@ -128,17 +162,28 @@ applied in strict order:
 **Important:** Step 2 is evaluated before step 3. An action that is `local` *and* `irreversible`
 produces `impossible`, not `trivial`. The `impossible` override is unconditional.
 
-### Payload override for reversibility
+### Reversibility trust priority
 
-`payload["is_reversible"]` overrides `action.reversibility.is_reversible` when present.
-It must be a `bool`; any other type raises `BlastRadiusError`.
+`is_reversible` for the blast-radius estimate uses the following trust chain:
+
+1. `ConnectorObservation.is_reversible` — if provided, takes precedence. A connector may observe
+   that a database write is not WAL-replicated (therefore not truly reversible) even if the
+   action schema says `is_reversible=True`.
+2. `action.reversibility.is_reversible` — the schema structural field; used when no observation
+   is provided.
+
+**`payload["is_reversible"]` is never read.** An agent cannot self-report reversibility through
+payload to override what the connector or schema declares.
 
 ---
 
 ## Recovery Time Estimation
 
-If `payload["recovery_time_minutes"]` is supplied, it is used directly (must be `int >= 0`, not
-`bool`). Otherwise, the following defaults apply:
+If `ConnectorObservation.recovery_time_minutes` is supplied, it is used directly. Otherwise,
+the following heuristic defaults apply (based on computed `recovery_difficulty`):
+
+**`payload["recovery_time_minutes"]` is no longer read.** An agent cannot self-report a 1-minute
+recovery to downplay impact.
 
 | Difficulty | Default minutes |
 |---|---|
@@ -229,13 +274,14 @@ assert sbr.to_json() == sbr.to_json()
 ### Example 1 — Team scope (auth service change)
 
 ```python
+obs = ConnectorObservation(source="github", services=["auth"])
 action = Action(
     ...,
     execution_scope="repository",
     reversibility=ActionReversibility(is_reversible=True, difficulty="easy"),
-    payload={"services": ["auth"]},
+    payload={},
 )
-sbr = calculate_software_blast_radius(action)
+sbr = calculate_software_blast_radius(action, obs)
 # sbr.scope               == "team"
 # sbr.affected_systems    == ["auth"]
 # sbr.recovery_difficulty == "easy"
@@ -245,13 +291,14 @@ sbr = calculate_software_blast_radius(action)
 ### Example 2 — Critical scope (global infra change, irreversible)
 
 ```python
+obs = ConnectorObservation(source="cloud", services=["infra"])
 action = Action(
     ...,
     execution_scope="global",
     reversibility=ActionReversibility(is_reversible=False, difficulty="irreversible"),
-    payload={"services": ["infra"]},
+    payload={},
 )
-sbr = calculate_software_blast_radius(action)
+sbr = calculate_software_blast_radius(action, obs)
 # sbr.scope               == "critical"
 # sbr.is_reversible       == False
 # sbr.recovery_difficulty == "impossible"

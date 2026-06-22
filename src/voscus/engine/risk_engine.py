@@ -3,6 +3,10 @@
 Computes security, operational, compliance, and financial risk dimensions
 from an Action and caller-supplied context. No LLM, no ML, no network calls.
 Every score is reproducible given the same inputs.
+
+Trust boundary: risk-relevant signals come ONLY from ConnectorObservation or from
+action structural fields (action_type, execution_scope, reversibility, context.environment).
+action.payload is never read for risk decisions — it is untrusted agent self-report.
 """
 
 from __future__ import annotations
@@ -10,6 +14,7 @@ from __future__ import annotations
 from typing import Any
 
 from voscus.engine.action_schema import Action
+from voscus.engine.connector_observation import ConnectorObservation
 from voscus.engine.risk_score import RiskScore, RiskWeights
 from voscus.engine.types import ActionType
 from voscus.engine.validation import validate_non_negative_int
@@ -22,7 +27,8 @@ class RiskEngineError(ValueError):
 _PRODUCTION_ENVS: frozenset[str] = frozenset({"production", "prod"})
 _FINANCIAL_SCALE: float = 500_000.0
 
-# Additive payload signals for security risk. Only boolean True triggers each entry.
+# Security signals sourced ONLY from ConnectorObservation — never from action.payload.
+# The field names map to ConnectorObservation attributes.
 _SECURITY_SIGNALS: tuple[tuple[str, float], ...] = (
     ("secrets_detected", 0.95),
     ("ssl_disabled", 0.90),
@@ -44,37 +50,48 @@ def _validate_count(name: str, value: Any) -> None:
     validate_non_negative_int(name, value, RiskEngineError)
 
 
-def _is_production(action: Action) -> bool:
+def _is_production(
+    action: Action,
+    observation: ConnectorObservation | None = None,
+) -> bool:
     """Return True if the action targets a production environment.
 
-    Checks action.context.environment and payload["environment"] (if present).
-    Both checks are case-insensitive. Non-string payload environment is ignored.
+    Trust priority:
+      1. observation.environment (connector-verified) — authoritative when present.
+      2. action.context.environment (agent-declared structured field).
+
+    action.payload["environment"] is never read — it is untrusted agent self-report.
     """
-    if action.context.environment.lower() in _PRODUCTION_ENVS:
-        return True
-    payload_env = action.payload.get("environment")
-    return isinstance(payload_env, str) and payload_env.lower() in _PRODUCTION_ENVS
+    if observation is not None and observation.environment is not None:
+        return observation.environment.lower() in _PRODUCTION_ENVS
+    return action.context.environment.lower() in _PRODUCTION_ENVS
 
 
-def calculate_security_risk(action: Action) -> float:
+def calculate_security_risk(
+    action: Action,
+    observation: ConnectorObservation | None = None,
+) -> float:
     """Compute security risk [0.0, 1.0] from credential and permission signals.
 
     Additive signals (capped at 1.0):
-      - payload["secrets_detected"] is True  → +0.95
-      - payload["ssl_disabled"] is True       → +0.90
-      - payload["permission_escalation"] is True → +0.80
-      - action.action_type == PERMISSION_GRANT   → +0.80
+      - observation.secrets_detected is True     → +0.95
+      - observation.ssl_disabled is True          → +0.90
+      - observation.permission_escalation is True → +0.80
+      - action.action_type == PERMISSION_GRANT    → +0.80
 
-    Only boolean True triggers each payload signal — "true" and integer 1 do not.
+    Security signals come ONLY from ConnectorObservation, not from action.payload.
+    Without a trusted observation, the only structural signal is action_type.
+    Only boolean True triggers each observation signal — None does not.
     """
     if not isinstance(action, Action):
         raise RiskEngineError(
             f"action must be an Action instance, got {type(action).__name__!r}"
         )
     score = 0.0
-    for key, weight in _SECURITY_SIGNALS:
-        if action.payload.get(key) is True:
-            score += weight
+    if observation is not None:
+        for key, weight in _SECURITY_SIGNALS:
+            if getattr(observation, key) is True:
+                score += weight
     if action.action_type == ActionType.PERMISSION_GRANT:
         score += 0.80
     return min(score, 1.0)
@@ -84,14 +101,15 @@ def calculate_operational_risk(
     action: Action,
     services_affected: int = 0,
     users_affected: int = 0,
+    observation: ConnectorObservation | None = None,
 ) -> float:
     """Compute operational risk [0.0, 1.0] from blast radius and environment signals.
 
     Additive signals (capped at 1.0):
-      - production environment (context or payload, case-insensitive) → +0.30
-      - services_affected > 5                                          → +0.30
-      - not action.reversibility.is_reversible                         → +0.40
-      - users_affected > 100_000                                       → +0.20
+      - production environment (observation or context, NOT payload) → +0.30
+      - services_affected > 5                                         → +0.30
+      - not action.reversibility.is_reversible                        → +0.40
+      - users_affected > 100_000                                      → +0.20
 
     services_affected and users_affected must be non-negative ints; bools are rejected.
     """
@@ -102,7 +120,7 @@ def calculate_operational_risk(
     _validate_count("services_affected", services_affected)
     _validate_count("users_affected", users_affected)
     score = 0.0
-    if _is_production(action):
+    if _is_production(action, observation):
         score += 0.30
     if services_affected > 5:
         score += 0.30
@@ -133,10 +151,12 @@ def calculate_financial_risk(action: Action) -> float:
     For banking: financial_risk = min(payload["expected_loss"] / 500_000, 1.0).
     Missing or None expected_loss returns 0.0.
 
-    Raises RiskEngineError for: bool expected_loss, non-numeric expected_loss, negative value.
+    Note: expected_loss is sourced from payload for banking connectors — this is
+    acceptable because a higher expected_loss only increases financial risk (an agent
+    cannot lower risk by inflating this value). The field is zero-weighted under
+    RISK_ENGINE_WEIGHTS, reserved for future connector enrichment.
 
-    Note: RISK_ENGINE_WEIGHTS.financial == 0.00, so this dimension does not contribute
-    to overall_risk. It is reserved for future connector enrichment.
+    Raises RiskEngineError for: bool expected_loss, non-numeric expected_loss, negative value.
     """
     if not isinstance(action, Action):
         raise RiskEngineError(
@@ -163,14 +183,18 @@ def calculate_risk_score(
     policy_violation: bool = False,
     services_affected: int = 0,
     users_affected: int = 0,
+    observation: ConnectorObservation | None = None,
 ) -> RiskScore:
     """Compute a full RiskScore for an action using RISK_ENGINE_WEIGHTS.
 
     Derives all four risk dimensions deterministically:
-      - security_risk:    payload credential/permission signals
+      - security_risk:    observation credential/permission signals + action_type
       - operational_risk: blast radius, reversibility, and environment
       - compliance_risk:  policy violation flag (0.0 or 0.70)
       - financial_risk:   expected_loss for banking actions (zero-weighted in overall_risk)
+
+    Risk-relevant signals come from ConnectorObservation (when provided) or from
+    action structural fields — never from action.payload.
 
     Raises RiskEngineError for any invalid argument.
     """
@@ -185,8 +209,10 @@ def calculate_risk_score(
             f"policy_violation must be a bool, got {type(policy_violation).__name__!r}"
         )
     return RiskScore(
-        security_risk=calculate_security_risk(action),
-        operational_risk=calculate_operational_risk(action, services_affected, users_affected),
+        security_risk=calculate_security_risk(action, observation),
+        operational_risk=calculate_operational_risk(
+            action, services_affected, users_affected, observation
+        ),
         compliance_risk=calculate_compliance_risk(policy_violation),
         financial_risk=calculate_financial_risk(action),
         weights=RISK_ENGINE_WEIGHTS,

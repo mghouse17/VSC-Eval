@@ -8,6 +8,7 @@ from voscus.engine.action_schema import (
     ActionPermissions,
     ActionReversibility,
 )
+from voscus.engine.connector_observation import ConnectorObservation
 from voscus.engine.risk_engine import (
     RISK_ENGINE_WEIGHTS,
     RiskEngineError,
@@ -73,18 +74,21 @@ def test_security_risk_no_signals_returns_zero():
 
 
 def test_security_risk_secrets_detected():
-    action = _make_action(payload={"secrets_detected": True})
-    assert calculate_security_risk(action) == pytest.approx(0.95)
+    # TRUST BOUNDARY: was reading from payload["secrets_detected"]
+    obs = ConnectorObservation(source="test", secrets_detected=True)
+    assert calculate_security_risk(_make_action(), obs) == pytest.approx(0.95)
 
 
 def test_security_risk_ssl_disabled():
-    action = _make_action(payload={"ssl_disabled": True})
-    assert calculate_security_risk(action) == pytest.approx(0.90)
+    # TRUST BOUNDARY: was reading from payload["ssl_disabled"]
+    obs = ConnectorObservation(source="test", ssl_disabled=True)
+    assert calculate_security_risk(_make_action(), obs) == pytest.approx(0.90)
 
 
-def test_security_risk_permission_escalation_payload():
-    action = _make_action(payload={"permission_escalation": True})
-    assert calculate_security_risk(action) == pytest.approx(0.80)
+def test_security_risk_permission_escalation_observation():
+    # TRUST BOUNDARY: was reading from payload["permission_escalation"]
+    obs = ConnectorObservation(source="test", permission_escalation=True)
+    assert calculate_security_risk(_make_action(), obs) == pytest.approx(0.80)
 
 
 def test_security_risk_permission_grant_action_type():
@@ -93,24 +97,32 @@ def test_security_risk_permission_grant_action_type():
 
 
 def test_security_risk_multiple_signals_cap_at_one():
-    action = _make_action(
-        action_type="permission_grant",
-        payload={"secrets_detected": True, "ssl_disabled": True, "permission_escalation": True},
+    # TRUST BOUNDARY: was reading from payload; now uses ConnectorObservation
+    obs = ConnectorObservation(
+        source="test",
+        secrets_detected=True,
+        ssl_disabled=True,
+        permission_escalation=True,
     )
-    assert calculate_security_risk(action) == pytest.approx(1.0)
+    action = _make_action(action_type="permission_grant")
+    assert calculate_security_risk(action, obs) == pytest.approx(1.0)
 
 
 def test_security_risk_string_true_does_not_trigger():
+    # TRUST BOUNDARY: payload["secrets_detected"] is no longer read at all; 0.0 because
+    # no observation is provided and action_type is not permission_grant
     action = _make_action(payload={"secrets_detected": "true"})
     assert calculate_security_risk(action) == 0.0
 
 
 def test_security_risk_false_payload_value_does_not_trigger():
+    # TRUST BOUNDARY: payload["secrets_detected"] is no longer read at all
     action = _make_action(payload={"secrets_detected": False})
     assert calculate_security_risk(action) == 0.0
 
 
 def test_security_risk_integer_one_does_not_trigger():
+    # TRUST BOUNDARY: payload["secrets_detected"] is no longer read at all
     action = _make_action(payload={"secrets_detected": 1})
     assert calculate_security_risk(action) == 0.0
 
@@ -145,8 +157,10 @@ def test_operational_risk_production_context_case_insensitive():
 
 
 def test_operational_risk_production_payload():
+    # TRUST BOUNDARY: payload["environment"] is no longer read; context.environment="staging"
+    # so production detection does not fire even though payload claims "production"
     action = _make_action(payload={"environment": "production"})
-    assert calculate_operational_risk(action) == pytest.approx(0.30)
+    assert calculate_operational_risk(action) == pytest.approx(0.0)
 
 
 def test_operational_risk_services_exactly_five_does_not_trigger():

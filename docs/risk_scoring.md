@@ -166,29 +166,46 @@ RISK_ENGINE_WEIGHTS = RiskWeights(
 
 Operational risk dominates the overall score. `financial=0.00` means financial risk is **computed and stored** in the `RiskScore` but does not affect `overall_risk` under these weights. It is reserved for future connector enrichment where financial loss data is available.
 
+### Trust Boundary
+
+All risk-relevant signals come from `ConnectorObservation` or action structural fields — **never from `action.payload`**. See [trust_boundary.md](trust_boundary.md) for the full invariant and field provenance table.
+
+```python
+from voscus.engine.connector_observation import ConnectorObservation
+
+obs = ConnectorObservation(
+    source="github",
+    secrets_detected=True,
+    environment="production",
+)
+score = calculate_risk_score(action, observation=obs)
+```
+
 ### Security Risk Signals
 
-`calculate_security_risk(action)` — additive, capped at 1.0.
+`calculate_security_risk(action, observation=None)` — additive, capped at 1.0.
 
-| Signal | Trigger | Contribution |
-|--------|---------|-------------|
-| `payload["secrets_detected"]` | `is True` (identity) | +0.95 |
-| `payload["ssl_disabled"]` | `is True` | +0.90 |
-| `payload["permission_escalation"]` | `is True` | +0.80 |
-| `action.action_type` | `== "permission_grant"` | +0.80 |
+| Signal | Trusted Source | Trigger | Contribution |
+|--------|---------------|---------|-------------|
+| Secrets detected | `ConnectorObservation.secrets_detected` | `is True` (identity) | +0.95 |
+| SSL disabled | `ConnectorObservation.ssl_disabled` | `is True` | +0.90 |
+| Permission escalation | `ConnectorObservation.permission_escalation` | `is True` | +0.80 |
+| Permission grant | `action.action_type` | `== "permission_grant"` | +0.80 |
 
-**Only boolean `True` triggers each payload signal.** The string `"true"` and integer `1` do not trigger.
+**Only `True` (boolean) triggers each observation signal.** `None` means "not observed" and does not fire. Without a `ConnectorObservation`, only the `action.action_type == PERMISSION_GRANT` structural signal fires.
 
 ### Operational Risk Signals
 
-`calculate_operational_risk(action, services_affected=0, users_affected=0)` — additive, capped at 1.0.
+`calculate_operational_risk(action, services_affected=0, users_affected=0, observation=None)` — additive, capped at 1.0.
 
-| Signal | Trigger | Contribution |
-|--------|---------|-------------|
-| Production environment | `context.environment` or `payload["environment"]` (case-insensitive) in `{"production", "prod"}` | +0.30 |
-| Wide blast radius | `services_affected > 5` (exactly 5 does NOT trigger) | +0.30 |
-| Irreversibility | `not action.reversibility.is_reversible` | +0.40 |
-| Large user impact | `users_affected > 100_000` (exactly 100,000 does NOT trigger) | +0.20 |
+| Signal | Trusted Source | Trigger | Contribution |
+|--------|---------------|---------|-------------|
+| Production environment | `ConnectorObservation.environment` (primary) / `action.context.environment` (fallback) | case-insensitive in `{"production", "prod"}` | +0.30 |
+| Wide blast radius | caller-supplied `services_affected` | `> 5` (exactly 5 does NOT trigger) | +0.30 |
+| Irreversibility | `action.reversibility.is_reversible` | `is False` | +0.40 |
+| Large user impact | caller-supplied `users_affected` | `> 100_000` (exactly 100,000 does NOT trigger) | +0.20 |
+
+**`payload["environment"]` is never read.** The connector must supply `observation.environment` or the action's `context.environment` field is used.
 
 ### Compliance Risk
 

@@ -14,6 +14,11 @@ from voscus.engine.blast_radius import (
     SoftwareBlastRadius,
     calculate_software_blast_radius,
 )
+from voscus.engine.connector_observation import (
+    UNKNOWN_USERS_AFFECTED,
+    ConnectorObservation,
+    ConnectorObservationError,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -175,23 +180,22 @@ def test_to_json_is_deterministic():
 
 
 def test_services_list_used_directly():
-    action = make_action(payload={"services": ["auth", "payments"]})
-    result = calculate_software_blast_radius(action)
+    # TRUST BOUNDARY: was reading from payload["services"]
+    obs = ConnectorObservation(source="test", services=["auth", "payments"])
+    result = calculate_software_blast_radius(make_action(), obs)
     assert result.affected_systems == ["auth", "payments"]
 
 
 def test_services_blank_entries_filtered():
-    action = make_action(payload={"services": ["auth", "", "   "]})
-    result = calculate_software_blast_radius(action)
-    assert result.affected_systems == ["auth"]
+    # TRUST BOUNDARY: ConnectorObservation now rejects blank service entries at construction
+    with pytest.raises(ConnectorObservationError, match="services"):
+        ConnectorObservation(source="test", services=["auth", "", "   "])
 
 
 def test_services_all_blank_falls_through_to_file_inference():
+    # TRUST BOUNDARY: payload["services"] no longer read; file inference path shown directly
     action = make_action(
-        payload={
-            "services": ["", "  "],
-            "files_changed": ["services/auth/main.py"],
-        }
+        payload={"files_changed": ["services/auth/main.py"]},
     )
     result = calculate_software_blast_radius(action)
     assert result.affected_systems == ["auth"]
@@ -207,8 +211,9 @@ def test_services_deduplication():
 
 
 def test_services_are_sorted_deterministically():
-    action = make_action(payload={"services": ["payments", "auth"]})
-    result = calculate_software_blast_radius(action)
+    # TRUST BOUNDARY: was reading from payload["services"]
+    obs = ConnectorObservation(source="test", services=["payments", "auth"])
+    result = calculate_software_blast_radius(make_action(), obs)
     assert result.affected_systems == ["auth", "payments"]
 
 
@@ -256,9 +261,9 @@ def test_no_services_no_files_fallback_to_target_system():
 
 
 def test_services_wrong_type_raises():
-    action = make_action(payload={"services": "auth"})
-    with pytest.raises(BlastRadiusError, match="services"):
-        calculate_software_blast_radius(action)
+    # TRUST BOUNDARY: ConnectorObservation now validates services type at construction
+    with pytest.raises(ConnectorObservationError):
+        ConnectorObservation(source="test", services="auth")  # type: ignore[arg-type]
 
 
 def test_files_changed_wrong_type_raises():
@@ -268,14 +273,13 @@ def test_files_changed_wrong_type_raises():
 
 
 def test_services_wins_over_file_inference():
+    # TRUST BOUNDARY: was reading from payload["services"]
+    obs = ConnectorObservation(source="test", services=["auth"])
     action = make_action(
         execution_scope="repository",
-        payload={
-            "services": ["auth"],
-            "files_changed": ["services/payments/main.py"],
-        },
+        payload={"files_changed": ["services/payments/main.py"]},
     )
-    result = calculate_software_blast_radius(action)
+    result = calculate_software_blast_radius(action, obs)
     assert result.affected_systems == ["auth"]
 
 
@@ -290,56 +294,53 @@ def test_scope_global_execution_scope_is_critical():
     assert result.scope == "critical"
 
 
-def test_scope_payload_critical_true_is_critical():
-    action = make_action(execution_scope="local", payload={"critical": True})
-    result = calculate_software_blast_radius(action)
+def test_scope_observation_critical_true_is_critical():
+    # TRUST BOUNDARY: was reading payload["critical"]
+    obs = ConnectorObservation(source="test", critical=True)
+    action = make_action(execution_scope="local")
+    result = calculate_software_blast_radius(action, obs)
     assert result.scope == "critical"
 
 
 def test_scope_infra_in_production_is_critical():
-    action = make_action(
-        execution_scope="production",
-        payload={"services": ["infra"]},
-    )
-    result = calculate_software_blast_radius(action)
+    # TRUST BOUNDARY: was reading from payload["services"]
+    obs = ConnectorObservation(source="test", services=["infra"])
+    action = make_action(execution_scope="production")
+    result = calculate_software_blast_radius(action, obs)
     assert result.scope == "critical"
 
 
 def test_scope_production_no_infra_is_organization():
-    action = make_action(
-        execution_scope="production",
-        payload={"services": ["auth"]},
-    )
-    result = calculate_software_blast_radius(action)
+    # TRUST BOUNDARY: was reading from payload["services"]
+    obs = ConnectorObservation(source="test", services=["auth"])
+    action = make_action(execution_scope="production")
+    result = calculate_software_blast_radius(action, obs)
     assert result.scope == "organization"
 
 
 def test_scope_six_services_is_organization():
+    # TRUST BOUNDARY: was reading from payload["services"]
     services = [f"svc{i}" for i in range(6)]
-    action = make_action(
-        execution_scope="local",
-        payload={"services": services},
-    )
-    result = calculate_software_blast_radius(action)
+    obs = ConnectorObservation(source="test", services=services)
+    action = make_action(execution_scope="local")
+    result = calculate_software_blast_radius(action, obs)
     assert result.scope == "organization"
 
 
 def test_scope_five_services_plus_repository_is_team():
+    # TRUST BOUNDARY: was reading from payload["services"]
     services = [f"svc{i}" for i in range(5)]
-    action = make_action(
-        execution_scope="repository",
-        payload={"services": services},
-    )
-    result = calculate_software_blast_radius(action)
+    obs = ConnectorObservation(source="test", services=services)
+    action = make_action(execution_scope="repository")
+    result = calculate_software_blast_radius(action, obs)
     assert result.scope == "team"
 
 
 def test_scope_two_services_is_team():
-    action = make_action(
-        execution_scope="local",
-        payload={"services": ["auth", "payments"]},
-    )
-    result = calculate_software_blast_radius(action)
+    # TRUST BOUNDARY: was reading from payload["services"]
+    obs = ConnectorObservation(source="test", services=["auth", "payments"])
+    action = make_action(execution_scope="local")
+    result = calculate_software_blast_radius(action, obs)
     assert result.scope == "team"
 
 
@@ -358,31 +359,34 @@ def test_scope_one_service_local_is_local():
 # ---------------------------------------------------------------------------
 
 
-def test_users_affected_from_payload():
-    action = make_action(payload={"users_affected": 100})
-    result = calculate_software_blast_radius(action)
+def test_users_affected_from_observation():
+    # TRUST BOUNDARY: was reading from payload["users_affected"]
+    obs = ConnectorObservation(source="test", users_affected=100)
+    result = calculate_software_blast_radius(make_action(), obs)
     assert result.affected_users == 100
 
 
 def test_users_affected_non_int_raises():
-    action = make_action(payload={"users_affected": "many"})
-    with pytest.raises(BlastRadiusError, match="users_affected"):
-        calculate_software_blast_radius(action)
+    # TRUST BOUNDARY: ConnectorObservation now validates users_affected type at construction
+    with pytest.raises(ConnectorObservationError, match="users_affected"):
+        ConnectorObservation(source="test", users_affected="many")  # type: ignore[arg-type]
 
 
-def test_payload_is_reversible_overrides_action():
+def test_payload_is_reversible_ignored():
+    # TRUST BOUNDARY: payload["is_reversible"] is now IGNORED — action.reversibility is authoritative.
+    # An agent cannot claim an irreversible action is reversible via payload.
     action = make_action(
         reversibility={"is_reversible": True, "difficulty": "easy"},
         payload={"is_reversible": False},
     )
     result = calculate_software_blast_radius(action)
-    assert result.is_reversible is False
+    assert result.is_reversible is True
 
 
-def test_payload_is_reversible_non_bool_raises():
-    action = make_action(payload={"is_reversible": "yes"})
-    with pytest.raises(BlastRadiusError, match="is_reversible"):
-        calculate_software_blast_radius(action)
+def test_observation_is_reversible_non_bool_raises():
+    # TRUST BOUNDARY: ConnectorObservation validates is_reversible type at construction
+    with pytest.raises(ConnectorObservationError):
+        ConnectorObservation(source="test", is_reversible="yes")  # type: ignore[arg-type]
 
 
 def test_irreversible_action_gives_impossible_difficulty():
@@ -405,20 +409,21 @@ def test_local_irreversible_stays_impossible_not_trivial():
     assert result.recovery_difficulty == "impossible"
 
 
-def test_recovery_time_from_payload_overrides_estimate():
+def test_recovery_time_from_observation_overrides_estimate():
+    # TRUST BOUNDARY: was reading from payload["recovery_time_minutes"]
+    obs = ConnectorObservation(source="test", recovery_time_minutes=999)
     action = make_action(
         execution_scope="repository",
         reversibility={"is_reversible": True, "difficulty": "easy"},
-        payload={"recovery_time_minutes": 999},
     )
-    result = calculate_software_blast_radius(action)
+    result = calculate_software_blast_radius(action, obs)
     assert result.recovery_time_minutes == 999
 
 
 def test_bool_recovery_time_raises():
-    action = make_action(payload={"recovery_time_minutes": True})
-    with pytest.raises(BlastRadiusError, match="recovery_time_minutes"):
-        calculate_software_blast_radius(action)
+    # TRUST BOUNDARY: ConnectorObservation validates recovery_time_minutes type at construction
+    with pytest.raises(ConnectorObservationError):
+        ConnectorObservation(source="test", recovery_time_minutes=True)  # type: ignore[arg-type]
 
 
 def test_local_reversible_gives_trivial_difficulty():
@@ -439,18 +444,20 @@ def test_local_reversible_gives_trivial_difficulty():
 
 
 def test_summary_ten_systems_all_listed():
+    # TRUST BOUNDARY: was reading from payload["services"]
     systems = [f"svc{i}" for i in range(10)]
-    action = make_action(payload={"services": systems})
-    result = calculate_software_blast_radius(action)
+    obs = ConnectorObservation(source="test", services=systems)
+    result = calculate_software_blast_radius(make_action(), obs)
     for svc in systems:
         assert svc in result.human_summary
     assert "(+" not in result.human_summary
 
 
 def test_summary_eleven_systems_truncated():
+    # TRUST BOUNDARY: was reading from payload["services"]
     systems = [f"svc{i:02d}" for i in range(11)]
-    action = make_action(payload={"services": systems})
-    result = calculate_software_blast_radius(action)
+    obs = ConnectorObservation(source="test", services=systems)
+    result = calculate_software_blast_radius(make_action(), obs)
     assert "(+1 more)" in result.human_summary
 
 
@@ -460,11 +467,10 @@ def test_summary_eleven_systems_truncated():
 
 
 def test_golden_auth_code_change():
-    action = make_action(
-        execution_scope="repository",
-        payload={"services": ["auth"]},
-    )
-    result = calculate_software_blast_radius(action)
+    # TRUST BOUNDARY: was reading from payload["services"]
+    obs = ConnectorObservation(source="test", services=["auth"])
+    action = make_action(execution_scope="repository")
+    result = calculate_software_blast_radius(action, obs)
     assert result.scope == "team"
     assert result.affected_systems == ["auth"]
     assert "auth" in result.human_summary
@@ -472,12 +478,13 @@ def test_golden_auth_code_change():
 
 
 def test_golden_global_infra_change():
+    # TRUST BOUNDARY: was reading from payload["services"]
+    obs = ConnectorObservation(source="test", services=["infra"])
     action = make_action(
         execution_scope="global",
         reversibility={"is_reversible": False, "difficulty": "irreversible"},
-        payload={"services": ["infra"]},
     )
-    result = calculate_software_blast_radius(action)
+    result = calculate_software_blast_radius(action, obs)
     assert result.scope == "critical"
     assert result.is_reversible is False
     assert "not reversible" in result.human_summary
@@ -496,12 +503,13 @@ def test_golden_local_readme_change():
 
 
 def test_golden_irreversible_db_migration():
+    # TRUST BOUNDARY: was reading from payload["services"]
+    obs = ConnectorObservation(source="test", services=["postgres"])
     action = make_action(
         execution_scope="production",
         reversibility={"is_reversible": False, "difficulty": "irreversible"},
-        payload={"services": ["postgres"]},
     )
-    result = calculate_software_blast_radius(action)
+    result = calculate_software_blast_radius(action, obs)
     assert result.recovery_difficulty == "impossible"
     assert "not reversible" in result.human_summary
 
