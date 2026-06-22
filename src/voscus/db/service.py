@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any
+
+_log = logging.getLogger(__name__)
 
 from voscus.db.store import (
     DatabaseError,
@@ -127,7 +130,13 @@ class DatabaseService:
             )
             escalation_id: str | None = None
             if decision_result.decision == FinalDecision.REQUIRE_APPROVAL:
-                urgency = _SCOPE_TO_URGENCY.get(blast_radius.scope, "high")
+                urgency = _SCOPE_TO_URGENCY.get(blast_radius.scope)
+                if urgency is None:
+                    _log.warning(
+                        "Unknown blast_radius.scope %r; urgency defaulting to 'high'",
+                        blast_radius.scope,
+                    )
+                    urgency = "high"
                 escalation_id = create_escalation(
                     self._conn, decision_id, role="admin", urgency=urgency
                 )

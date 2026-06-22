@@ -492,3 +492,81 @@ def test_full_service_flow(conn, svc):
     event_types = {r["event_type"] for r in trail}
     assert "escalation_created" in event_types
     assert "escalation_resolved" in event_types
+
+
+# ---------------------------------------------------------------------------
+# 13. _SCOPE_TO_URGENCY warning logging
+# ---------------------------------------------------------------------------
+
+
+def _make_require_approval_result() -> DecisionResult:
+    return DecisionResult(
+        decision=FinalDecision.REQUIRE_APPROVAL,
+        triggered_rules=("test-rule",),
+        risk_scores=make_risk_score(),
+        blast_radius=make_blast_radius(),
+        explanation="Requires approval",
+        policy_decision=PolicyDecision.ESCALATE,
+        risk_threshold_triggered=None,
+    )
+
+
+def test_persist_evaluation_known_scope_does_not_warn(svc, caplog):
+    """Known scopes are looked up silently — no warning emitted."""
+    import logging
+
+    from voscus.engine.blast_radius import SoftwareBlastRadius
+    from voscus.engine.explanation_engine import build_explanation
+
+    action = make_action()
+    sbr = SoftwareBlastRadius(
+        scope="team",
+        affected_systems=["github"],
+        affected_users=0,
+        is_reversible=True,
+        recovery_difficulty="easy",
+        recovery_time_minutes=30,
+        human_summary="Test.",
+    )
+    dr = _make_require_approval_result()
+    explanation = build_explanation(action, dr, sbr)
+
+    with caplog.at_level(logging.WARNING, logger="voscus.db.service"):
+        svc.persist_evaluation(action, dr, sbr, explanation)
+
+    assert "Unknown" not in caplog.text
+
+
+def test_persist_evaluation_unknown_scope_warns_and_falls_back_to_high(svc, conn, caplog):
+    """Unknown scope emits exactly one warning and persists urgency 'high'."""
+    import logging
+    from unittest.mock import MagicMock
+
+    from voscus.engine.blast_radius import SoftwareBlastRadius
+    from voscus.engine.explanation_engine import build_explanation
+
+    action = make_action()
+    real_sbr = SoftwareBlastRadius(
+        scope="team",
+        affected_systems=["github"],
+        affected_users=0,
+        is_reversible=True,
+        recovery_difficulty="easy",
+        recovery_time_minutes=30,
+        human_summary="Test.",
+    )
+    dr = _make_require_approval_result()
+    explanation = build_explanation(action, dr, real_sbr)
+
+    mock_sbr = MagicMock(spec=SoftwareBlastRadius)
+    mock_sbr.scope = "unknown_scope"
+
+    with caplog.at_level(logging.WARNING, logger="voscus.db.service"):
+        svc.persist_evaluation(action, dr, mock_sbr, explanation)
+
+    assert "Unknown blast_radius.scope" in caplog.text
+    assert "unknown_scope" in caplog.text
+    assert len(caplog.records) == 1
+
+    row = conn.execute("SELECT urgency FROM escalations").fetchone()
+    assert row["urgency"] == "high"

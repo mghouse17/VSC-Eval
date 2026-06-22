@@ -522,7 +522,8 @@ Matches the store convention:
 - **No automatic retention policy** — `audit_log` grows unbounded
 - **No encryption-at-rest** at the application layer
 - **No trigger-level audit enforcement** — append-only is API-level in Phase 0
-- **Single-writer** — no connection pooling; `check_same_thread=False` required
-  for multi-threaded use (not needed in Phase 0)
+- **Single-writer** — no connection pooling; `check_same_thread` uses the SQLite
+  default (`True`). Setting it to `False` would be required for any multi-threaded
+  or multi-worker use, which is unsupported in Phase 0.
 - **Caller-owned transactions** — callers must use `with conn:` for atomicity;
   store functions do not commit

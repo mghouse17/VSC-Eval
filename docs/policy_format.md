@@ -418,7 +418,6 @@ An action with no matching rules:
   Complex backtracking patterns are accepted. Future mitigation: RE2 or timeout-capable engine.
 - **Payload depth capped at 10** — paths exceeding this are rejected at parse time
 - **`pii_columns` matches by column name only** — name-based detection only; no schema introspection, data classification, or regex matching on column names. A column named `email_backup` does not match the target `email`.
-- **`payload_contains_regex` cannot distinguish no-match from scan-aborted** — when node limit is exceeded, the scan returns no-match. Secrets positioned past `MAX_PAYLOAD_SCAN_NODES` nodes in a large payload will not be detected.
 
 ---
 

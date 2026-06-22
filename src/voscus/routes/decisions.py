@@ -57,21 +57,22 @@ def create_decision():  # pylint: disable=too-many-return-statements
     policy_stats = PolicyEvaluationStats()
 
     try:
+        action = Action.from_dict(action_data)
         result = evaluate_action(
-            action=action_data,
+            action=action,
             policy_set=policy_set,
             context=EvaluationContext(policy_stats=policy_stats),
         )
     except (ActionValidationError, BlastRadiusError) as exc:
         return error_response(400, "invalid_action", str(exc))
-    except (RiskEngineError, PolicyValidationError, DecisionEngineError, EvaluationError) as exc:
-        return error_response(500, "engine_error", str(exc))
+    except (RiskEngineError, PolicyValidationError, DecisionEngineError, EvaluationError):
+        _log.exception("Decision engine failed")
+        return error_response(500, "engine_error", "Decision engine failed")
 
     svc: DatabaseService | None = current_app.config.get("VOSCUS_DB_SERVICE")
     if svc is None:
         return error_response(503, "db_not_configured", "Database service is not available")
     try:
-        action = Action.from_dict(action_data)
         svc.persist_evaluation(
             action=action,
             decision_result=result.decision_result,

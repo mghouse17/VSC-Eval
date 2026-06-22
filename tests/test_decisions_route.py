@@ -1,10 +1,13 @@
 """Tests for the authenticated decision endpoint."""
 
+import logging
+
 import pytest
 
 from tests.factories import make_action_dict
 from voscus.app import create_app
 from voscus.config import Config
+from voscus.engine.action_schema import Action
 from voscus.engine.policy_engine import PolicyValidationError
 
 
@@ -164,17 +167,65 @@ def test_decisions_endpoint_allow_returns_correct_decision():
     assert body["triggered_rules"] == []
 
 
-def test_decisions_endpoint_engine_error_returns_500():
+def test_decisions_endpoint_engine_error_returns_500(caplog):
     """Engine-level errors (RiskEngineError, etc.) must return 500, not 400."""
     from unittest.mock import patch
 
     from voscus.engine.risk_engine import RiskEngineError
 
-    with patch(
-        "voscus.routes.decisions.evaluate_action",
-        side_effect=RiskEngineError("simulated engine failure"),
-    ):
-        response = _client().post("/decisions", json=_valid_payload(), headers=_headers())
+    with caplog.at_level(logging.ERROR, logger="voscus.routes.decisions"):
+        with patch(
+            "voscus.routes.decisions.evaluate_action",
+            side_effect=RiskEngineError("internal-secret-policy-path"),
+        ):
+            response = _client().post("/decisions", json=_valid_payload(), headers=_headers())
 
     assert response.status_code == 500
-    assert response.get_json()["error"]["code"] == "engine_error"
+    body = response.get_json()
+    assert body["error"]["code"] == "engine_error"
+    assert body["error"]["message"] == "Decision engine failed"
+    assert "internal-secret-policy-path" not in response.get_data(as_text=True)
+
+    records = [
+        r
+        for r in caplog.records
+        if r.name == "voscus.routes.decisions" and r.levelno == logging.ERROR
+    ]
+    assert len(records) == 1
+    assert records[0].getMessage() == "Decision engine failed"
+    assert records[0].exc_info is not None
+
+
+def test_action_parsed_exactly_once_and_identity_preserved():
+    """Action.from_dict() must be called once per request; persisted action must match evaluated one."""
+    from unittest.mock import patch
+
+    app = create_app(DecisionTestConfig)
+    client = app.test_client()
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+
+    captured: list[Action] = []
+    real_from_dict = Action.from_dict
+
+    def tracking_from_dict(data):
+        action = real_from_dict(data)
+        captured.append(action)
+        return action
+
+    with patch.object(Action, "from_dict", side_effect=tracking_from_dict):
+        response = client.post("/decisions", json=_valid_payload(), headers=_headers())
+
+    assert response.status_code == 200
+    assert len(captured) == 1
+
+    row = conn.execute("SELECT action_id, timestamp FROM actions").fetchone()
+    assert str(captured[0].id) == row["action_id"]
+    assert captured[0].timestamp.isoformat() == row["timestamp"]
+
+
+def test_invalid_action_still_returns_400():
+    """Moving Action.from_dict earlier must not break the 400 response for invalid actions."""
+    bad_payload = {"action": {"agent_id": "test-agent"}}  # missing required fields
+    response = _client().post("/decisions", json=bad_payload, headers=_headers())
+    assert response.status_code == 400
+    assert response.get_json()["error"]["code"] == "invalid_action"

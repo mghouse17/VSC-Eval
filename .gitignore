@@ -31,3 +31,6 @@ Thumbs.db
 # Docker
 *.log
 
+# Runtime database artifacts — generated at runtime, never committed
+data/
+
