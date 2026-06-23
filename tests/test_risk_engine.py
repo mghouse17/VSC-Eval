@@ -265,6 +265,16 @@ def test_unknown_environment_does_not_get_production_bonus():
     assert calculate_operational_risk(action) == pytest.approx(0.0)
 
 
+def test_observation_unrecognised_env_with_production_scope_triggers_production_risk():
+    """observation.environment='moonbase' (→ unknown) + execution_scope='production' → +0.30."""
+    obs = ConnectorObservation(source="test", environment="moonbase")
+    action = _make_action(
+        execution_scope="production",
+        context=ActionContext(goal="Test", plan=None, environment="staging"),
+    )
+    assert calculate_operational_risk(action, observation=obs) == pytest.approx(0.30)
+
+
 # ---------------------------------------------------------------------------
 # Section C — Compliance risk
 # ---------------------------------------------------------------------------

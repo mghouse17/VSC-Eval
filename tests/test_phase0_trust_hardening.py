@@ -134,6 +134,17 @@ def test_unknown_environment_does_not_reduce_production_risk_when_observation_sa
     assert op_risk >= 0.30
 
 
+def test_connector_unrecognised_env_with_production_scope_triggers_production_risk():
+    """Connector supplies unrecognised env; execution_scope='production' safety net still fires."""
+    obs = ConnectorObservation(source="test", environment="prod-eu")
+    action = make_action(
+        execution_scope="production",
+        context=ActionContext(goal="Test", plan=None, environment="staging"),
+    )
+    op_risk = calculate_operational_risk(action, observation=obs)
+    assert op_risk >= 0.30
+
+
 def test_unknown_environment_via_unrecognised_string_still_triggers_production_via_scope():
     """Agent supplies 'moonbase' (normalizes to 'unknown'); execution_scope='production' still fires."""
     action_dict = make_action().to_dict()

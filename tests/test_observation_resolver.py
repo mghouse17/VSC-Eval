@@ -52,6 +52,26 @@ def test_resolve_environment_normalizes_observation_unknown():
     assert resolve_environment(action, obs) == "unknown"
 
 
+def test_resolve_environment_unknown_obs_env_with_production_scope_returns_production():
+    """Connector unrecognized env + execution_scope='production' → 'production' (not 'unknown')."""
+    obs = ConnectorObservation(source="test", environment="moonbase")
+    action = make_action(
+        execution_scope="production",
+        context=ActionContext(goal="g", plan=None, environment="staging"),
+    )
+    assert resolve_environment(action, obs) == "production"
+
+
+def test_resolve_environment_unknown_obs_env_with_non_production_scope_returns_unknown():
+    """Connector unrecognized env + non-production scope → 'unknown' (no regression)."""
+    obs = ConnectorObservation(source="test", environment="moonbase")
+    action = make_action(
+        execution_scope="repository",
+        context=ActionContext(goal="g", plan=None, environment="staging"),
+    )
+    assert resolve_environment(action, obs) == "unknown"
+
+
 def test_resolve_environment_falls_back_to_execution_scope_production_when_no_obs():
     """Without observation, execution_scope='production' → returns 'production'."""
     action = make_action(

@@ -23,9 +23,12 @@ def resolve_environment(
     """Return canonical environment string. Always returns a value in ALLOWED_ENVIRONMENTS.
 
     Trust priority:
-      1. observation.environment — connector-authoritative; normalized via normalize_environment()
-      2. execution_scope == "production" — structural field (validated at schema level)
-      3. action.context.environment — already canonical post-schema normalization
+      1. observation.environment (recognized value) — connector-authoritative
+      2. execution_scope == "production" — structural safety net; fires even when the
+         connector supplies an unrecognized environment, ensuring production scope is
+         never suppressed by a connector that cannot identify the environment
+      3. action.context.environment — agent-declared; used only when no observation
+         and scope is not production
 
     payload["environment"] is never read.
     """
@@ -37,6 +40,9 @@ def resolve_environment(
                 observation.environment,
                 extra={"source": observation.source, "action_id": str(action.id)},
             )
+            # Connector cannot identify environment; execution_scope safety net still applies.
+            if action.execution_scope == ExecutionScope.PRODUCTION.value:
+                return "production"
         return env
     if action.execution_scope == ExecutionScope.PRODUCTION.value:
         return "production"
