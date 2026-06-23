@@ -48,7 +48,10 @@ def test_resolve_environment_normalizes_observation_mixed_case():
 def test_resolve_environment_normalizes_observation_unknown():
     """Connector-supplied unrecognised environment → 'unknown'."""
     obs = ConnectorObservation(source="test", environment="moonbase")
-    action = make_action(context=ActionContext(goal="g", plan=None, environment="staging"))
+    action = make_action(
+        execution_scope="repository",
+        context=ActionContext(goal="g", plan=None, environment="staging"),
+    )
     assert resolve_environment(action, obs) == "unknown"
 
 
