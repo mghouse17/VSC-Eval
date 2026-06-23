@@ -19,6 +19,7 @@ from typing import Any, Callable, NamedTuple
 
 from voscus.engine.action_schema import Action
 from voscus.engine.connector_observation import UNKNOWN_USERS_AFFECTED, ConnectorObservation
+from voscus.engine.observation_resolver import resolve_reversibility
 from voscus.engine.serialization import JsonSerializable
 from voscus.engine.validation import (
     ensure_mapping,
@@ -408,13 +409,10 @@ def calculate_software_blast_radius(
 
     scope = _calculate_scope(action, affected_systems, observation)
 
-    # is_reversible: from observation if provided; otherwise from action.reversibility.
+    # is_reversible: resolved via observation_resolver — observation wins, then action.reversibility.
     # payload["is_reversible"] is NOT read — an agent cannot claim an irreversible action
     # is reversible by placing is_reversible: true in payload.
-    if observation is not None and observation.is_reversible is not None:
-        is_reversible = observation.is_reversible
-    else:
-        is_reversible = action.reversibility.is_reversible
+    is_reversible = resolve_reversibility(action, observation)
 
     recovery_difficulty = _calculate_recovery_difficulty(
         is_reversible, action.reversibility.difficulty, scope

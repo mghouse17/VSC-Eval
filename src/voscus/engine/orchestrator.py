@@ -18,6 +18,7 @@ from voscus.engine.policy_engine import (
 )
 from voscus.engine.risk_engine import calculate_risk_score
 from voscus.engine.serialization import JsonSerializable
+from voscus.engine.types import FactsSource
 
 
 class EvaluationError(ValueError):
@@ -34,17 +35,19 @@ class EvaluationContext:
 @dataclass(frozen=True, kw_only=True)
 # pylint: disable=abstract-method
 class EvaluationResult(JsonSerializable):
-    """Full evaluation output containing the decision, blast radius, and rich explanation."""
+    """Full evaluation output containing the decision, blast radius, rich explanation, and provenance."""
 
     decision_result: DecisionResult
     blast_radius: SoftwareBlastRadius
     explanation: Explanation
+    facts_source: FactsSource
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-compatible dictionary merging all three evaluation components."""
+        """Return a JSON-compatible dictionary merging all evaluation components."""
         result = self.decision_result.to_dict()
         result["software_blast_radius"] = self.blast_radius.to_dict()
         result["rich_explanation"] = self.explanation.to_dict()
+        result["facts_source"] = self.facts_source
         return result
 
 
@@ -109,10 +112,14 @@ def evaluate_action(
     decision_result = make_decision(normalized_action, policy_result, risk_score, legacy_blast)
     explanation = build_explanation(normalized_action, decision_result, sbr)
 
+    facts_source = (
+        FactsSource.CONNECTOR_OBSERVED if observation is not None else FactsSource.AGENT_DECLARED
+    )
     return EvaluationResult(
         decision_result=decision_result,
         blast_radius=sbr,
         explanation=explanation,
+        facts_source=facts_source,
     )
 
 

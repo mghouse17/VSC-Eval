@@ -29,6 +29,8 @@ from voscus.engine.validation import (
 )
 
 __all__ = [
+    "ALLOWED_ENVIRONMENTS",
+    "ENVIRONMENT_ALIASES",
     "SCHEMA_VERSION",
     "Action",
     "ActionContext",
@@ -38,11 +40,34 @@ __all__ = [
     "is_valid_action_type",
     "is_valid_execution_scope",
     "normalize_action_type",
+    "normalize_environment",
     "normalize_execution_scope",
     "validate_action_dict",
 ]
 
 SCHEMA_VERSION = "0.2.0"
+
+ENVIRONMENT_ALIASES: dict[str, str] = {
+    "prod": "production",
+    "production": "production",
+    "stage": "staging",
+    "staging": "staging",
+    "dev": "development",
+    "development": "development",
+    "test": "test",
+    "testing": "test",
+}
+ALLOWED_ENVIRONMENTS: frozenset[str] = frozenset(ENVIRONMENT_ALIASES.values()) | {"unknown"}
+
+
+def normalize_environment(raw: str) -> str:
+    """Strip whitespace, lowercase, and resolve aliases. Unrecognised values → 'unknown'.
+
+    'unknown' is the conservative fallback — engines must not reduce risk for it.
+    Never raises; callers that need a hard error should check ALLOWED_ENVIRONMENTS afterward.
+    """
+    normalized = raw.strip().lower()
+    return ENVIRONMENT_ALIASES.get(normalized, "unknown")
 
 
 def _utc_now() -> datetime:
@@ -159,6 +184,11 @@ class ActionContext:
         if self.plan is not None and not isinstance(self.plan, str):
             raise ActionValidationError("context.plan must be a string or None")
         _validate_non_empty_string("context.environment", self.environment)
+        if self.environment not in ALLOWED_ENVIRONMENTS:
+            allowed = ", ".join(sorted(ALLOWED_ENVIRONMENTS))
+            raise ActionValidationError(
+                f"context.environment must be one of: {allowed}, got {self.environment!r}"
+            )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
@@ -169,7 +199,7 @@ class ActionContext:
         return cls(
             goal=data["goal"],
             plan=data.get("plan"),
-            environment=data["environment"],
+            environment=normalize_environment(data["environment"]),
         )
 
 

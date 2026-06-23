@@ -149,3 +149,61 @@ untrusted payload read. Fix by sourcing the field from `ConnectorObservation` in
 4. **`independently_derived` field** — add to `ConnectorObservation` once a concrete enforcement mechanism exists. Without enforcement, it would be `trust_me_bro=True` with no security value.
 5. **HTTP API** — add `observation` to the `/decisions` request body for Phase 1.
 6. **`EvaluationContext` expansion** — absorb `observation` into context to reduce per-call noise.
+7. **Per-field `facts_source`** — `FactsSource` is currently evaluation-level. Phase 1 may evolve this to per-field provenance (e.g. environment from connector, reversibility from agent).
+
+---
+
+## Phase 0 HTTP Trust Model
+
+### Current state
+
+`/decisions` runs without real connectors. The `derive_connector_observation()` function in
+`src/voscus/engine/observation_seam.py` is the seam point — it always returns `None` in Phase 0.
+
+Therefore, all observations are absent. Engines fall back to validated action structural fields:
+
+```text
+context.environment    — normalized at schema boundary (aliases and whitespace stripped)
+reversibility          — action.reversibility.is_reversible
+execution_scope        — action.execution_scope
+```
+
+These are low-trust hints — the agent supplies them. They are validated by the schema but not
+independently verified by a connector.
+
+**Unknowns never reduce risk.** An unrecognised environment string is normalized to `"unknown"`,
+not rejected. `"unknown"` is treated conservatively: it does not grant production status, but
+other signals (`execution_scope="production"`, observation) still fire independently.
+
+### `facts_source` provenance field
+
+Every evaluation response and audit event includes a `facts_source` field:
+
+| Value | Meaning | When |
+|-------|---------|------|
+| `"agent_declared"` | Facts sourced from validated action structural fields | No observation present (Phase 0) |
+| `"connector_observed"` | Facts independently verified by a connector | Observation present (Phase 1+) |
+
+`facts_source` appears in:
+- `/decisions` HTTP response JSON
+- Audit `metadata_json` for `decision_recorded` events
+
+`trust_level` (`"low"` / `"high"`) is **not persisted** — it is derivable from `facts_source`
+and storing it would create two fields that can disagree.
+
+### Production detection precedence
+
+```text
+1. observation.environment (normalized) → "production"  [connector-authoritative; Phase 1+]
+2. action.execution_scope == "production"               [structural field]
+3. action.context.environment == "production"           [structural field, normalized at schema]
+```
+
+Environment normalization aliases: `"prod"` → `"production"`, `"dev"` → `"development"`,
+`"stage"` → `"staging"`, `"testing"` → `"test"`. All paths go through `normalize_environment()`.
+
+### Future connector plans
+
+Phase 1 will wire real connectors by replacing the body of `derive_connector_observation()`
+in `observation_seam.py` — the route handler and evaluation pipeline are unchanged. Candidate
+connectors: GitHub (code review), cloud (IAM/environment verification), banking (transaction limits).

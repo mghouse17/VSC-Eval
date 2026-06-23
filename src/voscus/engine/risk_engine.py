@@ -15,6 +15,7 @@ from typing import Any
 
 from voscus.engine.action_schema import Action
 from voscus.engine.connector_observation import ConnectorObservation
+from voscus.engine.observation_resolver import resolve_environment, resolve_reversibility
 from voscus.engine.risk_score import RiskScore, RiskWeights
 from voscus.engine.types import ActionType
 from voscus.engine.validation import validate_non_negative_int
@@ -24,7 +25,7 @@ class RiskEngineError(ValueError):
     """Raised when the risk engine receives invalid or incompatible inputs."""
 
 
-_PRODUCTION_ENVS: frozenset[str] = frozenset({"production", "prod"})
+_PRODUCTION_ENVS: frozenset[str] = frozenset({"production"})
 _FINANCIAL_SCALE: float = 500_000.0
 
 # Security signals sourced ONLY from ConnectorObservation — never from action.payload.
@@ -56,15 +57,16 @@ def _is_production(
 ) -> bool:
     """Return True if the action targets a production environment.
 
-    Trust priority:
-      1. observation.environment (connector-verified) — authoritative when present.
-      2. action.context.environment (agent-declared structured field).
+    Delegates resolution to observation_resolver.resolve_environment(), which enforces:
+      1. observation.environment (connector-verified, normalized) — authoritative.
+      2. action.execution_scope == "production" — structural field.
+      3. action.context.environment (normalized at schema boundary) — fallback.
 
     action.payload["environment"] is never read — it is untrusted agent self-report.
+    "unknown" environment is not in _PRODUCTION_ENVS — it does not grant production status,
+    but other signals (execution_scope, observation) still fire independently.
     """
-    if observation is not None and observation.environment is not None:
-        return observation.environment.lower() in _PRODUCTION_ENVS
-    return action.context.environment.lower() in _PRODUCTION_ENVS
+    return resolve_environment(action, observation) in _PRODUCTION_ENVS
 
 
 def calculate_security_risk(
@@ -106,10 +108,10 @@ def calculate_operational_risk(
     """Compute operational risk [0.0, 1.0] from blast radius and environment signals.
 
     Additive signals (capped at 1.0):
-      - production environment (observation or context, NOT payload) → +0.30
-      - services_affected > 5                                         → +0.30
-      - not action.reversibility.is_reversible                        → +0.40
-      - users_affected > 100_000                                      → +0.20
+      - production environment (observation > execution_scope > context, NOT payload) → +0.30
+      - services_affected > 5                                                          → +0.30
+      - not reversible (observation.is_reversible > action.reversibility, NOT payload) → +0.40
+      - users_affected > 100_000                                                        → +0.20
 
     services_affected and users_affected must be non-negative ints; bools are rejected.
     """
@@ -119,12 +121,13 @@ def calculate_operational_risk(
         )
     _validate_count("services_affected", services_affected)
     _validate_count("users_affected", users_affected)
+    is_reversible = resolve_reversibility(action, observation)
     score = 0.0
     if _is_production(action, observation):
         score += 0.30
     if services_affected > 5:
         score += 0.30
-    if not action.reversibility.is_reversible:
+    if not is_reversible:
         score += 0.40
     if users_affected > 100_000:
         score += 0.20

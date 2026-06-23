@@ -88,6 +88,37 @@ def test_post_decisions_creates_audit_log_rows():
     assert "decision_recorded" in event_types
 
 
+def test_decision_recorded_audit_contains_facts_source():
+    """decision_recorded audit event metadata must include facts_source."""
+    import json
+
+    client, conn = _setup()
+    response = client.post("/decisions", json=_block_payload(), headers=_headers())
+    assert response.status_code == 200
+
+    row = conn.execute(
+        "SELECT metadata_json FROM audit_log WHERE event_type = 'decision_recorded'"
+    ).fetchone()
+    assert row is not None
+    meta = json.loads(row["metadata_json"])
+    assert "facts_source" in meta
+    assert meta["facts_source"] == "agent_declared"
+
+
+def test_decision_recorded_audit_does_not_contain_trust_level():
+    """trust_level is derived from facts_source and must NOT be persisted."""
+    import json
+
+    client, conn = _setup()
+    client.post("/decisions", json=_block_payload(), headers=_headers())
+
+    row = conn.execute(
+        "SELECT metadata_json FROM audit_log WHERE event_type = 'decision_recorded'"
+    ).fetchone()
+    meta = json.loads(row["metadata_json"])
+    assert "trust_level" not in meta
+
+
 def test_post_decisions_creates_escalation_row_for_require_approval():
     client, conn = _setup()
     response = client.post("/decisions", json=_approval_payload(), headers=_headers())

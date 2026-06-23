@@ -7,6 +7,7 @@ from voscus.engine.action_schema import (
     ActionContext,
     ActionPermissions,
     ActionReversibility,
+    normalize_environment,
 )
 from voscus.engine.connector_observation import ConnectorObservation
 from voscus.engine.risk_engine import (
@@ -147,12 +148,19 @@ def test_operational_risk_production_context():
 
 
 def test_operational_risk_prod_alias_context():
-    action = _make_action(context=ActionContext(goal="Test", plan=None, environment="prod"))
+    # "prod" normalizes to "production" at schema boundary (via from_dict / normalize_environment).
+    # Direct ActionContext construction requires canonical values; use from_dict to exercise alias.
+    action_dict = _make_action().to_dict()
+    action_dict["context"]["environment"] = "prod"
+    action = Action.from_dict(action_dict)
     assert calculate_operational_risk(action) == pytest.approx(0.30)
 
 
 def test_operational_risk_production_context_case_insensitive():
-    action = _make_action(context=ActionContext(goal="Test", plan=None, environment="Production"))
+    # "Production" normalizes to "production" at schema boundary via from_dict.
+    action_dict = _make_action().to_dict()
+    action_dict["context"]["environment"] = "Production"
+    action = Action.from_dict(action_dict)
     assert calculate_operational_risk(action) == pytest.approx(0.30)
 
 
@@ -212,6 +220,49 @@ def test_operational_risk_negative_services_raises():
 def test_operational_risk_invalid_action_raises():
     with pytest.raises(RiskEngineError, match="Action instance"):
         calculate_operational_risk(None)  # type: ignore[arg-type]
+
+
+def test_execution_scope_production_triggers_production_risk():
+    """execution_scope='production' fires +0.30 even when context.environment is not production."""
+    action = _make_action(
+        execution_scope="production",
+        context=ActionContext(goal="Test", plan=None, environment="staging"),
+    )
+    assert calculate_operational_risk(action) == pytest.approx(0.30)
+
+
+def test_observation_environment_production_triggers_production_risk():
+    """observation.environment='production' fires +0.30 even when context says staging."""
+    obs = ConnectorObservation(source="test", environment="production")
+    action = _make_action(context=ActionContext(goal="Test", plan=None, environment="staging"))
+    assert calculate_operational_risk(action, observation=obs) == pytest.approx(0.30)
+
+
+def test_observation_reversibility_false_overrides_action_reversible_true():
+    """observation.is_reversible=False beats action.reversibility.is_reversible=True → +0.40."""
+    obs = ConnectorObservation(source="test", is_reversible=False)
+    action = _make_action(
+        reversibility=ActionReversibility(is_reversible=True, difficulty="easy", time_estimate=None)
+    )
+    assert calculate_operational_risk(action, observation=obs) == pytest.approx(0.40)
+
+
+def test_observation_reversibility_none_falls_back_to_action_reversibility():
+    """observation.is_reversible=None → falls back to action.reversibility.is_reversible=False."""
+    obs = ConnectorObservation(source="test", is_reversible=None)
+    action = _make_action(
+        reversibility=ActionReversibility(is_reversible=False, difficulty="hard", time_estimate=None)
+    )
+    assert calculate_operational_risk(action, observation=obs) == pytest.approx(0.40)
+
+
+def test_unknown_environment_does_not_get_production_bonus():
+    """'unknown' environment alone (with non-production scope) does not get +0.30."""
+    action = _make_action(
+        execution_scope="repository",
+        context=ActionContext(goal="Test", plan=None, environment="unknown"),
+    )
+    assert calculate_operational_risk(action) == pytest.approx(0.0)
 
 
 # ---------------------------------------------------------------------------

@@ -48,6 +48,7 @@ def test_decisions_endpoint_returns_decision_for_valid_request():
     body = response.get_json()
     assert body["decision"] == "BLOCK"
     assert body["triggered_rules"] == ["block-github-main-force-push"]
+    assert body["facts_source"] == "agent_declared"  # Phase 0: no connector wired
 
 
 def test_decisions_endpoint_returns_software_blast_radius():

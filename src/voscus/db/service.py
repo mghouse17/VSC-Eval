@@ -21,7 +21,7 @@ from voscus.engine.action_schema import Action
 from voscus.engine.blast_radius import SoftwareBlastRadius
 from voscus.engine.decision_engine import DecisionResult
 from voscus.engine.explanation_engine import Explanation
-from voscus.engine.types import FinalDecision
+from voscus.engine.types import FactsSource, FinalDecision
 
 _SCOPE_TO_URGENCY: dict[str, str] = {
     "critical": "critical",
@@ -85,6 +85,7 @@ class DatabaseService:
         decision_result: DecisionResult,
         blast_radius: SoftwareBlastRadius,
         explanation: Explanation,
+        facts_source: FactsSource = FactsSource.AGENT_DECLARED,
     ) -> tuple[str, str, str | None]:
         """Persist action, decision, audit events, and optional escalation atomically.
 
@@ -110,6 +111,7 @@ class DatabaseService:
             )
             meta: dict[str, Any] = {
                 "audit_schema_version": "1.0",
+                "facts_source": facts_source,
                 "policy_decision": decision_result.policy_decision.value,
                 "risk_threshold_triggered": decision_result.risk_threshold_triggered,
                 "payload_scan_stop_reason": decision_result.payload_scan_stop_reason,

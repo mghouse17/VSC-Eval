@@ -11,6 +11,7 @@ from voscus.db import DatabaseService
 from voscus.engine.action_schema import Action, ActionValidationError
 from voscus.engine.blast_radius import BlastRadiusError
 from voscus.engine.decision_engine import DecisionEngineError
+from voscus.engine.observation_seam import derive_connector_observation
 from voscus.engine.orchestrator import EvaluationContext, EvaluationError, evaluate_action
 from voscus.engine.policy_engine import PolicyEvaluationStats, PolicyValidationError
 from voscus.engine.risk_engine import RiskEngineError
@@ -58,10 +59,12 @@ def create_decision():  # pylint: disable=too-many-return-statements
 
     try:
         action = Action.from_dict(action_data)
+        observation = derive_connector_observation(action)  # Phase 0: always None
         result = evaluate_action(
             action=action,
             policy_set=policy_set,
             context=EvaluationContext(policy_stats=policy_stats),
+            observation=observation,
         )
     except (ActionValidationError, BlastRadiusError) as exc:
         return error_response(400, "invalid_action", str(exc))
@@ -78,6 +81,7 @@ def create_decision():  # pylint: disable=too-many-return-statements
             decision_result=result.decision_result,
             blast_radius=result.blast_radius,
             explanation=result.explanation,
+            facts_source=result.facts_source,
         )
     except Exception as exc:
         _log.error("voscus.decisions.persistence_error error=%s", exc)

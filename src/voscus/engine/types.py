@@ -87,3 +87,15 @@ class FinalDecision(str, Enum):
     WARN = "WARN"
     REQUIRE_APPROVAL = "REQUIRE_APPROVAL"
     BLOCK = "BLOCK"
+
+
+class FactsSource(str, Enum):
+    """Provenance of the facts used in an evaluation.
+
+    Phase 0: evaluation-level granularity — one source label for the whole result.
+    Phase 1 note: may evolve to per-field provenance, e.g. environment from
+    connector but reversibility from agent. See docs/trust_boundary.md.
+    """
+
+    AGENT_DECLARED = "agent_declared"
+    CONNECTOR_OBSERVED = "connector_observed"
