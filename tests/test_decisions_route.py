@@ -229,3 +229,35 @@ def test_invalid_action_still_returns_400():
     response = _client().post("/decisions", json=bad_payload, headers=_headers())
     assert response.status_code == 400
     assert response.get_json()["error"]["code"] == "invalid_action"
+
+
+# ---------------------------------------------------------------------------
+# Section K — Decision Contract (Group B)
+# ---------------------------------------------------------------------------
+
+
+def _escalate_payload():
+    return {
+        "action": make_action_dict(
+            agent_id="test-agent",
+            action_type="permission_grant",
+            target_system="cloud",
+        )
+    }
+
+
+def test_decisions_route_returns_escalate():
+    response = _client().post("/decisions", json=_escalate_payload(), headers=_headers())
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["decision"] == "ESCALATE"
+    assert "REQUIRE_APPROVAL" not in str(body)
+
+
+def test_decisions_route_response_includes_policy_version():
+    response = _client().post("/decisions", json=_valid_payload(), headers=_headers())
+    assert response.status_code == 200
+    body = response.get_json()
+    assert "policy_version" in body
+    assert isinstance(body["policy_version"], str)
+    assert body["policy_version"] != ""

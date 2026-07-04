@@ -61,7 +61,7 @@ def test_pipeline_require_approval_via_iam_policy():
     policy_result = evaluate_policy(action, policy_set)
     result = make_decision(action, policy_result, make_risk_score(0.1), make_blast_radius())
 
-    assert result.decision == FinalDecision.REQUIRE_APPROVAL
+    assert result.decision == FinalDecision.ESCALATE
     assert "approval-cloud-iam-change" in result.triggered_rules
     assert result.risk_threshold_triggered is None
 
@@ -76,7 +76,7 @@ def test_pipeline_require_approval_via_high_risk():
     policy_result = evaluate_policy(action, policy_set)
     result = make_decision(action, policy_result, make_risk_score(0.95), make_blast_radius())
 
-    assert result.decision == FinalDecision.REQUIRE_APPROVAL
+    assert result.decision == FinalDecision.ESCALATE
     assert result.triggered_rules == ()
     assert result.risk_threshold_triggered == "gt_0.85"
 
@@ -141,8 +141,8 @@ def test_full_chain_require_approval_iam():
     )
     result = evaluate_action(action=action, policy_set=policy_set)
 
-    assert result.decision_result.decision == FinalDecision.REQUIRE_APPROVAL
-    assert "REQUIRE_APPROVAL" in result.explanation.narrative
+    assert result.decision_result.decision == FinalDecision.ESCALATE
+    assert "ESCALATE" in result.explanation.narrative
 
 
 def test_full_chain_warn_banking():

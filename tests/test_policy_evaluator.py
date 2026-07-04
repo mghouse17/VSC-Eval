@@ -177,7 +177,7 @@ def test_payload_contains_regex_matches_top_level_string():
     result = evaluate_policy(action, policy)
 
     assert result.decision == PolicyDecision.WARN
-    assert "secret-rule" in result.matched_policy_ids
+    assert "secret-rule" in result.matched_rules
 
 
 def test_payload_contains_regex_matches_nested_dict_value():
@@ -580,7 +580,7 @@ def test_payload_contains_regex_triggers_hard_block():
     result = evaluate_policy(action, policy)
 
     assert result.decision == PolicyDecision.BLOCK
-    assert "block-secret" in result.matched_policy_ids
+    assert "block-secret" in result.matched_rules
     assert result.level == "hard_blocks"
 
 
@@ -642,7 +642,7 @@ def test_no_policies_returns_allow():
     result = evaluate_policy(_make_action(), policy)
 
     assert result.decision == PolicyDecision.ALLOW
-    assert result.matched_policy_ids == ()
+    assert result.matched_rules == ()
     assert result.level is None
 
 

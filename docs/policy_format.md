@@ -371,12 +371,14 @@ Given an action with `action_type=permission_grant, execution_scope=global` eval
 ```json
 {
   "decision": "BLOCK",
-  "matched_policy_ids": ["block-global-permission-grant"],
+  "matched_rules": ["block-global-permission-grant"],
   "reasons": ["Global permission grants create an unacceptable blast radius and must be stopped at the engine."],
   "level": "hard_blocks",
   "policy_name": "default-policy",
   "policy_version": "2026.05.19",
-  "matched_count": 1
+  "matched_count": 1,
+  "evaluated_at": "2026-06-09T12:00:00+00:00",
+  "payload_scan_stop_reason": null
 }
 ```
 
@@ -385,14 +387,23 @@ An action with no matching rules:
 ```json
 {
   "decision": "ALLOW",
-  "matched_policy_ids": [],
+  "matched_rules": [],
   "reasons": [],
   "level": null,
   "policy_name": "default-policy",
   "policy_version": "2026.05.19",
-  "matched_count": 0
+  "matched_count": 0,
+  "evaluated_at": "2026-06-09T12:00:00+00:00",
+  "payload_scan_stop_reason": null
 }
 ```
+
+**Field notes:**
+- `matched_rules` — list of rule IDs that matched at the winning level (empty for ALLOW)
+- `evaluated_at` — ISO-8601 UTC timestamp of when `evaluate_policy()` was called
+- `payload_scan_stop_reason` — `null` when scan completed normally; `"node_limit"` or `"depth_limit"` when truncated (see [Truncation behavior](#truncation-behavior--fail-closed))
+
+> **`level` is an internal classification** that maps to YAML policy section names (`require_approval`, `hard_blocks`, `warn`). It is not part of the public decision vocabulary. A response where `"decision": "ESCALATE"` and `"level": "require_approval"` appear together is correct — they refer to different namespaces. The public decision enum uses `ESCALATE`; the YAML section key (and this internal field) uses `require_approval`.
 
 ---
 

@@ -19,8 +19,8 @@ The engine applies rules in strict priority order. The first matching condition 
 | Priority | Condition | `FinalDecision` | `risk_threshold_triggered` |
 |---|---|---|---|
 | 1 | Policy decision is `BLOCK` | `BLOCK` | `None` |
-| 2 | Policy decision is `ESCALATE` | `REQUIRE_APPROVAL` | `None` |
-| 3 | `overall_risk > 0.85` | `REQUIRE_APPROVAL` | `"gt_0.85"` |
+| 2 | Policy decision is `ESCALATE` | `ESCALATE` | `None` |
+| 3 | `overall_risk > 0.85` | `ESCALATE` | `"gt_0.85"` |
 | 4 | `overall_risk > 0.50` | `WARN` | `"gt_0.50"` |
 | 5 | Policy decision is `WARN` | `WARN` | `None` |
 | 6 | Otherwise | `ALLOW` | `None` |
@@ -40,10 +40,12 @@ Key invariants:
 |---|---|
 | `ALLOW` | Action may proceed without intervention |
 | `WARN` | Action may proceed but should be logged and surfaced to operators |
-| `REQUIRE_APPROVAL` | Action is blocked pending explicit human approval |
+| `ESCALATE` | Action is blocked pending explicit human approval |
 | `BLOCK` | Action is unconditionally rejected |
 
-`PolicyDecision.ESCALATE` maps to `FinalDecision.REQUIRE_APPROVAL`. The rename reflects the difference between a policy author's intent ("escalate this to a human") and the engine's verdict ("this requires approval").
+`PolicyDecision.ESCALATE` maps to `FinalDecision.ESCALATE`. Both the policy layer and the decision layer use the same canonical vocabulary for human-approval escalation.
+
+> **Deprecated alias:** `FinalDecision.REQUIRE_APPROVAL` exists as a Python enum alias (`REQUIRE_APPROVAL = "ESCALATE"`) for one release cycle. Its `.value` always serializes as `"ESCALATE"`. It will be removed in a follow-up release. Do not use it in new code.
 
 ---
 
@@ -104,6 +106,7 @@ class DecisionResult:
     explanation: str                    # human-readable explanation
     policy_decision: PolicyDecision     # raw policy verdict (input)
     risk_threshold_triggered: str | None  # None, "gt_0.85", or "gt_0.50"
+    policy_version: str                 # version string from the evaluated policy
 ```
 
 ### Validation
@@ -116,6 +119,7 @@ class DecisionResult:
 - `explanation` is a non-empty `str`
 - `policy_decision` is a `PolicyDecision` instance
 - `risk_threshold_triggered` is one of `{None, "gt_0.85", "gt_0.50"}`
+- `policy_version` is a non-empty `str`
 
 ### Serialization
 
@@ -158,8 +162,8 @@ def make_decision(
 | Outcome | Explanation format |
 |---|---|
 | `BLOCK` | `"Blocked by policy: {rule_id_1}, {rule_id_2}"` |
-| `REQUIRE_APPROVAL` via policy | `"Requires approval due to policy: {rule_id}"` |
-| `REQUIRE_APPROVAL` via risk | `"Requires approval because overall risk {score:.3f} exceeds 0.85"` |
+| `ESCALATE` via policy | `"Requires approval due to policy: {rule_id}"` |
+| `ESCALATE` via risk | `"Requires approval because overall risk {score:.3f} exceeds 0.85"` |
 | `WARN` via risk | `"Warning because overall risk {score:.3f} exceeds 0.50"` |
 | `WARN` via policy | `"Warning due to policy: {rule_id}"` |
 | `ALLOW` | `"Allowed because no blocking policy matched and overall risk is within threshold"` |
@@ -201,8 +205,9 @@ blast_radius = BlastRadius(
 
 # 4. Make final decision
 result = make_decision(action, policy_result, risk_score, blast_radius)
-print(result.decision)          # FinalDecision.REQUIRE_APPROVAL
+print(result.decision)          # FinalDecision.ESCALATE
 print(result.explanation)       # "Requires approval because overall risk 0.590 exceeds 0.50"
+print(result.policy_version)    # e.g. "2026.05.20"
 print(result.to_json())         # full JSON
 ```
 
@@ -225,3 +230,15 @@ print(result.to_json())         # full JSON
 - **New risk thresholds** — add new `elif overall_risk > X` branches in `make_decision` and expand `_VALID_RISK_THRESHOLDS` in `decision_engine.py`.
 - **New `FinalDecision` values** — add to the `FinalDecision` enum and update `_build_explanation`.
 - **Blast radius enrichment** — additional fields (e.g., `affected_regions`, `data_classification`) can be added to `BlastRadius` with optional defaults.
+
+---
+
+## Repository Invariant — `ESCALATE` is canonical
+
+`ESCALATE` is the only valid public vocabulary for approval escalation. `REQUIRE_APPROVAL` must never appear in:
+- API responses or serialized output
+- Persisted DB rows (migration 003 backfills existing rows to `"ESCALATE"`)
+- Documentation or examples
+- New tests (use `FinalDecision.ESCALATE`)
+
+The deprecated alias `FinalDecision.REQUIRE_APPROVAL = "ESCALATE"` exists only as a Python import safety net and will be removed after one release cycle.

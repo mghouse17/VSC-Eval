@@ -39,6 +39,7 @@ def _make_decision_result(
         explanation="test explanation",
         policy_decision=policy_decision,
         risk_threshold_triggered=risk_threshold_triggered,
+        policy_version="2026.06.09",
     )
 
 
@@ -249,13 +250,13 @@ def test_build_explanation_block_recommended_action():
 def test_build_explanation_require_approval_recommended_action():
     action = make_action()
     dr = _make_decision_result(
-        decision=FinalDecision.REQUIRE_APPROVAL,
+        decision=FinalDecision.ESCALATE,
         triggered_rules=["rule-002"],
         policy_decision=PolicyDecision.ESCALATE,
     )
     exp = build_explanation(action, dr, _make_sbr())
     assert exp.recommended_action == "Submit this action for human review before proceeding."
-    assert "REQUIRE_APPROVAL" in exp.narrative
+    assert "ESCALATE" in exp.narrative
 
 
 def test_build_explanation_warn_recommended_action():
@@ -302,7 +303,7 @@ def test_narrative_golden_block():
 def test_narrative_golden_require_approval():
     action = make_action()
     dr = _make_decision_result(
-        decision=FinalDecision.REQUIRE_APPROVAL,
+        decision=FinalDecision.ESCALATE,
         triggered_rules=["rule-002"],
         policy_decision=PolicyDecision.ESCALATE,
     )
@@ -310,7 +311,7 @@ def test_narrative_golden_require_approval():
     assert exp.narrative == (
         "Agent is modifying repo:org/project. "
         "This action requires human approval. "
-        "Decision: REQUIRE_APPROVAL. "
+        "Decision: ESCALATE. "
         "Therefore: Submit this action for human review before proceeding."
     )
 

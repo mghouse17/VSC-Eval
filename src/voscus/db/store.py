@@ -51,12 +51,22 @@ def connect_db(path: str | Path) -> sqlite3.Connection:
 def initialize_db(conn: sqlite3.Connection) -> None:
     """Apply all pending migrations in lexicographic order.
 
-    Each migration is idempotent (uses IF NOT EXISTS / INSERT OR IGNORE).
     Migration files must follow the ``NNN_name.sql`` naming convention so that
     ``sorted()`` produces the correct application order (001_, 002_, 003_, ...).
+    Each migration is skipped if its version already exists in schema_migrations,
+    making the runner safe to call on any DB state (fresh, partially migrated, or fully up-to-date).
     """
     migration_paths = sorted(_MIGRATIONS_DIR.glob("*.sql"), key=lambda p: p.name)
     for migration_path in migration_paths:
+        version = migration_path.stem
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = ?", (version,)
+            ).fetchone()
+            if row is not None:
+                continue
+        except Exception:
+            pass  # schema_migrations table doesn't exist yet — first migration creates it
         sql = migration_path.read_text(encoding="utf-8")
         conn.executescript(sql)
     # executescript() can reset the FK pragma; restore it.
@@ -125,8 +135,8 @@ def record_decision(
         """
         INSERT INTO decisions
             (decision_id, action_id, decision, triggered_rules_json,
-             risk_scores_json, blast_radius_json, explanation_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+             risk_scores_json, blast_radius_json, explanation_json, policy_version)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             decision_id,
@@ -136,6 +146,7 @@ def record_decision(
             risk_scores_json,
             blast_radius_json,
             explanation_json,
+            decision_result.policy_version,
         ),
     )
     return decision_id

@@ -85,5 +85,7 @@ class FinalDecision(str, Enum):
 
     ALLOW = "ALLOW"
     WARN = "WARN"
-    REQUIRE_APPROVAL = "REQUIRE_APPROVAL"
+    ESCALATE = "ESCALATE"
     BLOCK = "BLOCK"
+    # Deprecated alias — remove after one release cycle. Serialises as "ESCALATE".
+    REQUIRE_APPROVAL = "ESCALATE"

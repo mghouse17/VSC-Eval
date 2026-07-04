@@ -66,7 +66,7 @@ def test_evaluate_action_requires_approval_for_approval_policy():
         policy_set=policy,
     )
 
-    assert result.decision_result.decision == FinalDecision.REQUIRE_APPROVAL
+    assert result.decision_result.decision == FinalDecision.ESCALATE
     assert result.decision_result.triggered_rules == ("approval-code-write",)
 
 

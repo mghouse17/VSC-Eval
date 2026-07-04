@@ -35,6 +35,7 @@ def _make_decision_result(level: float = 0.1) -> DecisionResult:
         explanation="ok",
         policy_decision=PolicyDecision.ALLOW,
         risk_threshold_triggered=None,
+        policy_version="2026.06.09",
     )
 
 
@@ -440,13 +441,14 @@ def test_persist_evaluation_is_atomic(svc, conn):
         human_summary="Test action affects github.",
     )
     dr = DecisionResult(
-        decision=FinalDecision.REQUIRE_APPROVAL,
+        decision=FinalDecision.ESCALATE,
         triggered_rules=("test-rule",),
         risk_scores=make_risk_score(),
         blast_radius=make_blast_radius(),
         explanation="Requires approval",
         policy_decision=PolicyDecision.ESCALATE,
         risk_threshold_triggered=None,
+        policy_version="2026.06.09",
     )
     explanation = build_explanation(action, dr, sbr)
 
@@ -501,13 +503,14 @@ def test_full_service_flow(conn, svc):
 
 def _make_require_approval_result() -> DecisionResult:
     return DecisionResult(
-        decision=FinalDecision.REQUIRE_APPROVAL,
+        decision=FinalDecision.ESCALATE,
         triggered_rules=("test-rule",),
         risk_scores=make_risk_score(),
         blast_radius=make_blast_radius(),
         explanation="Requires approval",
         policy_decision=PolicyDecision.ESCALATE,
         risk_threshold_triggered=None,
+        policy_version="2026.06.09",
     )
 
 

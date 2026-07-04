@@ -108,6 +108,7 @@ def test_decision_result_serializes_payload_scan_stop_reason():
         explanation="Blocked by policy: rule-1",
         policy_decision=PolicyDecision.BLOCK,
         risk_threshold_triggered=None,
+        policy_version="test.1",
         payload_scan_stop_reason="node_limit",
     )
     d = dr.to_dict()

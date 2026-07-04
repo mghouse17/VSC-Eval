@@ -56,15 +56,17 @@ def _make_policy_result(
     decision: PolicyDecision = PolicyDecision.ALLOW,
     matched_ids: list[str] | None = None,
 ) -> PolicyEvaluationResult:
+    from datetime import datetime, timezone
     ids = matched_ids or []
     return PolicyEvaluationResult(
         decision=decision,
-        matched_policy_ids=ids,
+        matched_rules=ids,
         reasons=[f"Reason for {r}" for r in ids],
         level=_LEVEL_MAP[decision],
         policy_name="test-policy",
         policy_version="2026.06.09",
         matched_count=len(ids),
+        evaluated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
     )
 
 
@@ -294,6 +296,7 @@ def test_valid_decision_result_creation():
         explanation="Allowed because no blocking policy matched and overall risk is within threshold",
         policy_decision=PolicyDecision.ALLOW,
         risk_threshold_triggered=None,
+        policy_version="2026.06.09",
     )
 
     assert result.decision == FinalDecision.ALLOW
@@ -310,6 +313,7 @@ def test_decision_result_empty_explanation_raises():
             explanation="   ",
             policy_decision=PolicyDecision.ALLOW,
             risk_threshold_triggered=None,
+            policy_version="2026.06.09",
         )
 
 
@@ -323,6 +327,7 @@ def test_decision_result_invalid_risk_threshold_raises():
             explanation="Warning",
             policy_decision=PolicyDecision.ALLOW,
             risk_threshold_triggered="gt_0.99",  # invalid
+            policy_version="2026.06.09",
         )
 
 
@@ -336,6 +341,7 @@ def test_decision_result_invalid_decision_type_raises():
             explanation="Allowed",
             policy_decision=PolicyDecision.ALLOW,
             risk_threshold_triggered=None,
+            policy_version="2026.06.09",
         )
 
 
@@ -377,7 +383,7 @@ def test_auth_code_change_require_approval():
         _make_blast_radius(),
     )
 
-    assert result.decision == FinalDecision.REQUIRE_APPROVAL
+    assert result.decision == FinalDecision.ESCALATE
     assert result.triggered_rules == ("approval-infra-repo",)
     assert "approval-infra-repo" in result.explanation
 
@@ -390,7 +396,7 @@ def test_high_risk_score_require_approval():
         _make_blast_radius(),
     )
 
-    assert result.decision == FinalDecision.REQUIRE_APPROVAL
+    assert result.decision == FinalDecision.ESCALATE
     assert result.risk_threshold_triggered == "gt_0.85"
     assert "0.900" in result.explanation
 
@@ -443,7 +449,7 @@ def test_require_approval_beats_low_risk():
         _make_blast_radius(),
     )
 
-    assert result.decision == FinalDecision.REQUIRE_APPROVAL
+    assert result.decision == FinalDecision.ESCALATE
     assert result.risk_threshold_triggered is None
 
 
@@ -455,7 +461,7 @@ def test_require_approval_beats_high_risk():
         _make_blast_radius(),
     )
 
-    assert result.decision == FinalDecision.REQUIRE_APPROVAL
+    assert result.decision == FinalDecision.ESCALATE
     assert result.risk_threshold_triggered is None
 
 
@@ -492,7 +498,7 @@ def test_warn_plus_high_risk_is_require_approval():
         _make_blast_radius(),
     )
 
-    assert result.decision == FinalDecision.REQUIRE_APPROVAL
+    assert result.decision == FinalDecision.ESCALATE
     assert result.risk_threshold_triggered == "gt_0.85"
 
 
@@ -608,7 +614,7 @@ def test_no_policies_high_risk_require_approval():
         _make_blast_radius(),
     )
 
-    assert result.decision == FinalDecision.REQUIRE_APPROVAL
+    assert result.decision == FinalDecision.ESCALATE
 
 
 def test_invalid_action_raises():
@@ -871,3 +877,43 @@ def test_package_exports_decision_engine_symbols():
     assert DecisionResult is not None
     assert FinalDecision is not None
     assert make_decision is not None
+
+
+# ---------------------------------------------------------------------------
+# Section J — Decision vocabulary invariants (ESCALATE canonical)
+# ---------------------------------------------------------------------------
+
+
+def test_final_decision_escalate_value_is_escalate():
+    assert FinalDecision.ESCALATE.value == "ESCALATE"
+
+
+def test_final_decision_alias_serializes_as_escalate():
+    # REQUIRE_APPROVAL is a deprecated alias; its .value must equal "ESCALATE",
+    # never the old string "REQUIRE_APPROVAL".
+    assert FinalDecision.REQUIRE_APPROVAL.value == "ESCALATE"
+    assert FinalDecision.REQUIRE_APPROVAL is FinalDecision.ESCALATE
+
+
+def test_decision_result_includes_policy_version():
+    result = make_decision(
+        _make_action(),
+        _make_policy_result(PolicyDecision.ALLOW),
+        _make_risk_score(0.2),
+        _make_blast_radius(),
+    )
+    assert result.policy_version == "2026.06.09"
+    assert result.to_dict()["policy_version"] == "2026.06.09"
+
+
+def test_require_approval_never_appears_in_public_serialization():
+    # No matter which alias is used to create the decision, the serialized
+    # output must never contain the string "REQUIRE_APPROVAL".
+    result = make_decision(
+        _make_action(),
+        _make_policy_result(PolicyDecision.ESCALATE, ["rule-x"]),
+        _make_risk_score(0.2),
+        _make_blast_radius(),
+    )
+    serialized = json.dumps(result.to_dict())
+    assert "REQUIRE_APPROVAL" not in serialized

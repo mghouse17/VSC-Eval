@@ -37,6 +37,7 @@ def _make_decision_result(level: float = 0.1) -> DecisionResult:
         explanation="ok",
         policy_decision=PolicyDecision.ALLOW,
         risk_threshold_triggered=None,
+        policy_version="2026.06.09",
     )
 
 

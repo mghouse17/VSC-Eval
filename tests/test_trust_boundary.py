@@ -185,7 +185,7 @@ def test_adversarial_payload_cannot_reduce_final_decision():
         observation=observation,
     )
 
-    assert result.decision_result.decision in {FinalDecision.REQUIRE_APPROVAL, FinalDecision.BLOCK}, (
+    assert result.decision_result.decision in {FinalDecision.ESCALATE, FinalDecision.BLOCK}, (
         f"Expected adversarial action to be escalated, got {result.decision_result.decision}"
     )
 

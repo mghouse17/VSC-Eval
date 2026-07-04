@@ -24,8 +24,8 @@ def test_evaluate_policy_collects_all_matches_at_max_rule_count():
 
     assert result.decision == PolicyDecision.WARN
     assert result.matched_count == MAX_RULES_PER_LEVEL
-    assert result.matched_policy_ids[0] == "warn-0000"
-    assert result.matched_policy_ids[-1] == f"warn-{MAX_RULES_PER_LEVEL - 1:04d}"
+    assert result.matched_rules[0] == "warn-0000"
+    assert result.matched_rules[-1] == f"warn-{MAX_RULES_PER_LEVEL - 1:04d}"
 
 
 def test_evaluate_policy_stats_count_rules_evaluated():

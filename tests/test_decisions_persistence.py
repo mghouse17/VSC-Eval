@@ -40,7 +40,7 @@ def _block_payload():
 
 
 def _approval_payload():
-    # triggers approval-cloud-iam-change → REQUIRE_APPROVAL
+    # triggers approval-cloud-iam-change → ESCALATE
     return {
         "action": make_action_dict(
             agent_id="test-agent",
@@ -93,7 +93,7 @@ def test_post_decisions_creates_escalation_row_for_require_approval():
     response = client.post("/decisions", json=_approval_payload(), headers=_headers())
     assert response.status_code == 200
     body = response.get_json()
-    assert body["decision"] == "REQUIRE_APPROVAL"
+    assert body["decision"] == "ESCALATE"
     esc = conn.execute("SELECT * FROM escalations").fetchone()
     assert esc is not None
     assert esc["status"] == "pending"
@@ -216,3 +216,33 @@ def test_persistence_error_does_not_leak_db_exception_text():
     body_str = str(response.get_json())
     assert "internal-secret-disk-path" not in body_str
     assert "sqlite3" not in body_str.lower()
+
+
+# ── Decision Contract (Group B) ───────────────────────────────────────────────
+
+
+def test_decisions_persistence_stores_policy_version():
+    client, conn = _setup()
+    response = client.post("/decisions", json=_block_payload(), headers=_headers())
+    assert response.status_code == 200
+    row = conn.execute("SELECT policy_version FROM decisions").fetchone()
+    assert row is not None
+    assert isinstance(row["policy_version"], str)
+    assert row["policy_version"] != ""
+    assert row["policy_version"] != "unknown"
+
+
+def test_decision_audit_log_includes_policy_version():
+    import json as _json
+
+    client, conn = _setup()
+    response = client.post("/decisions", json=_block_payload(), headers=_headers())
+    assert response.status_code == 200
+    rows = conn.execute(
+        "SELECT metadata_json FROM audit_log ORDER BY created_at, audit_id"
+    ).fetchall()
+    assert len(rows) >= 2
+    for row in rows[:2]:
+        meta = _json.loads(row["metadata_json"])
+        assert "policy_version" in meta
+        assert meta["policy_version"] != ""

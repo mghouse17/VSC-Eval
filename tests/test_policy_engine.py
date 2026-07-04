@@ -321,7 +321,7 @@ def test_action_type_condition_matches():
     result = evaluate_policy(action, policy)
 
     assert result.decision == PolicyDecision.WARN
-    assert "test-rule" in result.matched_policy_ids
+    assert "test-rule" in result.matched_rules
 
 
 def test_action_type_condition_does_not_match():
@@ -432,7 +432,7 @@ def test_no_match_returns_allow():
 
     assert result.decision == PolicyDecision.ALLOW
     assert result.level is None
-    assert result.matched_policy_ids == ()
+    assert result.matched_rules == ()
 
 
 # ---------------------------------------------------------------------------
@@ -453,7 +453,7 @@ def test_hard_block_beats_approval_and_warn():
     result = evaluate_policy(_make_action(), policy)
 
     assert result.decision == PolicyDecision.BLOCK
-    assert result.matched_policy_ids == ("block-rule",)
+    assert result.matched_rules == ("block-rule",)
 
 
 def test_approval_beats_warn():
@@ -464,7 +464,7 @@ def test_approval_beats_warn():
     result = evaluate_policy(_make_action(), policy)
 
     assert result.decision == PolicyDecision.ESCALATE
-    assert result.matched_policy_ids == ("approval-rule",)
+    assert result.matched_rules == ("approval-rule",)
 
 
 # ---------------------------------------------------------------------------
@@ -479,7 +479,7 @@ def test_multiple_matching_rules_sorted_by_id():
 
     result = evaluate_policy(_make_action(), policy)
 
-    assert result.matched_policy_ids == ("a-rule", "z-rule")
+    assert result.matched_rules == ("a-rule", "z-rule")
     assert result.reasons == ("A", "Z")
 
 
@@ -528,7 +528,7 @@ def test_matched_count_equals_len_of_matched_ids():
 
     result = evaluate_policy(_make_action(), policy)
 
-    assert result.matched_count == len(result.matched_policy_ids) == 2
+    assert result.matched_count == len(result.matched_rules) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -601,29 +601,71 @@ def test_payload_node_limit_before_secret_reports_node_limit():
 
 
 def test_policy_evaluation_result_serializes_payload_scan_stop_reason():
+    from datetime import datetime, timezone
     r = PolicyEvaluationResult(
         decision=PolicyDecision.BLOCK,
-        matched_policy_ids=("rule-1",),
+        matched_rules=("rule-1",),
         reasons=("matched",),
         level="hard_blocks",
         policy_name="test",
         policy_version="1.0",
         matched_count=1,
+        evaluated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
         payload_scan_stop_reason="node_limit",
     )
     assert r.to_dict()["payload_scan_stop_reason"] == "node_limit"
 
 
 def test_policy_evaluation_result_to_dict_none_stop_reason():
+    from datetime import datetime, timezone
     r = PolicyEvaluationResult(
         decision=PolicyDecision.ALLOW,
-        matched_policy_ids=(),
+        matched_rules=(),
         reasons=(),
         level=None,
         policy_name="test",
         policy_version="1.0",
         matched_count=0,
+        evaluated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
     )
     d = r.to_dict()
     assert "payload_scan_stop_reason" in d
+
+
+# ---------------------------------------------------------------------------
+# Section L — Decision Contract (Group B)
+# ---------------------------------------------------------------------------
+
+
+def _make_result(**overrides):
+    from datetime import datetime, timezone
+    kwargs = dict(
+        decision=PolicyDecision.BLOCK,
+        matched_rules=("rule-a", "rule-b"),
+        reasons=("matched rule-a",),
+        level="hard_blocks",
+        policy_name="test-policy",
+        policy_version="2026.06.09",
+        matched_count=1,
+        evaluated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    kwargs.update(overrides)
+    return PolicyEvaluationResult(**kwargs)
+
+
+def test_policy_evaluation_result_serializes_matched_rules():
+    d = _make_result().to_dict()
+    assert "matched_rules" in d
+    assert d["matched_rules"] == ["rule-a", "rule-b"]
+
+
+def test_policy_evaluation_result_does_not_serialize_matched_policy_ids():
+    d = _make_result().to_dict()
+    assert "matched_policy_ids" not in d
+
+
+def test_policy_evaluation_result_includes_evaluated_at():
+    d = _make_result().to_dict()
+    assert "evaluated_at" in d
+    assert d["evaluated_at"] == "2026-01-01T00:00:00+00:00"
     assert d["payload_scan_stop_reason"] is None

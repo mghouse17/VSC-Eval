@@ -50,21 +50,21 @@ _DEFAULT_VERB_PHRASE = "performing action on"
 
 _CONSEQUENCE_MAP: dict[FinalDecision, str] = {
     FinalDecision.BLOCK: "creates unacceptable risk",
-    FinalDecision.REQUIRE_APPROVAL: "requires human approval",
+    FinalDecision.ESCALATE: "requires human approval",
     FinalDecision.WARN: "may require attention",
     FinalDecision.ALLOW: "is within current policy and risk bounds",
 }
 
 _RECOMMENDATION_MAP: dict[FinalDecision, str] = {
     FinalDecision.BLOCK: "Do not proceed until the policy violation is resolved.",
-    FinalDecision.REQUIRE_APPROVAL: "Submit this action for human review before proceeding.",
+    FinalDecision.ESCALATE: "Submit this action for human review before proceeding.",
     FinalDecision.WARN: "Proceed carefully and review the warning context.",
     FinalDecision.ALLOW: "Proceed with the action.",
 }
 
 _FALLBACK_SEVERITY_MAP: dict[FinalDecision, str] = {
     FinalDecision.BLOCK: "critical",
-    FinalDecision.REQUIRE_APPROVAL: "high",
+    FinalDecision.ESCALATE: "high",
     FinalDecision.WARN: "medium",
     FinalDecision.ALLOW: "info",
 }

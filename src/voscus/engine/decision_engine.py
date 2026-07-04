@@ -113,6 +113,7 @@ class DecisionResult(JsonSerializable):
     explanation: str
     policy_decision: PolicyDecision
     risk_threshold_triggered: str | None
+    policy_version: str
     payload_scan_stop_reason: str | None = None
 
     def __post_init__(self) -> None:
@@ -164,6 +165,7 @@ class DecisionResult(JsonSerializable):
             "explanation": self.explanation,
             "policy_decision": self.policy_decision.value,
             "risk_threshold_triggered": self.risk_threshold_triggered,
+            "policy_version": self.policy_version,
             "payload_scan_stop_reason": self.payload_scan_stop_reason,
         }
 
@@ -178,7 +180,7 @@ def _build_explanation(
     ids = ", ".join(triggered_rules)
     if final == FinalDecision.BLOCK:
         return f"Blocked by policy: {ids}"
-    if final == FinalDecision.REQUIRE_APPROVAL:
+    if final == FinalDecision.ESCALATE:
         if threshold == "gt_0.85":
             return (
                 f"Requires approval because overall risk {overall_risk:.3f} exceeds 0.85"
@@ -201,8 +203,8 @@ def make_decision(
 
     Priority order:
       1. Policy BLOCK       → FinalDecision.BLOCK
-      2. Policy ESCALATE    → FinalDecision.REQUIRE_APPROVAL
-      3. overall_risk > 0.85 → FinalDecision.REQUIRE_APPROVAL
+      2. Policy ESCALATE    → FinalDecision.ESCALATE
+      3. overall_risk > 0.85 → FinalDecision.ESCALATE
       4. overall_risk > 0.50 → FinalDecision.WARN
       5. overall_risk <= 0.50 → FinalDecision.ALLOW (or WARN if policy was WARN)
 
@@ -229,17 +231,17 @@ def make_decision(
         )
 
     policy_decision = policy_result.decision
-    triggered_rules = policy_result.matched_policy_ids
+    triggered_rules = policy_result.matched_rules
     overall_risk = risk_score.overall_risk
 
     if policy_decision == PolicyDecision.BLOCK:
         final = FinalDecision.BLOCK
         threshold: str | None = None
     elif policy_decision == PolicyDecision.ESCALATE:
-        final = FinalDecision.REQUIRE_APPROVAL
+        final = FinalDecision.ESCALATE
         threshold = None
     elif overall_risk > _RISK_THRESHOLD_HIGH:
-        final = FinalDecision.REQUIRE_APPROVAL
+        final = FinalDecision.ESCALATE
         threshold = "gt_0.85"
     elif overall_risk > _RISK_THRESHOLD_MEDIUM:
         final = FinalDecision.WARN
@@ -259,5 +261,6 @@ def make_decision(
         explanation=explanation,
         policy_decision=policy_decision,
         risk_threshold_triggered=threshold,
+        policy_version=policy_result.policy_version,
         payload_scan_stop_reason=policy_result.payload_scan_stop_reason,
     )

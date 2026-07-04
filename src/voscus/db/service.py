@@ -85,6 +85,8 @@ class DatabaseService:
         decision_result: DecisionResult,
         blast_radius: SoftwareBlastRadius,
         explanation: Explanation,
+        facts_source: str | None = None,
+        request_id: str | None = None,
     ) -> tuple[str, str, str | None]:
         """Persist action, decision, audit events, and optional escalation atomically.
 
@@ -97,19 +99,27 @@ class DatabaseService:
         """
         with self._conn:
             action_id = record_action(self._conn, action)
+            action_meta: dict[str, Any] = {
+                "audit_schema_version": "1.0",
+                "request_id": request_id,
+                "policy_version": decision_result.policy_version,
+                "action": action.to_dict(),
+            }
             append_audit_event(
                 self._conn,
                 action_id=action_id,
                 event_type="action_recorded",
                 actor_type="agent",
                 actor_id=action.agent_id,
-                metadata={"audit_schema_version": "1.0", "action": action.to_dict()},
+                metadata=action_meta,
             )
             decision_id = record_decision(
                 self._conn, action_id, decision_result, explanation
             )
-            meta: dict[str, Any] = {
+            decision_meta: dict[str, Any] = {
                 "audit_schema_version": "1.0",
+                "request_id": request_id,
+                "policy_version": decision_result.policy_version,
                 "policy_decision": decision_result.policy_decision.value,
                 "risk_threshold_triggered": decision_result.risk_threshold_triggered,
                 "payload_scan_stop_reason": decision_result.payload_scan_stop_reason,
@@ -126,10 +136,10 @@ class DatabaseService:
                 triggered_rules=list(decision_result.triggered_rules),
                 risk_scores=decision_result.risk_scores.to_dict(),
                 blast_radius=decision_result.blast_radius.to_dict(),
-                metadata=meta,
+                metadata=decision_meta,
             )
             escalation_id: str | None = None
-            if decision_result.decision == FinalDecision.REQUIRE_APPROVAL:
+            if decision_result.decision == FinalDecision.ESCALATE:
                 urgency = _SCOPE_TO_URGENCY.get(blast_radius.scope)
                 if urgency is None:
                     _log.warning(

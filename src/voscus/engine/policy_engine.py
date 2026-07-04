@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable
@@ -166,12 +167,16 @@ class PolicyEvaluationResult:
     """Outcome of evaluating a PolicySet against an Action."""
 
     decision: PolicyDecision
-    matched_policy_ids: tuple[str, ...]
+    matched_rules: tuple[str, ...]
     reasons: tuple[str, ...]
+    # Internal classification matching YAML policy sections.
+    # "require_approval" here is the YAML key, NOT the public decision vocabulary.
+    # Public API uses FinalDecision.ESCALATE ("ESCALATE").
     level: str | None
     policy_name: str
     policy_version: str
     matched_count: int
+    evaluated_at: datetime
     payload_scan_stop_reason: str | None = None
 
     def __post_init__(self) -> None:
@@ -186,19 +191,20 @@ class PolicyEvaluationResult:
                 f"PolicyEvaluationResult.level {self.level!r} is inconsistent "
                 f"with decision {self.decision!r} (expected {expected_level!r})"
             )
-        object.__setattr__(self, "matched_policy_ids", tuple(self.matched_policy_ids))
+        object.__setattr__(self, "matched_rules", tuple(self.matched_rules))
         object.__setattr__(self, "reasons", tuple(self.reasons))
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the result to a JSON-compatible dictionary."""
         return {
             "decision": self.decision.value,
-            "matched_policy_ids": list(self.matched_policy_ids),
+            "matched_rules": list(self.matched_rules),
             "reasons": list(self.reasons),
             "level": self.level,
             "policy_name": self.policy_name,
             "policy_version": self.policy_version,
             "matched_count": self.matched_count,
+            "evaluated_at": self.evaluated_at.isoformat(),
             "payload_scan_stop_reason": self.payload_scan_stop_reason,
         }
 
@@ -210,6 +216,7 @@ def evaluate_policy(
     stats: PolicyEvaluationStats | None = None,
 ) -> PolicyEvaluationResult:
     """Evaluate a policy set against an action and return a deterministic result."""
+    evaluated_at = datetime.now(timezone.utc)
     for level_name, decision in POLICY_LEVEL_PRIORITY:
         rules: tuple[PolicyRule, ...] = getattr(policy_set, level_name)
         # All rules at this level are evaluated intentionally — auditability over short-circuit.
@@ -230,22 +237,24 @@ def evaluate_policy(
         if matched:
             return PolicyEvaluationResult(
                 decision=decision,
-                matched_policy_ids=[r.id for r in matched],
+                matched_rules=[r.id for r in matched],
                 reasons=[r.reason for r in matched],
                 level=level_name,
                 policy_name=policy_set.name,
                 policy_version=policy_set.policy_version,
                 matched_count=len(matched),
+                evaluated_at=evaluated_at,
                 payload_scan_stop_reason=stats.payload_scan_stop_reason if stats is not None else None,
             )
     return PolicyEvaluationResult(
         decision=PolicyDecision.ALLOW,
-        matched_policy_ids=[],
+        matched_rules=[],
         reasons=[],
         level=None,
         policy_name=policy_set.name,
         policy_version=policy_set.policy_version,
         matched_count=0,
+        evaluated_at=evaluated_at,
         payload_scan_stop_reason=stats.payload_scan_stop_reason if stats is not None else None,
     )
 

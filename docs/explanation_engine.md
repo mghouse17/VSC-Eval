@@ -92,7 +92,7 @@ for multi-word verbs (e.g., `"grant access to"` + `"ing"` → `"grant access toi
 | `FinalDecision` | Consequence text |
 |---|---|
 | `BLOCK` | `creates unacceptable risk` |
-| `REQUIRE_APPROVAL` | `requires human approval` |
+| `ESCALATE` | `requires human approval` |
 | `WARN` | `may require attention` |
 | `ALLOW` | `is within current policy and risk bounds` |
 
@@ -103,7 +103,7 @@ for multi-word verbs (e.g., `"grant access to"` + `"ing"` → `"grant access toi
 | `FinalDecision` | Recommended action |
 |---|---|
 | `BLOCK` | `Do not proceed until the policy violation is resolved.` |
-| `REQUIRE_APPROVAL` | `Submit this action for human review before proceeding.` |
+| `ESCALATE` | `Submit this action for human review before proceeding.` |
 | `WARN` | `Proceed carefully and review the warning context.` |
 | `ALLOW` | `Proceed with the action.` |
 
@@ -177,7 +177,7 @@ where no policy rule matched.
 | `FinalDecision` | Fallback severity |
 |---|---|
 | `BLOCK` | `critical` |
-| `REQUIRE_APPROVAL` | `high` |
+| `ESCALATE` | `high` |
 | `WARN` | `medium` |
 | `ALLOW` | `info` |
 

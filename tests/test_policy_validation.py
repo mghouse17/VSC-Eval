@@ -426,7 +426,7 @@ def test_regex_and_exact_both_must_match():
     result = evaluate_policy(action, policy)
 
     assert result.decision == PolicyDecision.WARN
-    assert "combined-rule" in result.matched_policy_ids
+    assert "combined-rule" in result.matched_rules
 
 
 # ---------------------------------------------------------------------------

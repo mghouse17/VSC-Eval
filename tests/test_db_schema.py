@@ -41,6 +41,7 @@ def _make_decision_result(level: float = 0.1) -> DecisionResult:
         explanation="ok",
         policy_decision=PolicyDecision.ALLOW,
         risk_threshold_triggered=None,
+        policy_version="2026.06.09",
     )
 
 
@@ -669,3 +670,16 @@ def test_full_governance_flow(conn):
         "SELECT version FROM schema_migrations WHERE version = '001_initial'"
     ).fetchone()
     assert m_row is not None
+
+
+# ---------------------------------------------------------------------------
+# 13. Decision Contract (Group B) — policy_version column
+# ---------------------------------------------------------------------------
+
+
+def test_decisions_table_has_policy_version_column(conn):
+    cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(decisions)").fetchall()
+    }
+    assert "policy_version" in cols
