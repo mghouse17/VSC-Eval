@@ -115,6 +115,7 @@ class DecisionResult(JsonSerializable):
     risk_threshold_triggered: str | None
     policy_version: str
     payload_scan_stop_reason: str | None = None
+    reasons: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.decision, FinalDecision):
@@ -151,6 +152,7 @@ class DecisionResult(JsonSerializable):
                 f"got {self.risk_threshold_triggered!r}"
             )
         object.__setattr__(self, "triggered_rules", tuple(self.triggered_rules))
+        object.__setattr__(self, "reasons", tuple(self.reasons))
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible dictionary representation.
@@ -167,6 +169,7 @@ class DecisionResult(JsonSerializable):
             "risk_threshold_triggered": self.risk_threshold_triggered,
             "policy_version": self.policy_version,
             "payload_scan_stop_reason": self.payload_scan_stop_reason,
+            "reasons": list(self.reasons),
         }
 
 
@@ -263,4 +266,5 @@ def make_decision(
         risk_threshold_triggered=threshold,
         policy_version=policy_result.policy_version,
         payload_scan_stop_reason=policy_result.payload_scan_stop_reason,
+        reasons=policy_result.reasons,
     )

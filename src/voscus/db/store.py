@@ -12,6 +12,11 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from voscus.db.audit_hash import (
+    canonicalize_audit_row,
+    compute_entry_hash,
+    get_latest_audit_hash,
+)
 from voscus.db.serialization import dumps_json
 from voscus.engine.action_schema import Action
 from voscus.engine.decision_engine import DecisionResult
@@ -266,7 +271,7 @@ def resolve_escalation(
 def append_audit_event(
     conn: sqlite3.Connection,
     *,
-    action_id: str,
+    action_id: str | None = None,
     event_type: str,
     actor_type: str,
     actor_id: str,
@@ -324,11 +329,11 @@ def append_audit_event(
     )
 
 
-# pylint: disable=too-many-arguments
+# pylint: disable=too-many-arguments,too-many-locals
 def _insert_audit_event(
     conn: sqlite3.Connection,
     *,
-    action_id: str,
+    action_id: str | None = None,
     event_type: str,
     actor_type: str,
     actor_id: str,
@@ -341,20 +346,42 @@ def _insert_audit_event(
     human_review_json: str | None = None,
     metadata_json: str | None = None,
 ) -> str:
-    """Insert a raw audit_log row without validation or commit.
+    """Insert a raw audit_log row with hash-chain columns. No validation or commit.
 
     Private helper used by create_escalation, resolve_escalation, and
     append_audit_event. Callers are responsible for validation and transactions.
     """
     audit_id = str(uuid4())
+    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+    previous_hash = get_latest_audit_hash(conn)
+    canonical = canonicalize_audit_row({
+        "audit_id": audit_id,
+        "action_id": action_id,
+        "decision_id": decision_id,
+        "escalation_id": escalation_id,
+        "event_type": event_type,
+        "actor_type": actor_type,
+        "actor_id": actor_id,
+        "decision": decision,
+        "triggered_rules_json": triggered_rules_json,
+        "risk_scores_json": risk_scores_json,
+        "blast_radius_json": blast_radius_json,
+        "human_review_json": human_review_json,
+        "metadata_json": metadata_json,
+        "created_at": created_at,
+    })
+    entry_hash = compute_entry_hash(canonical, previous_hash)
+
     conn.execute(
         """
         INSERT INTO audit_log (
             audit_id, action_id, decision_id, escalation_id,
             event_type, actor_type, actor_id,
             decision, triggered_rules_json, risk_scores_json,
-            blast_radius_json, human_review_json, metadata_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            blast_radius_json, human_review_json, metadata_json,
+            previous_hash, entry_hash, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             audit_id,
@@ -370,6 +397,9 @@ def _insert_audit_event(
             blast_radius_json,
             human_review_json,
             metadata_json,
+            previous_hash,
+            entry_hash,
+            created_at,
         ),
     )
     return audit_id

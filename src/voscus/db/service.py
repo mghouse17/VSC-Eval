@@ -123,6 +123,7 @@ class DatabaseService:
                 "policy_decision": decision_result.policy_decision.value,
                 "risk_threshold_triggered": decision_result.risk_threshold_triggered,
                 "payload_scan_stop_reason": decision_result.payload_scan_stop_reason,
+                "reasons": list(decision_result.reasons),
                 "explanation": explanation.to_dict(),
             }
             append_audit_event(
@@ -185,9 +186,11 @@ class DatabaseService:
             decision_id = record_decision(self._conn, action_id, decision_result, explanation)
             meta: dict[str, Any] = {
                 "audit_schema_version": "1.0",
+                "policy_version": decision_result.policy_version,
                 "policy_decision": decision_result.policy_decision.value,
                 "risk_threshold_triggered": decision_result.risk_threshold_triggered,
                 "payload_scan_stop_reason": decision_result.payload_scan_stop_reason,
+                "reasons": list(decision_result.reasons),
             }
             if explanation is not None:
                 meta["explanation"] = explanation.to_dict()
@@ -205,6 +208,44 @@ class DatabaseService:
                 metadata=meta,
             )
             return decision_id
+
+    def log_policy_reloaded(
+        self,
+        policy_name: str,
+        old_policy_version: str,
+        new_policy_version: str,
+    ) -> str:
+        """Append a policy_reloaded audit event in its own transaction.
+
+        action_id is None because policy reloads are not associated with any agent action.
+        Returns the generated audit_id.
+        """
+        with self._conn:
+            return append_audit_event(
+                self._conn,
+                action_id=None,
+                event_type="policy_reloaded",
+                actor_type="admin",
+                actor_id="admin",
+                metadata={
+                    "audit_schema_version": "1.0",
+                    "policy_name": policy_name,
+                    "old_policy_version": old_policy_version,
+                    "new_policy_version": new_policy_version,
+                },
+            )
+
+    def verify_audit_chain(self) -> "AuditChainVerificationResult":
+        """Run a full hash-chain verification pass over the audit log.
+
+        Delegates to voscus.db.audit_hash.verify_audit_chain.
+        Legacy rows with NULL entry_hash are skipped (pre-migration 005).
+        """
+        from voscus.db.audit_hash import (
+            AuditChainVerificationResult,
+            verify_audit_chain as _verify,
+        )
+        return _verify(self._conn)
 
     def log_escalation(self, decision_id: str, role: str, urgency: str) -> str:
         """Persist a pending escalation in its own transaction.

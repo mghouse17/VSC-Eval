@@ -434,3 +434,35 @@ def test_full_audit_flow_produces_exactly_five_events(conn, svc):
     # Verify deterministic ordering: each row's (created_at, audit_id) pair is non-decreasing
     keys = [(r["created_at"], r["audit_id"]) for r in trail]
     assert keys == sorted(keys)
+
+
+# ---------------------------------------------------------------------------
+# 13. Hash chain integration
+# ---------------------------------------------------------------------------
+
+
+def test_audit_chain_is_valid_after_full_flow(conn, svc):
+    from voscus.db.audit_hash import verify_audit_chain
+
+    action = make_action()
+    action_id = svc.log_action(action)
+    svc.log_decision(action_id, _make_decision_result())
+
+    result = verify_audit_chain(conn)
+    assert result.valid is True
+    assert result.checked_count == 2
+
+
+def test_decision_audit_metadata_contains_policy_version_and_reasons(conn, svc, saved_action):
+    action_id, _ = saved_action
+    decision = _make_decision_result()
+    svc.log_decision(action_id, decision)
+
+    row = conn.execute(
+        "SELECT metadata_json FROM audit_log WHERE event_type = 'decision_recorded'"
+    ).fetchone()
+    assert row is not None
+    meta = json.loads(row["metadata_json"])
+    assert "policy_version" in meta
+    assert "reasons" in meta
+    assert isinstance(meta["reasons"], list)

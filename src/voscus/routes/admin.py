@@ -29,11 +29,23 @@ def reload_policy():
     if provider is None:
         return error_response(503, "policy_not_loaded", "Policy provider is not configured")
 
+    old_snapshot = provider.snapshot()
     try:
         policy_set = provider.reload()
     except PolicyValidationError as exc:
         _log.warning("voscus.admin.reload_failed path=%s error=%s", provider.path, exc)
         return error_response(422, "reload_failed", str(exc))
+
+    svc = current_app.config.get("VOSCUS_DB_SERVICE")
+    if svc is not None:
+        try:
+            svc.log_policy_reloaded(
+                policy_name=policy_set.name,
+                old_policy_version=old_snapshot.policy_set.policy_version,
+                new_policy_version=policy_set.policy_version,
+            )
+        except Exception:
+            _log.warning("voscus.admin.policy_reload_audit_failed", exc_info=True)
 
     snapshot = provider.snapshot()
     _log.info(

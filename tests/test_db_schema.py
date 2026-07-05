@@ -683,3 +683,22 @@ def test_decisions_table_has_policy_version_column(conn):
         for row in conn.execute("PRAGMA table_info(decisions)").fetchall()
     }
     assert "policy_version" in cols
+
+
+# ---------------------------------------------------------------------------
+# 14. Audit Hash Chain (migration 005)
+# ---------------------------------------------------------------------------
+
+
+def test_audit_log_has_previous_hash_and_entry_hash_columns(conn):
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(audit_log)").fetchall()}
+    assert "previous_hash" in cols
+    assert "entry_hash" in cols
+
+
+def test_audit_log_action_id_is_nullable(conn):
+    col = next(
+        r for r in conn.execute("PRAGMA table_info(audit_log)").fetchall()
+        if r["name"] == "action_id"
+    )
+    assert col["notnull"] == 0, "action_id must be nullable after migration 005"
