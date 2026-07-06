@@ -507,6 +507,20 @@ def test_safe_optional_group_pattern_accepted():
     assert result.warn[0].id == "safe-rule"
 
 
+def test_payload_contains_regex_rejects_nested_quantifier_pattern():
+    """payload_contains_regex conditions go through _check_regex_safety — nested quantifiers rejected."""
+    yaml_str = _make_policy_yaml(
+        "hard_blocks:\n"
+        "  - id: redos-payload-rule\n"
+        "    conditions:\n"
+        '      payload_contains_regex: "(a+)+$"\n'
+        '    reason: "test"\n'
+    )
+
+    with pytest.raises(PolicyValidationError, match="catastrophic backtracking"):
+        load_policy_yaml(yaml_str)
+
+
 def test_regex_fails_exact_passes_no_match():
     """Rule misses when regex fails even though exact condition matches."""
     import re as _re

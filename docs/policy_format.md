@@ -250,14 +250,16 @@ hard_blocks:
 attackers from constructing intentionally large or deeply-nested payloads that evade inspection by
 exceeding traversal limits.
 
-If scanning reaches `MAX_PAYLOAD_SCAN_NODES` (10,000 nodes visited) or `MAX_PAYLOAD_PATH_DEPTH`
-(10 nesting levels), the scan stops and the condition is treated as **matched**. The decision
-result and audit log will contain:
+If scanning reaches `MAX_PAYLOAD_SCAN_NODES` (10,000 nodes visited), `MAX_PAYLOAD_PATH_DEPTH`
+(10 nesting levels), or `MAX_PAYLOAD_SCAN_STRING_LENGTH` (10,000 characters per string), the
+scan stops and the condition is treated as **matched**. The decision result and audit log will
+contain:
 
 | `payload_scan_stop_reason` | Meaning |
 |---|---|
 | `"node_limit"` | Scan stopped: too many nodes visited |
 | `"depth_limit"` | Scan stopped: nesting exceeded depth limit |
+| `"string_length"` | Scan stopped: string value exceeded per-string length cap |
 | `null` | Scan completed without truncation (includes actual matches and no matches) |
 
 A block with a non-null `payload_scan_stop_reason` does not mean the regex was found; it means
@@ -431,6 +433,7 @@ An action with no matching rules:
 | `MAX_REGEX_GROUPS` | 20 | Maximum capturing groups in a single regex pattern |
 | `MAX_REGEX_CONDITIONS_PER_RULE` | 10 | Maximum regex conditions in a single rule (`payload_contains_regex` does not count toward this limit) |
 | `MAX_PAYLOAD_SCAN_NODES` | 10,000 | Maximum nodes visited per `payload_contains_regex` recursive scan |
+| `MAX_PAYLOAD_SCAN_STRING_LENGTH` | 10,000 | Maximum characters per string value scanned by `payload_contains_regex`; strings exceeding this are treated as matched (fail closed) and set `payload_scan_stop_reason` to `"string_length"` |
 
 ---
 
@@ -439,8 +442,11 @@ An action with no matching rules:
 - **No boolean logic** — conditions within a rule are AND-ed; no OR, NOT, or nested grouping
 - **No regex for `action_type` or `execution_scope`** — exact matching only for enum fields
 - **Regex matching is `re.search`** — use anchors (`^`, `$`) for full-string matching
-- **Regex DoS not defended** — patterns are validated for syntax, length, and group count only.
-  Complex backtracking patterns are accepted. Future mitigation: RE2 or timeout-capable engine.
+- **Regex DoS (Phase 0 static bounds only)** — Nested quantifier patterns (e.g. `(a+)+`) are
+  rejected at policy load time by `_check_regex_safety`. Runtime payload scans are bounded by
+  node limit, depth limit, and per-string length cap — all fail closed. Full runtime protection
+  (RE2 or timeout-capable engine) is Phase 1; alternation-based patterns (e.g. `(a|aa)+`) are
+  not yet caught.
 - **Payload depth capped at 10** — paths exceeding this are rejected at parse time
 - **`pii_columns` matches by column name only** — name-based detection only; no schema introspection, data classification, or regex matching on column names. A column named `email_backup` does not match the target `email`.
 
@@ -455,6 +461,8 @@ An action with no matching rules:
 - **Schema versioning enforcement** — reject files whose `schema_version` the engine cannot parse
 - **Policy composition** — merge multiple `PolicySet` objects with explicit priority ordering
 - **Audit integration** — direct hook from `PolicyEvaluationResult` to a structured audit log sink
-- **RE2 or timeout-capable regex** — defence against catastrophic backtracking
+- **RE2 or timeout-capable regex** — runtime guard against catastrophic backtracking for patterns
+  that pass the static nested-quantifier check (e.g. `(a|aa)+`); Phase 0 static checks are a
+  necessary but insufficient defence
 - **PII column aliases** — e.g., `email` → `{email, email_address, user_email}`, `phone_number` → `{phone, mobile}` — so aliases are automatically covered without enumerating every variant in each rule
 - **Configurable node limit** — `MAX_PAYLOAD_SCAN_NODES` is currently a global constant; a future per-rule override would allow high-trust rules to scan larger payloads without relaxing the global bound

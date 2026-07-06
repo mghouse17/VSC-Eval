@@ -11,95 +11,23 @@ from dataclasses import dataclass
 from typing import Any
 
 from voscus.engine.action_schema import Action
+from voscus.engine.blast_radius import SoftwareBlastRadius
 from voscus.engine.policy_engine import PolicyEvaluationResult
 from voscus.engine.risk_score import RiskScore
 from voscus.engine.serialization import JsonSerializable
 from voscus.engine.types import FinalDecision, PolicyDecision
-from voscus.engine.validation import (
-    ensure_mapping,
-    reject_unknown_keys,
-    require_keys,
-    validate_non_negative_int,
-)
 
 _RISK_THRESHOLD_HIGH: float = 0.79
 _RISK_THRESHOLD_MEDIUM: float = 0.50
 _VALID_RISK_THRESHOLDS: frozenset[str | None] = frozenset({None, "high_risk", "medium_risk"})
-_ACTION_TYPE_ESCALATE_FLOOR: frozenset[str] = frozenset({"permission_grant", "data_mutate"})
-_BLAST_RADIUS_FIELDS = frozenset(
-    {"affected_systems", "affected_resources", "scope", "reversible", "estimated_users_affected"}
+_VALID_SCAN_STOP_REASONS: frozenset[str | None] = frozenset(
+    {None, "node_limit", "depth_limit", "string_length"}
 )
+_ACTION_TYPE_ESCALATE_FLOOR: frozenset[str] = frozenset({"permission_grant", "data_mutate"})
 
 
 class DecisionEngineError(ValueError):
     """Raised when the decision engine receives invalid or incompatible inputs."""
-
-
-def _validate_string_list(full_field_name: str, items: Any) -> None:
-    """Raise DecisionEngineError if items is not a non-empty list of non-empty strings."""
-    if not isinstance(items, list):
-        raise DecisionEngineError(f"{full_field_name} must be a list")
-    if not items:
-        raise DecisionEngineError(f"{full_field_name} must not be empty")
-    for i, item in enumerate(items):
-        if not isinstance(item, str) or not item.strip():
-            raise DecisionEngineError(
-                f"{full_field_name}[{i}] must be a non-empty string"
-            )
-
-
-@dataclass(frozen=True, kw_only=True)
-class BlastRadius(JsonSerializable):
-    """Describes the scope and potential impact of an action if executed."""
-
-    affected_systems: list[str]
-    affected_resources: list[str]
-    scope: str
-    reversible: bool
-    estimated_users_affected: int | None = None
-
-    def __post_init__(self) -> None:
-        _validate_string_list("BlastRadius.affected_systems", self.affected_systems)
-        _validate_string_list("BlastRadius.affected_resources", self.affected_resources)
-        if not isinstance(self.scope, str) or not self.scope.strip():
-            raise DecisionEngineError("BlastRadius.scope must be a non-empty string")
-        if not isinstance(self.reversible, bool):
-            raise DecisionEngineError("BlastRadius.reversible must be a bool")
-        if self.estimated_users_affected is not None:
-            validate_non_negative_int(
-                "BlastRadius.estimated_users_affected",
-                self.estimated_users_affected,
-                DecisionEngineError,
-            )
-
-    def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-compatible dictionary representation."""
-        return {
-            "affected_systems": list(self.affected_systems),
-            "affected_resources": list(self.affected_resources),
-            "scope": self.scope,
-            "reversible": self.reversible,
-            "estimated_users_affected": self.estimated_users_affected,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> BlastRadius:
-        """Construct a BlastRadius from a plain dictionary."""
-        ensure_mapping("BlastRadius", data, DecisionEngineError)
-        require_keys(
-            data,
-            ("affected_systems", "affected_resources", "scope", "reversible"),
-            "BlastRadius",
-            DecisionEngineError,
-        )
-        reject_unknown_keys(data, _BLAST_RADIUS_FIELDS, "BlastRadius", DecisionEngineError)
-        return cls(
-            affected_systems=data["affected_systems"],
-            affected_resources=data["affected_resources"],
-            scope=data["scope"],
-            reversible=data["reversible"],
-            estimated_users_affected=data.get("estimated_users_affected"),
-        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -110,7 +38,7 @@ class DecisionResult(JsonSerializable):
     decision: FinalDecision
     triggered_rules: tuple[str, ...]
     risk_scores: RiskScore
-    blast_radius: BlastRadius
+    blast_radius: SoftwareBlastRadius
     explanation: str
     policy_decision: PolicyDecision
     risk_threshold_triggered: str | None
@@ -135,9 +63,9 @@ class DecisionResult(JsonSerializable):
             raise DecisionEngineError(
                 "DecisionResult.risk_scores must be a RiskScore instance"
             )
-        if not isinstance(self.blast_radius, BlastRadius):
+        if not isinstance(self.blast_radius, SoftwareBlastRadius):
             raise DecisionEngineError(
-                "DecisionResult.blast_radius must be a BlastRadius instance"
+                "DecisionResult.blast_radius must be a SoftwareBlastRadius instance"
             )
         if not isinstance(self.explanation, str) or not self.explanation.strip():
             raise DecisionEngineError(
@@ -151,6 +79,12 @@ class DecisionResult(JsonSerializable):
             raise DecisionEngineError(
                 f"DecisionResult.risk_threshold_triggered must be None, 'high_risk', or 'medium_risk', "
                 f"got {self.risk_threshold_triggered!r}"
+            )
+        if self.payload_scan_stop_reason not in _VALID_SCAN_STOP_REASONS:
+            raise DecisionEngineError(
+                f"DecisionResult.payload_scan_stop_reason must be one of "
+                f"{sorted(s for s in _VALID_SCAN_STOP_REASONS if s is not None)!r} or None, "
+                f"got {self.payload_scan_stop_reason!r}"
             )
         object.__setattr__(self, "triggered_rules", tuple(self.triggered_rules))
         object.__setattr__(self, "reasons", tuple(self.reasons))
@@ -231,16 +165,16 @@ def make_decision(
     action: Action,
     policy_result: PolicyEvaluationResult,
     risk_score: RiskScore,
-    blast_radius: BlastRadius,
+    blast_radius: SoftwareBlastRadius,
 ) -> DecisionResult:
     """Combine a policy evaluation result, risk score, and blast radius into a final decision.
 
     Priority order:
-      1. Policy BLOCK       → FinalDecision.BLOCK
-      2. Policy ESCALATE    → FinalDecision.ESCALATE
-      3. overall_risk > 0.85 → FinalDecision.ESCALATE
-      4. overall_risk > 0.50 → FinalDecision.WARN
-      5. overall_risk <= 0.50 → FinalDecision.ALLOW (or WARN if policy was WARN)
+      1. Policy BLOCK          → FinalDecision.BLOCK
+      2. Policy ESCALATE       → FinalDecision.ESCALATE
+      3. overall_risk > 0.79   → FinalDecision.ESCALATE
+      4. overall_risk > 0.50   → FinalDecision.WARN
+      5. overall_risk <= 0.50  → FinalDecision.ALLOW (or WARN if policy was WARN)
 
     Raises DecisionEngineError if any argument is not of the expected type.
     Does not evaluate policies, calculate risk scores, or calculate blast radius.
@@ -258,9 +192,9 @@ def make_decision(
         raise DecisionEngineError(
             f"risk_score must be a RiskScore instance, got {type(risk_score).__name__!r}"
         )
-    if not isinstance(blast_radius, BlastRadius):
+    if not isinstance(blast_radius, SoftwareBlastRadius):
         raise DecisionEngineError(
-            f"blast_radius must be a BlastRadius instance, "
+            f"blast_radius must be a SoftwareBlastRadius instance, "
             f"got {type(blast_radius).__name__!r}"
         )
 

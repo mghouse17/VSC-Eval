@@ -11,8 +11,8 @@ from voscus.engine.action_schema import (
     ActionPermissions,
     ActionReversibility,
 )
+from voscus.engine.blast_radius import SoftwareBlastRadius
 from voscus.engine.decision_engine import (
-    BlastRadius,
     DecisionEngineError,
     DecisionResult,
     make_decision,
@@ -82,15 +82,18 @@ def _make_risk_score(overall: float = 0.3) -> RiskScore:
     )
 
 
-def _make_blast_radius(**overrides) -> BlastRadius:
+def _make_blast_radius(**overrides) -> SoftwareBlastRadius:
     defaults = {
         "affected_systems": ["github"],
-        "affected_resources": ["repo:org/project"],
-        "scope": "repository",
-        "reversible": True,
+        "scope": "team",
+        "affected_users": 0,
+        "is_reversible": True,
+        "recovery_difficulty": "easy",
+        "recovery_time_minutes": 30,
+        "human_summary": "Test blast radius affecting 1 system(s): github. Scope is team.",
     }
     defaults.update(overrides)
-    return BlastRadius(**defaults)
+    return SoftwareBlastRadius(**defaults)
 
 
 def _make_action_of_type(
@@ -116,195 +119,6 @@ def _make_action_of_type(
         ),
         payload={},
     )
-
-
-# ---------------------------------------------------------------------------
-# Section A — BlastRadius construction and validation
-# ---------------------------------------------------------------------------
-
-
-def test_valid_blast_radius_creation():
-    br = _make_blast_radius()
-
-    assert br.affected_systems == ["github"]
-    assert br.affected_resources == ["repo:org/project"]
-    assert br.scope == "repository"
-    assert br.reversible is True
-    assert br.estimated_users_affected is None
-
-
-def test_blast_radius_estimated_users_present():
-    br = _make_blast_radius(estimated_users_affected=500)
-
-    assert br.estimated_users_affected == 500
-
-
-def test_blast_radius_is_frozen():
-    br = _make_blast_radius()
-
-    with pytest.raises(FrozenInstanceError):
-        br.scope = "global"  # type: ignore[misc]
-
-
-def test_blast_radius_affected_systems_not_list_raises():
-    with pytest.raises(DecisionEngineError, match="must be a list"):
-        BlastRadius(
-            affected_systems="github",  # type: ignore[arg-type]
-            affected_resources=["repo:org/project"],
-            scope="repository",
-            reversible=True,
-        )
-
-
-def test_blast_radius_affected_systems_empty_string_raises():
-    with pytest.raises(DecisionEngineError, match="non-empty string"):
-        BlastRadius(
-            affected_systems=["github", ""],
-            affected_resources=["repo:org/project"],
-            scope="repository",
-            reversible=True,
-        )
-
-
-def test_blast_radius_affected_resources_not_list_raises():
-    with pytest.raises(DecisionEngineError, match="must be a list"):
-        BlastRadius(
-            affected_systems=["github"],
-            affected_resources="repo:org/project",  # type: ignore[arg-type]
-            scope="repository",
-            reversible=True,
-        )
-
-
-def test_blast_radius_affected_resources_non_string_item_raises():
-    with pytest.raises(DecisionEngineError, match="non-empty string"):
-        BlastRadius(
-            affected_systems=["github"],
-            affected_resources=[123],  # type: ignore[list-item]
-            scope="repository",
-            reversible=True,
-        )
-
-
-def test_blast_radius_empty_scope_raises():
-    with pytest.raises(DecisionEngineError, match="non-empty string"):
-        BlastRadius(
-            affected_systems=["github"],
-            affected_resources=["repo:org/project"],
-            scope="   ",
-            reversible=True,
-        )
-
-
-def test_blast_radius_reversible_must_be_bool():
-    with pytest.raises(DecisionEngineError, match="bool"):
-        BlastRadius(
-            affected_systems=["github"],
-            affected_resources=["repo:org/project"],
-            scope="repository",
-            reversible="yes",  # type: ignore[arg-type]
-        )
-
-
-def test_blast_radius_bool_estimated_users_raises():
-    with pytest.raises(DecisionEngineError, match="bool"):
-        BlastRadius(
-            affected_systems=["github"],
-            affected_resources=["repo:org/project"],
-            scope="repository",
-            reversible=True,
-            estimated_users_affected=True,  # type: ignore[arg-type]
-        )
-
-
-def test_blast_radius_negative_estimated_users_raises():
-    with pytest.raises(DecisionEngineError, match=">= 0"):
-        _make_blast_radius(estimated_users_affected=-1)
-
-
-def test_blast_radius_non_int_estimated_users_raises():
-    with pytest.raises(DecisionEngineError, match="must be an int"):
-        _make_blast_radius(estimated_users_affected=3.5)  # type: ignore[arg-type]
-
-
-def test_blast_radius_empty_affected_systems_raises():
-    with pytest.raises(DecisionEngineError, match="must not be empty"):
-        BlastRadius(
-            affected_systems=[],
-            affected_resources=["repo:org/project"],
-            scope="repository",
-            reversible=True,
-        )
-
-
-def test_blast_radius_from_dict_string_reversible_raises():
-    data = {
-        "affected_systems": ["github"],
-        "affected_resources": ["repo:org/project"],
-        "scope": "repository",
-        "reversible": "true",
-        "estimated_users_affected": None,
-    }
-    with pytest.raises(DecisionEngineError, match="reversible must be a bool"):
-        BlastRadius.from_dict(data)
-
-
-# ---------------------------------------------------------------------------
-# Section B — BlastRadius serialization
-# ---------------------------------------------------------------------------
-
-
-def test_blast_radius_to_dict_round_trip():
-    br = _make_blast_radius(estimated_users_affected=100)
-
-    recovered = BlastRadius.from_dict(br.to_dict())
-
-    assert recovered == br
-
-
-def test_blast_radius_from_dict_rejects_non_dict():
-    with pytest.raises(DecisionEngineError, match="BlastRadius must be a dictionary"):
-        BlastRadius.from_dict("bad")  # type: ignore[arg-type]
-
-
-def test_blast_radius_from_dict_rejects_missing_key():
-    data = {
-        "affected_systems": ["github"],
-        "affected_resources": ["repo:org/project"],
-        "scope": "repository",
-    }
-
-    with pytest.raises(DecisionEngineError, match="Missing required BlastRadius field"):
-        BlastRadius.from_dict(data)
-
-
-def test_blast_radius_from_dict_rejects_unknown_key():
-    data = _make_blast_radius().to_dict()
-    data["extra"] = "not allowed"
-
-    with pytest.raises(DecisionEngineError, match="Unknown BlastRadius field"):
-        BlastRadius.from_dict(data)
-
-
-def test_blast_radius_from_dict_rejects_invalid_nested_shape():
-    data = _make_blast_radius().to_dict()
-    data["affected_systems"] = ["github", None]
-
-    with pytest.raises(DecisionEngineError, match="affected_systems"):
-        BlastRadius.from_dict(data)
-
-
-def test_blast_radius_estimated_users_none_serializes():
-    d = _make_blast_radius().to_dict()
-
-    assert d["estimated_users_affected"] is None
-    assert json.dumps(d)  # must be JSON-serializable
-
-
-def test_blast_radius_to_dict_is_json_serializable():
-    d = _make_blast_radius(estimated_users_affected=42).to_dict()
-
-    assert json.loads(json.dumps(d)) == d
 
 
 # ---------------------------------------------------------------------------
@@ -673,12 +487,12 @@ def test_invalid_risk_score_raises():
 
 
 def test_invalid_blast_radius_raises():
-    with pytest.raises(DecisionEngineError, match="BlastRadius"):
+    with pytest.raises(DecisionEngineError, match="SoftwareBlastRadius"):
         make_decision(
             _make_action(),
             _make_policy_result(),
             _make_risk_score(),
-            {"scope": "repository"},  # type: ignore[arg-type]
+            {"scope": "team"},  # type: ignore[arg-type]
         )
 
 
@@ -734,7 +548,7 @@ def test_triggered_rules_preserved_in_serialization():
 
 
 def test_blast_radius_preserved_in_decision_serialization():
-    br = _make_blast_radius(estimated_users_affected=250)
+    br = _make_blast_radius(affected_users=250)
     result = make_decision(
         _make_action(),
         _make_policy_result(),
@@ -744,8 +558,8 @@ def test_blast_radius_preserved_in_decision_serialization():
 
     d = result.to_dict()
 
-    assert d["blast_radius"]["estimated_users_affected"] == 250
-    assert d["blast_radius"]["scope"] == "repository"
+    assert d["blast_radius"]["affected_users"] == 250
+    assert d["blast_radius"]["scope"] == "team"
 
 
 def test_risk_scores_preserved_in_decision_serialization():
@@ -890,14 +704,14 @@ def test_policy_decision_field_preserved_in_result():
 
 def test_package_exports_decision_engine_symbols():
     from voscus.engine import (  # noqa: PLC0415
-        BlastRadius,
+        SoftwareBlastRadius,
         DecisionEngineError,
         DecisionResult,
         FinalDecision,
         make_decision,
     )
 
-    assert BlastRadius is not None
+    assert SoftwareBlastRadius is not None
     assert DecisionEngineError is not None
     assert DecisionResult is not None
     assert FinalDecision is not None
@@ -1048,3 +862,35 @@ def test_worst_case_operational_action_escalates_on_risk_alone():
     )
     assert result.decision == FinalDecision.ESCALATE
     assert result.risk_threshold_triggered == "high_risk"
+
+
+# ---------------------------------------------------------------------------
+# Section M — Canonical SoftwareBlastRadius in DecisionResult
+# ---------------------------------------------------------------------------
+
+
+def test_decision_result_stores_software_blast_radius():
+    result = make_decision(
+        _make_action(),
+        _make_policy_result(),
+        _make_risk_score(),
+        _make_blast_radius(),
+    )
+    assert isinstance(result.blast_radius, SoftwareBlastRadius)
+
+
+def test_decision_result_serializes_software_blast_radius_shape():
+    result = make_decision(
+        _make_action(),
+        _make_policy_result(),
+        _make_risk_score(),
+        _make_blast_radius(),
+    )
+    d = result.to_dict()["blast_radius"]
+    for key in (
+        "scope", "affected_systems", "affected_users", "is_reversible",
+        "recovery_difficulty", "recovery_time_minutes", "human_summary",
+    ):
+        assert key in d, f"canonical field {key!r} missing from serialized blast_radius"
+    assert "reversible" not in d          # legacy field name must not appear
+    assert "affected_resources" not in d  # legacy-only field must not appear

@@ -4,15 +4,33 @@
 
 Blast-radius estimation answers the question: *if this action executes, what is the potential impact?*
 
-Voscus Core provides two blast-radius models that serve different purposes:
+`SoftwareBlastRadius` in `blast_radius.py` is the canonical blast-radius model used end-to-end: in `DecisionResult`, `EvaluationResult`, the API response, the database, and the audit log.
 
-| Model | Location | Purpose |
-|---|---|---|
-| `BlastRadius` | `decision_engine.py` | Lightweight metadata attached to `DecisionResult`; consumed by the decision engine |
-| `SoftwareBlastRadius` | `blast_radius.py` | Rich deterministic impact estimate produced from connector payloads; a connector output |
+### End-to-end flow
 
-`SoftwareBlastRadius` is produced by `calculate_software_blast_radius()` and can be consumed
-downstream by the decision engine. It does not make decisions itself.
+```
+calculate_software_blast_radius()
+        ↓
+  SoftwareBlastRadius
+        ↓
+  DecisionResult.blast_radius
+        ↓
+  EvaluationResult.blast_radius
+        ↓
+  API response  ─── "blast_radius" key (9-field canonical shape)
+  DB / audit    ─── blast_radius_json column (9-field canonical shape)
+```
+
+### Scope → Escalation Urgency
+
+`SoftwareBlastRadius.scope` maps to an escalation urgency when the decision is persisted:
+
+| Scope | Escalation urgency |
+|---|---|
+| `local` | `low` |
+| `team` | `medium` |
+| `organization` | `high` |
+| `critical` | `critical` |
 
 ---
 

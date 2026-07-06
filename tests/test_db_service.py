@@ -573,3 +573,42 @@ def test_persist_evaluation_unknown_scope_warns_and_falls_back_to_high(svc, conn
 
     row = conn.execute("SELECT urgency FROM escalations").fetchone()
     assert row["urgency"] == "high"
+
+
+# ---------------------------------------------------------------------------
+# Section 14 — Canonical blast-radius persistence
+# ---------------------------------------------------------------------------
+
+
+def test_scope_to_urgency_uses_canonical_scope_values():
+    from voscus.db.service import _SCOPE_TO_URGENCY
+
+    assert _SCOPE_TO_URGENCY["local"] == "low"
+    assert _SCOPE_TO_URGENCY["team"] == "medium"
+    assert _SCOPE_TO_URGENCY["organization"] == "high"
+    assert _SCOPE_TO_URGENCY["critical"] == "critical"
+    assert set(_SCOPE_TO_URGENCY.keys()) == {"local", "team", "organization", "critical"}
+
+
+def test_record_decision_persists_canonical_blast_radius_shape(conn, svc):
+    """record_decision writes the canonical 9-field SoftwareBlastRadius shape.
+
+    Historical rows written before this change carry the legacy 5-field shape.
+    store.py does not deserialize blast_radius_json into a Python model — those
+    rows are read-only audit artifacts. This test confirms the current write
+    path stores the canonical shape.
+    """
+    action = make_action()
+    action_id = svc.log_action(action)
+    dr = _make_decision_result()
+
+    svc.log_decision(action_id, dr)
+
+    row = conn.execute("SELECT blast_radius_json FROM decisions").fetchone()
+    stored = json.loads(row["blast_radius_json"])
+
+    assert "is_reversible" in stored           # canonical field present
+    assert "affected_users" in stored          # canonical field present
+    assert "human_summary" in stored           # canonical field present
+    assert "reversible" not in stored          # legacy field name absent
+    assert "affected_resources" not in stored  # legacy-only field absent

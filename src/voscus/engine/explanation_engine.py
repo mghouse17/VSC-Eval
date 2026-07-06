@@ -12,7 +12,7 @@ from typing import Any
 
 from voscus.engine.action_schema import Action
 from voscus.engine.blast_radius import SoftwareBlastRadius
-from voscus.engine.decision_engine import BlastRadius, DecisionResult
+from voscus.engine.decision_engine import DecisionResult
 from voscus.engine.serialization import JsonSerializable
 from voscus.engine.types import FinalDecision
 from voscus.engine.validation import ensure_mapping, reject_unknown_keys, require_keys
@@ -210,26 +210,8 @@ class Explanation(JsonSerializable):
         )
 
 
-def _get_blast_radius_summary(blast_radius: SoftwareBlastRadius | BlastRadius) -> str:
-    """Extract a human-readable blast-radius summary.
-
-    SoftwareBlastRadius carries a pre-built human_summary; BlastRadius does not, so
-    we build one from its to_dict() fields.
-    """
-    if isinstance(blast_radius, SoftwareBlastRadius):
-        return blast_radius.human_summary
-
-    d = blast_radius.to_dict()
-    scope = d.get("scope", "unknown")
-    systems_list = d.get("affected_systems", [])
-    systems = ", ".join(systems_list) if systems_list else "unknown"
-    users = d.get("estimated_users_affected")
-    users_str = str(users) if users is not None else "unknown"
-    return (
-        f"Scope is {scope}. "
-        f"Affected systems: {systems}. "
-        f"Estimated affected users: {users_str}."
-    )
+def _get_blast_radius_summary(blast_radius: SoftwareBlastRadius) -> str:
+    return blast_radius.human_summary
 
 
 def _build_narrative(
@@ -282,15 +264,10 @@ def _build_relevance(triggered_rule: TriggeredRule | None) -> str:
 def build_explanation(
     action: Action,
     decision_result: DecisionResult,
-    blast_radius: SoftwareBlastRadius | BlastRadius,
+    blast_radius: SoftwareBlastRadius,
     triggered_rule: TriggeredRule | None = None,
 ) -> Explanation:
     """Build a deterministic Explanation from a finalized decision and its inputs.
-
-    blast_radius is accepted as a separate parameter (not read from decision_result.blast_radius)
-    because DecisionResult.blast_radius is typed as BlastRadius. Callers who ran
-    calculate_software_blast_radius() have a SoftwareBlastRadius with a richer human_summary —
-    accepting it separately lets them pass whichever model they have.
 
     Raises ExplanationError if any input is not of the expected type.
     """
@@ -303,9 +280,9 @@ def build_explanation(
             f"decision_result must be a DecisionResult instance, "
             f"got {type(decision_result).__name__!r}"
         )
-    if not isinstance(blast_radius, (SoftwareBlastRadius, BlastRadius)):
+    if not isinstance(blast_radius, SoftwareBlastRadius):
         raise ExplanationError(
-            f"blast_radius must be SoftwareBlastRadius or BlastRadius, "
+            f"blast_radius must be a SoftwareBlastRadius instance, "
             f"got {type(blast_radius).__name__!r}"
         )
 

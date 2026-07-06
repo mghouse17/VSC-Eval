@@ -16,7 +16,6 @@ from voscus.engine.orchestrator import (
     EvaluationContext,
     EvaluationError,
     EvaluationResult,
-    _to_legacy_blast_radius,
     evaluate_action,
 )
 from voscus.engine.policy_engine import PolicyEvaluationStats
@@ -115,8 +114,10 @@ def test_evaluation_result_to_dict_includes_all_sections():
 
     assert "decision" in d
     assert "triggered_rules" in d
-    assert "software_blast_radius" in d
+    assert "blast_radius" in d
+    assert "is_reversible" in d["blast_radius"]  # canonical SoftwareBlastRadius field
     assert "rich_explanation" in d
+    assert "software_blast_radius" not in d  # removed — canonical shape is under "blast_radius"
 
 
 def test_evaluation_result_blast_radius_reflects_action():
@@ -129,27 +130,9 @@ def test_evaluation_result_blast_radius_reflects_action():
     assert "auth" in result.blast_radius.affected_systems
 
 
-def test_legacy_blast_radius_adapter_preserves_decision_fields():
-    # TRUST BOUNDARY: was reading from payload["services"/"users_affected"/"is_reversible"]
-    obs = ConnectorObservation(
-        source="test",
-        services=["api", "worker"],
-        users_affected=10,
-        is_reversible=False,
-    )
-    action = make_action(
-        target_resource="repo:org/project",
-        reversibility={"is_reversible": False, "difficulty": "hard"},
-    )
-    result = evaluate_action(action=action, policy_set=make_policy_set(), observation=obs)
-
-    legacy = _to_legacy_blast_radius(action, result.blast_radius)
-
-    assert legacy.affected_systems == ["api", "worker"]
-    assert legacy.affected_resources == ["repo:org/project"]
-    assert legacy.scope == result.blast_radius.scope
-    assert legacy.reversible is False
-    assert legacy.estimated_users_affected == 10
+def test_orchestrator_returns_canonical_software_blast_radius():
+    result = evaluate_action(action=make_action_dict(), policy_set=make_policy_set())
+    assert isinstance(result.decision_result.blast_radius, SoftwareBlastRadius)
 
 
 def test_evaluate_action_rejects_invalid_observation_input():
@@ -161,22 +144,9 @@ def test_evaluate_action_rejects_invalid_observation_input():
         )
 
 
-def test_legacy_blast_radius_adapter_preserves_zero_users():
-    from voscus.engine.blast_radius import SoftwareBlastRadius
-
-    action = make_action(target_resource="repo:org/project")
-    sbr = SoftwareBlastRadius(
-        scope="local",
-        affected_systems=["github"],
-        affected_users=0,
-        is_reversible=True,
-        recovery_difficulty="trivial",
-        recovery_time_minutes=5,
-        human_summary="No users affected.",
-    )
-    legacy = _to_legacy_blast_radius(action, sbr)
-
-    assert legacy.estimated_users_affected == 0
+def test_decision_result_and_evaluation_result_share_blast_radius():
+    result = evaluate_action(action=make_action_dict(), policy_set=make_policy_set())
+    assert result.blast_radius is result.decision_result.blast_radius
 
 
 def test_evaluation_result_explanation_has_narrative():

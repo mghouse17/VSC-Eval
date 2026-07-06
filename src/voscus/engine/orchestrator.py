@@ -8,7 +8,7 @@ from typing import Any
 from voscus.engine.action_schema import Action, validate_action_dict
 from voscus.engine.blast_radius import SoftwareBlastRadius, calculate_software_blast_radius
 from voscus.engine.connector_observation import ConnectorObservation
-from voscus.engine.decision_engine import BlastRadius, DecisionResult, make_decision
+from voscus.engine.decision_engine import DecisionResult, make_decision
 from voscus.engine.explanation_engine import Explanation, build_explanation
 from voscus.engine.policy_engine import (
     PolicyDecision,
@@ -43,7 +43,6 @@ class EvaluationResult(JsonSerializable):
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible dictionary merging all three evaluation components."""
         result = self.decision_result.to_dict()
-        result["software_blast_radius"] = self.blast_radius.to_dict()
         result["rich_explanation"] = self.explanation.to_dict()
         return result
 
@@ -104,9 +103,7 @@ def evaluate_action(
         observation=observation,
     )
 
-    legacy_blast = _to_legacy_blast_radius(normalized_action, sbr)
-
-    decision_result = make_decision(normalized_action, policy_result, risk_score, legacy_blast)
+    decision_result = make_decision(normalized_action, policy_result, risk_score, sbr)
     explanation = build_explanation(normalized_action, decision_result, sbr)
 
     return EvaluationResult(
@@ -116,12 +113,3 @@ def evaluate_action(
     )
 
 
-def _to_legacy_blast_radius(action: Action, blast_radius: SoftwareBlastRadius) -> BlastRadius:
-    """Adapt SoftwareBlastRadius to the legacy DecisionEngine BlastRadius input."""
-    return BlastRadius(
-        affected_systems=blast_radius.affected_systems,
-        affected_resources=[action.target_resource],
-        scope=blast_radius.scope,
-        reversible=blast_radius.is_reversible,
-        estimated_users_affected=blast_radius.affected_users,
-    )

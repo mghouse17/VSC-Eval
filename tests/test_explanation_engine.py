@@ -8,7 +8,7 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from tests.factories import make_action, make_blast_radius, make_risk_score
-from voscus.engine.decision_engine import BlastRadius, DecisionResult
+from voscus.engine.decision_engine import DecisionResult
 from voscus.engine.explanation_engine import (
     EXPLANATION_VERSION,
     Explanation,
@@ -414,35 +414,6 @@ def test_blast_radius_summary_uses_software_blast_radius_human_summary():
     dr = _make_decision_result()
     exp = build_explanation(action, dr, sbr)
     assert exp.blast_radius_summary == "Custom summary text from SoftwareBlastRadius."
-
-
-def test_blast_radius_summary_fallback_for_blast_radius():
-    br = BlastRadius(
-        affected_systems=["auth", "payments"],
-        affected_resources=["repo:org/project"],
-        scope="repository",
-        reversible=True,
-        estimated_users_affected=50,
-    )
-    action = make_action()
-    dr = _make_decision_result()
-    exp = build_explanation(action, dr, br)
-    assert "repository" in exp.blast_radius_summary
-    assert "auth" in exp.blast_radius_summary
-
-
-def test_blast_radius_summary_fallback_none_users():
-    br = BlastRadius(
-        affected_systems=["svc"],
-        affected_resources=["res"],
-        scope="team",
-        reversible=True,
-        estimated_users_affected=None,
-    )
-    action = make_action()
-    dr = _make_decision_result()
-    exp = build_explanation(action, dr, br)
-    assert "unknown" in exp.blast_radius_summary
 
 
 # ---------------------------------------------------------------------------

@@ -117,3 +117,26 @@ def test_policy_reload_event_is_included_in_hash_chain():
     result = verify_audit_chain(conn)
     assert result.valid is True
     assert result.checked_count >= 1
+
+
+# ---------------------------------------------------------------------------
+# Response sanitization
+# ---------------------------------------------------------------------------
+
+
+def test_admin_reload_failure_does_not_leak_policy_path():
+    client, _ = _setup()
+    fake_path = r"C:\secret\internal\policy.yaml"
+    with patch(
+        "voscus.policy_provider.load_policy_file",
+        side_effect=PolicyValidationError(f"Cannot read policy file: {fake_path}"),
+    ):
+        response = client.post("/admin/reload-policy", headers=_admin_headers())
+    assert response.status_code == 422
+    body = response.get_json()
+    assert body["error"]["code"] == "reload_failed"
+    response_text = response.get_data(as_text=True)
+    assert fake_path not in response_text
+    assert r"C:\secret" not in response_text
+    assert "policy.yaml" not in response_text
+    assert "Policy reload failed" in body["error"]["message"]

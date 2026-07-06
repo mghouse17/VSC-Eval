@@ -65,6 +65,11 @@ PII_COLUMN_MODES = frozenset({"contains_any", "contains_all"})
 # When exceeded, the scan conservatively returns True (assume match) to prevent bypassing blocks.
 MAX_PAYLOAD_SCAN_NODES = 10_000
 
+# Maximum characters per string value scanned by payload_contains_regex.
+# Prevents a single oversized string from causing excessive regex work.
+# Strings exceeding this limit are treated as matched (fail closed).
+MAX_PAYLOAD_SCAN_STRING_LENGTH = 10_000
+
 # Detects groups containing a quantifier that are themselves quantified — the classic
 # ReDoS structure (e.g., (a+)+, ([a-z]*)+, (a*)*). Not exhaustive; full protection
 # requires a safe-regex engine (RE2/timeout) in a later phase.
@@ -552,6 +557,10 @@ def _scan_payload_for_regex(  # pylint: disable=too-many-return-statements,too-m
             stats.payload_scan_stop_reason = "depth_limit"
         return True  # Fail closed: scan truncated, treat as matched
     if isinstance(value, str):
+        if len(value) > MAX_PAYLOAD_SCAN_STRING_LENGTH:
+            if stats is not None and stats.payload_scan_stop_reason is None:
+                stats.payload_scan_stop_reason = "string_length"
+            return True  # Fail closed
         return _apply_regex(pattern, value)
     if isinstance(value, (dict, MappingProxyType)):
         for v in value.values():

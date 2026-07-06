@@ -11,7 +11,7 @@ from voscus.engine.action_schema import (
     ActionPermissions,
     ActionReversibility,
 )
-from voscus.engine.decision_engine import BlastRadius
+from voscus.engine.blast_radius import SoftwareBlastRadius
 from voscus.engine.policy_engine import PolicyRule, PolicySet
 from voscus.engine.risk_score import DEFAULT_RISK_WEIGHTS, RiskScore
 
@@ -84,15 +84,18 @@ def make_risk_score_dict(level: float = 0.1) -> dict:
     return make_risk_score(level).to_dict()
 
 
-def make_blast_radius(**overrides) -> BlastRadius:
+def make_blast_radius(**overrides) -> SoftwareBlastRadius:
     defaults = {
         "affected_systems": ["github"],
-        "affected_resources": ["repo:org/project"],
-        "scope": "repository",
-        "reversible": True,
+        "scope": "team",
+        "affected_users": 0,
+        "is_reversible": True,
+        "recovery_difficulty": "easy",
+        "recovery_time_minutes": 30,
+        "human_summary": "Test blast radius affecting 1 system(s): github. Scope is team.",
     }
     defaults.update(overrides)
-    return BlastRadius(**defaults)
+    return SoftwareBlastRadius(**defaults)
 
 
 def make_blast_radius_dict(**overrides) -> dict:

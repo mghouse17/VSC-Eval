@@ -133,6 +133,9 @@ def create_decision():  # pylint: disable=too-many-return-statements
             policy_set=policy_set,
             context=EvaluationContext(policy_stats=policy_stats),
         )
+    # ActionValidationError and BlastRadiusError produce structured field-validation
+    # messages that are safe for client exposure. If these types ever acquire rich
+    # messages containing internal state, sanitize str(exc) here.
     except (ActionValidationError, BlastRadiusError) as exc:
         return _make_rid_error(400, "invalid_action", str(exc), request_id)
     except (RiskEngineError, PolicyValidationError, DecisionEngineError, EvaluationError):

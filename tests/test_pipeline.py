@@ -178,8 +178,9 @@ def test_full_chain_evaluation_result_dict_has_all_sections():
 
     assert "decision" in d
     assert "triggered_rules" in d
-    assert "software_blast_radius" in d
+    assert "blast_radius" in d
     assert "rich_explanation" in d
-    assert isinstance(d["software_blast_radius"], dict)
+    assert isinstance(d["blast_radius"], dict)
+    assert "is_reversible" in d["blast_radius"]   # canonical SoftwareBlastRadius field
     assert isinstance(d["rich_explanation"], dict)
     assert "narrative" in d["rich_explanation"]

@@ -52,7 +52,6 @@ from voscus.engine.risk_score import (
     RiskWeights,
 )
 from voscus.engine.decision_engine import (
-    BlastRadius,
     DecisionEngineError,
     DecisionResult,
     make_decision,
@@ -105,7 +104,6 @@ __all__ = [
     "ActionType",
     "ActionValidationError",
     "BLAST_RADIUS_VERSION",
-    "BlastRadius",
     "BlastRadiusError",
     "DecisionEngineError",
     "EXPLANATION_VERSION",

@@ -32,9 +32,9 @@ def reload_policy():
     old_snapshot = provider.snapshot()
     try:
         policy_set = provider.reload()
-    except PolicyValidationError as exc:
-        _log.warning("voscus.admin.reload_failed path=%s error=%s", provider.path, exc)
-        return error_response(422, "reload_failed", str(exc))
+    except PolicyValidationError:
+        _log.warning("voscus.admin.reload_failed", exc_info=True)
+        return error_response(422, "reload_failed", "Policy reload failed validation")
 
     svc = current_app.config.get("VOSCUS_DB_SERVICE")
     if svc is not None:

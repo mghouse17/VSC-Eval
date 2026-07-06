@@ -554,6 +554,15 @@ def test_default_policy_has_at_least_two_rules_per_level():
 # ── payload_contains_regex unit tests ────────────────────────────────────────
 
 
+def test_payload_scan_string_length_cap_fails_closed_and_records_stop_reason():
+    from voscus.engine.policy_engine import MAX_PAYLOAD_SCAN_STRING_LENGTH
+    oversized = "x" * (MAX_PAYLOAD_SCAN_STRING_LENGTH + 1)
+    stats = PolicyEvaluationStats()
+    result = _eval_payload_contains_regex({"field": oversized}, re.compile("secret"), stats)
+    assert result is True               # fail closed
+    assert stats.payload_scan_stop_reason == "string_length"
+
+
 def test_payload_contains_regex_node_limit_fails_closed():
     payload = {f"k{i}": "safe" for i in range(10_001)}
     stats = PolicyEvaluationStats()

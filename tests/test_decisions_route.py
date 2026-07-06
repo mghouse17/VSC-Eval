@@ -50,13 +50,15 @@ def test_decisions_endpoint_returns_decision_for_valid_request():
     assert body["triggered_rules"] == ["block-github-main-force-push"]
 
 
-def test_decisions_endpoint_returns_software_blast_radius():
+def test_decisions_endpoint_returns_canonical_blast_radius():
     response = _client().post("/decisions", json=_valid_payload(), headers=_headers())
 
     assert response.status_code == 200
     body = response.get_json()
-    assert "software_blast_radius" in body
-    assert isinstance(body["software_blast_radius"]["affected_systems"], list)
+    assert "blast_radius" in body
+    assert isinstance(body["blast_radius"]["affected_systems"], list)
+    assert "is_reversible" in body["blast_radius"]      # canonical SoftwareBlastRadius field
+    assert "software_blast_radius" not in body          # removed — shape is under "blast_radius"
 
 
 def test_decisions_endpoint_returns_rich_explanation():
@@ -261,3 +263,20 @@ def test_decisions_route_response_includes_policy_version():
     assert "policy_version" in body
     assert isinstance(body["policy_version"], str)
     assert body["policy_version"] != ""
+
+
+# ---------------------------------------------------------------------------
+# Response sanitization
+# ---------------------------------------------------------------------------
+
+
+def test_invalid_action_response_does_not_leak_raw_exception_text():
+    payload = {"action": {**make_action_dict(agent_id="test-agent"), "payload": []}}
+    response = _client().post("/decisions", json=payload, headers=_headers())
+    assert response.status_code == 400
+    body = response.get_json()
+    assert body["error"]["code"] == "invalid_action"
+    response_text = response.get_data(as_text=True)
+    for forbidden in ("Traceback", "KeyError", "at 0x", "__init__"):
+        assert forbidden not in response_text, f"{forbidden!r} found in response"
+    assert body["error"]["message"]
