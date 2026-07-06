@@ -422,7 +422,7 @@ def test_high_risk_score_require_approval():
     )
 
     assert result.decision == FinalDecision.ESCALATE
-    assert result.risk_threshold_triggered == "gt_0.85"
+    assert result.risk_threshold_triggered == "high_risk"
     assert "0.900" in result.explanation
 
 
@@ -512,7 +512,7 @@ def test_warn_plus_medium_risk_is_warn():
     )
 
     assert result.decision == FinalDecision.WARN
-    assert result.risk_threshold_triggered == "gt_0.50"
+    assert result.risk_threshold_triggered == "medium_risk"
 
 
 def test_warn_plus_high_risk_is_require_approval():
@@ -524,7 +524,7 @@ def test_warn_plus_high_risk_is_require_approval():
     )
 
     assert result.decision == FinalDecision.ESCALATE
-    assert result.risk_threshold_triggered == "gt_0.85"
+    assert result.risk_threshold_triggered == "high_risk"
 
 
 def test_allow_policy_plus_medium_risk_is_warn():
@@ -536,7 +536,7 @@ def test_allow_policy_plus_medium_risk_is_warn():
     )
 
     assert result.decision == FinalDecision.WARN
-    assert result.risk_threshold_triggered == "gt_0.50"
+    assert result.risk_threshold_triggered == "medium_risk"
 
 
 # ---------------------------------------------------------------------------
@@ -544,12 +544,12 @@ def test_allow_policy_plus_medium_risk_is_warn():
 # ---------------------------------------------------------------------------
 
 
-def test_risk_exactly_0_85_does_not_trigger_approval():
-    # overall_risk == 0.85 is NOT > 0.85, so falls to WARN.
-    # Use weights=(1.0, 0, 0, 0) so overall_risk = 0.85 * 1.0 exactly (no FP accumulation).
+def test_risk_at_escalation_threshold_does_not_escalate():
+    # overall_risk == 0.79 is NOT > 0.79, so falls to WARN (medium_risk).
+    # Use weights=(1.0, 0, 0, 0) so overall_risk = 0.79 * 1.0 exactly (no FP accumulation).
     exact_weights = RiskWeights(security=1.0, operational=0.0, compliance=0.0, financial=0.0)
     exact_score = RiskScore(
-        security_risk=0.85,
+        security_risk=0.79,
         operational_risk=0.0,
         compliance_risk=0.0,
         financial_risk=0.0,
@@ -563,10 +563,10 @@ def test_risk_exactly_0_85_does_not_trigger_approval():
     )
 
     assert result.decision == FinalDecision.WARN
-    assert result.risk_threshold_triggered == "gt_0.50"
+    assert result.risk_threshold_triggered == "medium_risk"
 
 
-def test_risk_above_0_85_triggers_approval():
+def test_risk_above_escalation_threshold_triggers_escalate():
     result = make_decision(
         _make_action(),
         _make_policy_result(PolicyDecision.ALLOW),
@@ -574,8 +574,8 @@ def test_risk_above_0_85_triggers_approval():
         _make_blast_radius(),
     )
 
-    assert result.decision == FinalDecision.REQUIRE_APPROVAL
-    assert result.risk_threshold_triggered == "gt_0.85"
+    assert result.decision == FinalDecision.ESCALATE
+    assert result.risk_threshold_triggered == "high_risk"
 
 
 def test_risk_exactly_0_50_does_not_warn():
@@ -600,7 +600,7 @@ def test_risk_above_0_50_warns():
     )
 
     assert result.decision == FinalDecision.WARN
-    assert result.risk_threshold_triggered == "gt_0.50"
+    assert result.risk_threshold_triggered == "medium_risk"
 
 
 # ---------------------------------------------------------------------------
@@ -806,7 +806,7 @@ def test_explanation_require_approval_risk_shows_three_decimal_score():
         _make_blast_radius(),
     )
 
-    assert result.explanation == "Requires approval because overall risk 0.900 exceeds 0.85"
+    assert result.explanation == "Requires approval because overall risk 0.900 exceeds 0.79"
 
 
 def test_explanation_warn_risk_shows_three_decimal_score():
@@ -844,7 +844,7 @@ def test_explanation_allow_is_generic():
     )
 
 
-def test_risk_threshold_triggered_is_gt_085_for_high_risk():
+def test_risk_threshold_triggered_is_high_risk():
     result = make_decision(
         _make_action(),
         _make_policy_result(),
@@ -852,10 +852,10 @@ def test_risk_threshold_triggered_is_gt_085_for_high_risk():
         _make_blast_radius(),
     )
 
-    assert result.risk_threshold_triggered == "gt_0.85"
+    assert result.risk_threshold_triggered == "high_risk"
 
 
-def test_risk_threshold_triggered_is_gt_050_for_medium_risk():
+def test_risk_threshold_triggered_is_medium_risk():
     result = make_decision(
         _make_action(),
         _make_policy_result(),
@@ -863,7 +863,7 @@ def test_risk_threshold_triggered_is_gt_050_for_medium_risk():
         _make_blast_radius(),
     )
 
-    assert result.risk_threshold_triggered == "gt_0.50"
+    assert result.risk_threshold_triggered == "medium_risk"
 
 
 def test_risk_threshold_triggered_none_for_policy_block():
@@ -1020,3 +1020,31 @@ def test_engine_floor_adds_reason_to_decision_result():
     )
     assert any("permission_grant" in r for r in result.reasons)
     assert any("engine invariant" in r for r in result.reasons)
+
+
+# ---------------------------------------------------------------------------
+# Section L — Worst-case operational risk escalation (M3/M4)
+# ---------------------------------------------------------------------------
+
+
+def test_worst_case_operational_action_escalates_on_risk_alone():
+    """Max operational risk (1.0) × weight (0.80) = 0.80 > threshold 0.79 → ESCALATE."""
+    from voscus.engine.risk_engine import RISK_ENGINE_WEIGHTS
+
+    # code_write is not in _ACTION_TYPE_ESCALATE_FLOOR, so only the risk threshold drives ESCALATE.
+    action = _make_action_of_type("code_write", "production")
+    risk = RiskScore(
+        security_risk=0.0,
+        operational_risk=1.0,
+        compliance_risk=0.0,
+        financial_risk=0.0,
+        weights=RISK_ENGINE_WEIGHTS,
+    )
+    result = make_decision(
+        action,
+        _make_policy_result(PolicyDecision.ALLOW),
+        risk,
+        _make_blast_radius(),
+    )
+    assert result.decision == FinalDecision.ESCALATE
+    assert result.risk_threshold_triggered == "high_risk"

@@ -351,7 +351,7 @@ def test_narrative_golden_no_rule_warn():
         decision=FinalDecision.WARN,
         triggered_rules=[],
         policy_decision=PolicyDecision.ALLOW,
-        risk_threshold_triggered="gt_0.50",
+        risk_threshold_triggered="medium_risk",
     )
     exp = build_explanation(action, dr, _make_sbr())
     assert exp.triggered_rule is None

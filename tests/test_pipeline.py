@@ -78,7 +78,7 @@ def test_pipeline_require_approval_via_high_risk():
 
     assert result.decision == FinalDecision.ESCALATE
     assert result.triggered_rules == ()
-    assert result.risk_threshold_triggered == "gt_0.85"
+    assert result.risk_threshold_triggered == "high_risk"
 
 
 def test_pipeline_warn_via_banking_data_access():

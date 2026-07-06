@@ -353,3 +353,41 @@ def test_calculate_risk_score_bool_users_affected_raises():
 def test_calculate_risk_score_non_bool_policy_violation_raises():
     with pytest.raises(RiskEngineError, match="policy_violation must be a bool"):
         calculate_risk_score(_make_action(), policy_violation=1)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# Section F — Weight constants and threshold calibration (M3/M4)
+# ---------------------------------------------------------------------------
+
+
+def test_live_risk_weights_match_documented_table():
+    """Pin RISK_ENGINE_WEIGHTS to the documented operative values."""
+    assert RISK_ENGINE_WEIGHTS.security == pytest.approx(0.15)
+    assert RISK_ENGINE_WEIGHTS.operational == pytest.approx(0.80)
+    assert RISK_ENGINE_WEIGHTS.compliance == pytest.approx(0.05)
+    assert RISK_ENGINE_WEIGHTS.financial == pytest.approx(0.00)
+
+
+def test_financial_risk_weight_is_zero_for_phase0():
+    """Financial risk must remain zero-weighted in Phase 0."""
+    assert RISK_ENGINE_WEIGHTS.financial == 0.00
+
+
+def test_operational_only_max_crosses_escalation_threshold():
+    """operational_risk=1.0 × weight=0.80 = 0.80, which must exceed the 0.79 ESCALATE threshold."""
+    score = RiskScore(
+        security_risk=0.0,
+        operational_risk=1.0,
+        compliance_risk=0.0,
+        financial_risk=0.0,
+        weights=RISK_ENGINE_WEIGHTS,
+    )
+    assert score.overall_risk > 0.79
+
+
+def test_default_risk_weights_are_not_live_weights():
+    """DEFAULT_RISK_WEIGHTS is a test utility — it must differ from the operative engine weights."""
+    from voscus.engine.risk_score import DEFAULT_RISK_WEIGHTS
+
+    assert DEFAULT_RISK_WEIGHTS != RISK_ENGINE_WEIGHTS
+    assert DEFAULT_RISK_WEIGHTS.operational != RISK_ENGINE_WEIGHTS.operational

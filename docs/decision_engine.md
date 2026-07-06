@@ -20,15 +20,16 @@ The engine applies rules in strict priority order. The first matching condition 
 |---|---|---|---|
 | 1 | Policy decision is `BLOCK` | `BLOCK` | `None` |
 | 2 | Policy decision is `ESCALATE` | `ESCALATE` | `None` |
-| 3 | `overall_risk > 0.85` | `ESCALATE` | `"gt_0.85"` |
-| 4 | `overall_risk > 0.50` | `WARN` | `"gt_0.50"` |
+| 3 | `overall_risk > 0.79` | `ESCALATE` | `"high_risk"` |
+| 4 | `overall_risk > 0.50` | `WARN` | `"medium_risk"` |
 | 5 | Policy decision is `WARN` | `WARN` | `None` |
 | 6 | Otherwise | `ALLOW` | `None` |
 
 Key invariants:
 - A policy `BLOCK` or `ESCALATE` always takes priority over risk score, regardless of how low or high the score is.
-- `overall_risk == 0.85` is **not** `> 0.85` — it falls through to the WARN branch.
+- `overall_risk == 0.79` is **not** `> 0.79` — it falls through to the WARN branch.
 - `overall_risk == 0.50` is **not** `> 0.50` — it falls through to ALLOW (unless policy is WARN).
+- With `RISK_ENGINE_WEIGHTS.operational = 0.80`, the worst-case operational-only score (`operational_risk=1.0`) gives `overall_risk=0.80 > 0.79`, which escalates on risk alone.
 
 ---
 
@@ -105,7 +106,7 @@ class DecisionResult:
     blast_radius: BlastRadius           # input blast radius (reference)
     explanation: str                    # human-readable explanation
     policy_decision: PolicyDecision     # raw policy verdict (input)
-    risk_threshold_triggered: str | None  # None, "gt_0.85", or "gt_0.50"
+    risk_threshold_triggered: str | None  # None, "high_risk", or "medium_risk"
     policy_version: str                 # version string from the evaluated policy
 ```
 
@@ -118,7 +119,7 @@ class DecisionResult:
 - `blast_radius` is a `BlastRadius` instance
 - `explanation` is a non-empty `str`
 - `policy_decision` is a `PolicyDecision` instance
-- `risk_threshold_triggered` is one of `{None, "gt_0.85", "gt_0.50"}`
+- `risk_threshold_triggered` is one of `{None, "high_risk", "medium_risk"}`
 - `policy_version` is a non-empty `str`
 
 ### Serialization
@@ -219,7 +220,7 @@ print(result.to_json())         # full JSON
 |---|---|---|
 | `BlastRadius.reversible` | `True` or `False` only | `DecisionEngineError` |
 | `BlastRadius.estimated_users_affected` | `int >= 0` or `None`; `bool` rejected | `DecisionEngineError` |
-| `DecisionResult.risk_threshold_triggered` | `None`, `"gt_0.85"`, `"gt_0.50"` | `DecisionEngineError` |
+| `DecisionResult.risk_threshold_triggered` | `None`, `"high_risk"`, `"medium_risk"` | `DecisionEngineError` |
 | `make_decision` arguments | All four must be correct types | `DecisionEngineError` |
 | `overall_risk` thresholds | Strictly greater than (`>`), not `>=` | — |
 

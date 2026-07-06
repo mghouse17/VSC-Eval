@@ -22,9 +22,9 @@ from voscus.engine.validation import (
     validate_non_negative_int,
 )
 
-_RISK_THRESHOLD_HIGH: float = 0.85
+_RISK_THRESHOLD_HIGH: float = 0.79
 _RISK_THRESHOLD_MEDIUM: float = 0.50
-_VALID_RISK_THRESHOLDS: frozenset[str | None] = frozenset({None, "gt_0.85", "gt_0.50"})
+_VALID_RISK_THRESHOLDS: frozenset[str | None] = frozenset({None, "high_risk", "medium_risk"})
 _ACTION_TYPE_ESCALATE_FLOOR: frozenset[str] = frozenset({"permission_grant", "data_mutate"})
 _BLAST_RADIUS_FIELDS = frozenset(
     {"affected_systems", "affected_resources", "scope", "reversible", "estimated_users_affected"}
@@ -149,7 +149,7 @@ class DecisionResult(JsonSerializable):
             )
         if self.risk_threshold_triggered not in _VALID_RISK_THRESHOLDS:
             raise DecisionEngineError(
-                f"DecisionResult.risk_threshold_triggered must be None, 'gt_0.85', or 'gt_0.50', "
+                f"DecisionResult.risk_threshold_triggered must be None, 'high_risk', or 'medium_risk', "
                 f"got {self.risk_threshold_triggered!r}"
             )
         object.__setattr__(self, "triggered_rules", tuple(self.triggered_rules))
@@ -185,14 +185,18 @@ def _build_explanation(
     if final == FinalDecision.BLOCK:
         return f"Blocked by policy: {ids}"
     if final == FinalDecision.ESCALATE:
-        if threshold == "gt_0.85":
+        if threshold == "high_risk":
             return (
-                f"Requires approval because overall risk {overall_risk:.3f} exceeds 0.85"
+                f"Requires approval because overall risk {overall_risk:.3f} "
+                f"exceeds {_RISK_THRESHOLD_HIGH:.2f}"
             )
         return f"Requires approval due to policy: {ids}"
     if final == FinalDecision.WARN:
-        if threshold == "gt_0.50":
-            return f"Warning because overall risk {overall_risk:.3f} exceeds 0.50"
+        if threshold == "medium_risk":
+            return (
+                f"Warning because overall risk {overall_risk:.3f} "
+                f"exceeds {_RISK_THRESHOLD_MEDIUM:.2f}"
+            )
         return f"Warning due to policy: {ids}"
     return "Allowed because no blocking policy matched and overall risk is within threshold"
 
@@ -272,10 +276,10 @@ def make_decision(
         threshold = None
     elif overall_risk > _RISK_THRESHOLD_HIGH:
         final = FinalDecision.ESCALATE
-        threshold = "gt_0.85"
+        threshold = "high_risk"
     elif overall_risk > _RISK_THRESHOLD_MEDIUM:
         final = FinalDecision.WARN
-        threshold = "gt_0.50"
+        threshold = "medium_risk"
     else:
         is_policy_warn = policy_decision == PolicyDecision.WARN
         final = FinalDecision.WARN if is_policy_warn else FinalDecision.ALLOW
