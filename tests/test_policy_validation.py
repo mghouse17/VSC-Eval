@@ -525,3 +525,47 @@ def test_regex_fails_exact_passes_no_match():
     result = evaluate_policy(action, policy)
 
     assert result.decision == PolicyDecision.ALLOW
+
+
+# ---------------------------------------------------------------------------
+# DSL reconciliation — schema_version and unsupported condition keys
+# ---------------------------------------------------------------------------
+
+
+def test_policy_format_schema_version_is_0_2_0():
+    """The engine accepts schema_version "0.2.0" — verify this matches the constant."""
+    from voscus.engine.action_schema import SCHEMA_VERSION
+    assert SCHEMA_VERSION == "0.2.0"
+    policy = load_policy_yaml(_make_policy_yaml())
+    assert policy.schema_version == "0.2.0"
+
+
+def test_environment_is_not_a_supported_direct_condition_key():
+    """`environment` is not in SUPPORTED_DIRECT_CONDITION_FIELDS; use `execution_scope`."""
+    from voscus.engine.policy_engine import SUPPORTED_DIRECT_CONDITION_FIELDS
+    assert "environment" not in SUPPORTED_DIRECT_CONDITION_FIELDS
+    yaml = _make_policy_yaml("""
+hard_blocks:
+  - id: env-test
+    conditions:
+      environment: production
+    reason: test
+""")
+    with pytest.raises(PolicyValidationError, match="unsupported condition"):
+        load_policy_yaml(yaml)
+
+
+def test_payload_contains_secret_is_not_a_supported_condition_key():
+    """`payload_contains_secret` is not supported; use `payload_contains_regex` instead."""
+    from voscus.engine.policy_engine import SPECIALIZED_CONDITION_KEYS
+    assert "payload_contains_secret" not in SPECIALIZED_CONDITION_KEYS
+    assert "payload_contains_regex" in SPECIALIZED_CONDITION_KEYS
+    yaml = _make_policy_yaml("""
+hard_blocks:
+  - id: secret-test
+    conditions:
+      payload_contains_secret: true
+    reason: test
+""")
+    with pytest.raises(PolicyValidationError, match="unsupported condition"):
+        load_policy_yaml(yaml)

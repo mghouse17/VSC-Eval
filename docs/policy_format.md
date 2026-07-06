@@ -29,7 +29,7 @@ If multiple rules at the same level match, all of them are included in the resul
 ## YAML Structure
 
 ```yaml
-schema_version: "1.0"        # Grammar version of this policy format. Required.
+schema_version: "0.2.0"       # Grammar version of this policy format. Required.
 policy_version: "2026.05.20"  # Content version of this specific policy. Required.
 name: "default-policy"        # Human-readable policy name. Required.
 source: "voscus-default"      # Provenance: who/what produced this policy. Required.
@@ -74,6 +74,20 @@ warn:
 | `warn` | list | Zero or more warning rules |
 
 Absent level keys and `null`-valued level keys are both treated as empty rule lists.
+
+---
+
+## Version Concepts
+
+Three distinct version strings appear in Voscus:
+
+| Field | Where | Meaning |
+|---|---|---|
+| `schema_version` | Policy YAML top-level | Policy file grammar version. Currently `"0.2.0"`. The engine rejects any other value. |
+| `policy_version` | Policy YAML top-level | Operator-defined policy bundle version. Free-form string (e.g. `"2026.07.06"`). Stored in the `decisions` table for auditability. |
+| `audit_schema_version` | `metadata_json` inside audit log entries | Audit log entry metadata format version. Currently `"1.0"`. Consumers should check this before parsing shape-sensitive fields. |
+
+---
 
 ### Required rule fields
 

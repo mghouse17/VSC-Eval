@@ -25,6 +25,7 @@ from voscus.engine.validation import (
 _RISK_THRESHOLD_HIGH: float = 0.85
 _RISK_THRESHOLD_MEDIUM: float = 0.50
 _VALID_RISK_THRESHOLDS: frozenset[str | None] = frozenset({None, "gt_0.85", "gt_0.50"})
+_ACTION_TYPE_ESCALATE_FLOOR: frozenset[str] = frozenset({"permission_grant", "data_mutate"})
 _BLAST_RADIUS_FIELDS = frozenset(
     {"affected_systems", "affected_resources", "scope", "reversible", "estimated_users_affected"}
 )
@@ -196,6 +197,32 @@ def _build_explanation(
     return "Allowed because no blocking policy matched and overall risk is within threshold"
 
 
+def _apply_action_type_floor(
+    action: Action,
+    final: FinalDecision,
+    threshold: str | None,
+) -> tuple[FinalDecision, str | None, str | None]:
+    floor_reason: str | None = None
+
+    if action.action_type in _ACTION_TYPE_ESCALATE_FLOOR:
+        if final in (FinalDecision.ALLOW, FinalDecision.WARN):
+            final = FinalDecision.ESCALATE
+            threshold = None
+            floor_reason = f"engine invariant: {action.action_type} requires minimum ESCALATE"
+
+    if (
+        action.action_type == "data_mutate"
+        and action.execution_scope == "production"
+        and not action.reversibility.is_reversible
+        and final != FinalDecision.BLOCK
+    ):
+        final = FinalDecision.BLOCK
+        threshold = None
+        floor_reason = "engine invariant: irreversible production data_mutate requires BLOCK"
+
+    return final, threshold, floor_reason
+
+
 def make_decision(
     action: Action,
     policy_result: PolicyEvaluationResult,
@@ -254,7 +281,10 @@ def make_decision(
         final = FinalDecision.WARN if is_policy_warn else FinalDecision.ALLOW
         threshold = None
 
+    final, threshold, floor_reason = _apply_action_type_floor(action, final, threshold)
     explanation = _build_explanation(final, triggered_rules, overall_risk, threshold)
+    floor_reasons: tuple[str, ...] = (floor_reason,) if floor_reason is not None else ()
+    all_reasons = tuple(policy_result.reasons) + floor_reasons
 
     return DecisionResult(
         decision=final,
@@ -266,5 +296,5 @@ def make_decision(
         risk_threshold_triggered=threshold,
         policy_version=policy_result.policy_version,
         payload_scan_stop_reason=policy_result.payload_scan_stop_reason,
-        reasons=policy_result.reasons,
+        reasons=all_reasons,
     )

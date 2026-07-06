@@ -93,6 +93,31 @@ def _make_blast_radius(**overrides) -> BlastRadius:
     return BlastRadius(**defaults)
 
 
+def _make_action_of_type(
+    action_type: str,
+    execution_scope: str = "repository",
+    *,
+    is_reversible: bool = True,
+) -> Action:
+    return Action(
+        agent_id="test-agent",
+        action_type=action_type,
+        execution_scope=execution_scope,
+        target_system="test-system",
+        target_resource="test-resource",
+        context=ActionContext(goal="Test action", plan=None, environment="staging"),
+        permissions=ActionPermissions(
+            roles=["engineer"], can_override=False, requires_approval=False
+        ),
+        reversibility=ActionReversibility(
+            is_reversible=is_reversible,
+            difficulty="irreversible" if not is_reversible else "easy",
+            time_estimate=None,
+        ),
+        payload={},
+    )
+
+
 # ---------------------------------------------------------------------------
 # Section A — BlastRadius construction and validation
 # ---------------------------------------------------------------------------
@@ -917,3 +942,81 @@ def test_require_approval_never_appears_in_public_serialization():
     )
     serialized = json.dumps(result.to_dict())
     assert "REQUIRE_APPROVAL" not in serialized
+
+
+# ---------------------------------------------------------------------------
+# Section K — Action type engine-level invariants (#12/#13)
+# ---------------------------------------------------------------------------
+
+
+def test_permission_grant_minimum_escalate():
+    """permission_grant cannot silently ALLOW even without a matching policy rule."""
+    action = _make_action_of_type("permission_grant", "local")
+    result = make_decision(
+        action,
+        _make_policy_result(PolicyDecision.ALLOW),
+        _make_risk_score(0.1),
+        _make_blast_radius(),
+    )
+    assert result.decision == FinalDecision.ESCALATE
+
+
+def test_data_mutate_minimum_escalate():
+    """data_mutate cannot silently ALLOW even without a matching policy rule."""
+    action = _make_action_of_type("data_mutate", "tenant")
+    result = make_decision(
+        action,
+        _make_policy_result(PolicyDecision.ALLOW),
+        _make_risk_score(0.1),
+        _make_blast_radius(),
+    )
+    assert result.decision == FinalDecision.ESCALATE
+
+
+def test_irreversible_production_data_mutate_blocks():
+    """Irreversible production data_mutate is hard-blocked by the engine floor."""
+    action = _make_action_of_type("data_mutate", "production", is_reversible=False)
+    result = make_decision(
+        action,
+        _make_policy_result(PolicyDecision.ALLOW),
+        _make_risk_score(0.1),
+        _make_blast_radius(),
+    )
+    assert result.decision == FinalDecision.BLOCK
+
+
+def test_reversible_production_data_mutate_escalates_not_blocks():
+    """Reversible production data_mutate gets escalated (not blocked) by the floor."""
+    action = _make_action_of_type("data_mutate", "production", is_reversible=True)
+    result = make_decision(
+        action,
+        _make_policy_result(PolicyDecision.ALLOW),
+        _make_risk_score(0.1),
+        _make_blast_radius(),
+    )
+    assert result.decision == FinalDecision.ESCALATE
+
+
+def test_engine_floor_does_not_downgrade_existing_block():
+    """A policy-level BLOCK is never downgraded by the floor."""
+    action = _make_action_of_type("data_mutate", "local")
+    result = make_decision(
+        action,
+        _make_policy_result(PolicyDecision.BLOCK, ["hard-rule"]),
+        _make_risk_score(0.1),
+        _make_blast_radius(),
+    )
+    assert result.decision == FinalDecision.BLOCK
+
+
+def test_engine_floor_adds_reason_to_decision_result():
+    """The floor appends a reason string explaining the invariant that fired."""
+    action = _make_action_of_type("permission_grant", "local")
+    result = make_decision(
+        action,
+        _make_policy_result(PolicyDecision.ALLOW),
+        _make_risk_score(0.1),
+        _make_blast_radius(),
+    )
+    assert any("permission_grant" in r for r in result.reasons)
+    assert any("engine invariant" in r for r in result.reasons)

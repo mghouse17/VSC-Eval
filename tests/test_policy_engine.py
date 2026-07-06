@@ -669,3 +669,24 @@ def test_policy_evaluation_result_includes_evaluated_at():
     assert "evaluated_at" in d
     assert d["evaluated_at"] == "2026-01-01T00:00:00+00:00"
     assert d["payload_scan_stop_reason"] is None
+
+
+# ---------------------------------------------------------------------------
+# Default policy coverage for high-risk action types
+# ---------------------------------------------------------------------------
+
+
+def test_default_policy_covers_permission_grant():
+    """default.yaml must escalate or block permission_grant in production scope."""
+    policy = load_policy_file(DEFAULT_POLICY_PATH)
+    action = _make_action(action_type="permission_grant", execution_scope="production")
+    result = evaluate_policy(action, policy)
+    assert result.decision in {PolicyDecision.BLOCK, PolicyDecision.ESCALATE}
+
+
+def test_default_policy_covers_destructive_data_mutate():
+    """default.yaml must escalate or block data_mutate in production scope."""
+    policy = load_policy_file(DEFAULT_POLICY_PATH)
+    action = _make_action(action_type="data_mutate", execution_scope="production")
+    result = evaluate_policy(action, policy)
+    assert result.decision in {PolicyDecision.BLOCK, PolicyDecision.ESCALATE}

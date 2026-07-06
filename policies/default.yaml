@@ -33,6 +33,34 @@ require_approval:
       execution_scope: "organization"
     reason: "Organization-wide permission changes affect all tenants and require explicit human authorization."
 
+  - id: "approval-production-permission-grant"
+    description: "Require human approval for any production-scope permission grant."
+    conditions:
+      action_type: "permission_grant"
+      execution_scope: "production"
+    reason: "Production permission grants affect live systems and require explicit human authorization."
+
+  - id: "approval-tenant-permission-grant"
+    description: "Require human approval for tenant-scope permission grants."
+    conditions:
+      action_type: "permission_grant"
+      execution_scope: "tenant"
+    reason: "Tenant-level permission changes affect all users of the tenant and require human sign-off."
+
+  - id: "approval-production-data-mutate"
+    description: "Require human approval for any production data mutation."
+    conditions:
+      action_type: "data_mutate"
+      execution_scope: "production"
+    reason: "Production data mutations may be irreversible. Requires human review before execution. Engine additionally hard-blocks irreversible production mutations."
+
+  - id: "approval-organization-data-mutate"
+    description: "Require human approval for organization-wide data mutations."
+    conditions:
+      action_type: "data_mutate"
+      execution_scope: "organization"
+    reason: "Organization-scoped data mutations affect all tenants and require explicit human authorization."
+
 warn:
   - id: "warn-any-data-access"
     description: "Warn on all customer or system data access."
