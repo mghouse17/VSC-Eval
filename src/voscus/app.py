@@ -17,6 +17,18 @@ def create_app(config_object: type[Config] = Config) -> Flask:
     app = Flask(__name__)
     app.config.from_object(config_object)
 
+    workers = app.config.get("VOSCUS_WORKERS", 1)
+    if workers < 1:
+        raise RuntimeError(
+            f"VOSCUS_WORKERS must be at least 1. Got VOSCUS_WORKERS={workers}."
+        )
+    if workers > 1:
+        raise RuntimeError(
+            f"Voscus Phase 0 requires single-worker deployment (VOSCUS_WORKERS=1). "
+            f"Policy reload state is process-local and multi-worker is unsupported "
+            f"until policy state is centralized. Got VOSCUS_WORKERS={workers}."
+        )
+
     # Phase 0: one connection per process.
     # Future: move to connection-per-request or a small connection factory
     # before enabling multi-worker deployments.

@@ -2,7 +2,7 @@
 
 import pytest
 
-from voscus.config import _int_from_env, _parse_agent_keys
+from voscus.config import Config, _int_from_env, _parse_agent_keys
 
 
 def test_parse_agent_keys_accepts_comma_separated_pairs():
@@ -44,3 +44,12 @@ def test_int_from_env_rejects_invalid_values(monkeypatch):
 
     with pytest.raises(ValueError):
         _int_from_env("VOSCUS_TEST_INT", 42)
+
+
+def test_default_worker_count_is_one():
+    assert Config.VOSCUS_WORKERS == 1
+
+
+def test_worker_count_env_parses_int(monkeypatch):
+    monkeypatch.setenv("VOSCUS_WORKERS", "3")
+    assert _int_from_env("VOSCUS_WORKERS", 1) == 3

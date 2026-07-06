@@ -10,6 +10,7 @@ services:
       FLASK_RUN_PORT: 5000
       PYTHONPATH: /app
       VOSCUS_DB_PATH: /data/voscus.db
+      VOSCUS_WORKERS: "1"
     ports:
       - "5000:5000"
     volumes:

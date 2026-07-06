@@ -83,7 +83,9 @@ This prevents future contributors from accidentally reintroducing partial-write 
   connection pooling. `connect_db` does not set `check_same_thread=False`. Running multiple
   Gunicorn workers (`--workers > 1`) or enabling threaded SQLite access is currently
   unsupported and may cause inconsistent policy state or database access errors. Run Gunicorn
-  with `--workers 1` and no `--threads`.
+  with `--workers 1` and no `--threads`. `create_app()` raises `RuntimeError` if
+  `VOSCUS_WORKERS` is not exactly `1` (zero or negative also fail), preventing both
+  over-scaled and misconfigured deployments.
 - **No DB-level audit immutability** — `audit_log` append-only guarantee is API-enforced only.
   Database trigger enforcement is planned for Phase 1.
 - **No encryption-at-rest** at the application layer.
