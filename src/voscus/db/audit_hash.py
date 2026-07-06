@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 GENESIS_PREVIOUS_HASH: Final[str] = "GENESIS"
+HASH_PROTOCOL_VERSION: Final[int] = 1
 
 _CANONICAL_FIELDS: Final[tuple[str, ...]] = (
     "audit_id",
@@ -106,6 +107,7 @@ def verify_audit_chain(conn: sqlite3.Connection) -> AuditChainVerificationResult
     checked_count counts only hashed rows (not skipped legacy rows).
 
     Possible failure_reason values:
+      "missing_hash"          — entry_hash NULL on a non-legacy row (previous_hash not NULL)
       "previous_hash_mismatch" — chain link broken
       "entry_hash_mismatch"   — row content tampered
     """
@@ -120,11 +122,17 @@ def verify_audit_chain(conn: sqlite3.Connection) -> AuditChainVerificationResult
         row_dict = dict(row)
         audit_id = row_dict["audit_id"]
         entry_hash = row_dict.get("entry_hash")
+        previous_hash = row_dict.get("previous_hash")
 
         if entry_hash is None:
-            continue
-
-        previous_hash = row_dict.get("previous_hash")
+            if previous_hash is None:
+                continue  # legacy pre-migration row — both NULLs, skip
+            return AuditChainVerificationResult(
+                valid=False,
+                checked_count=checked,
+                first_failure_audit_id=audit_id,
+                failure_reason="missing_hash",
+            )
         if previous_hash != expected_previous:
             return AuditChainVerificationResult(
                 valid=False,

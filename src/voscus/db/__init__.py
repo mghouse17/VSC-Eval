@@ -1,6 +1,6 @@
 """Voscus Core SQLite persistence layer."""
 
-from voscus.db.audit_hash import AuditChainVerificationResult, verify_audit_chain
+from voscus.db.audit_hash import AuditChainVerificationResult, HASH_PROTOCOL_VERSION, verify_audit_chain
 from voscus.db.service import DatabaseService
 from voscus.db.store import (
     DatabaseError,
@@ -15,6 +15,7 @@ from voscus.db.store import (
 
 __all__ = [
     "AuditChainVerificationResult",
+    "HASH_PROTOCOL_VERSION",
     "DatabaseError",
     "DatabaseService",
     "append_audit_event",

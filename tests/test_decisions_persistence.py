@@ -264,3 +264,24 @@ def test_decision_audit_metadata_contains_reasons():
     meta = _json.loads(row["metadata_json"])
     assert "reasons" in meta
     assert isinstance(meta["reasons"], list)
+
+
+def test_decision_audit_metadata_contains_policy_version_request_id_scan_reason_and_reasons():
+    import json as _json
+    client, conn = _setup()
+    response = client.post(
+        "/decisions",
+        json=_block_payload(),
+        headers={**_headers(), "X-Request-ID": "test-request-123"},
+    )
+    assert response.status_code == 200
+    row = conn.execute(
+        "SELECT metadata_json FROM audit_log WHERE event_type = 'decision_recorded'"
+    ).fetchone()
+    assert row is not None
+    meta = _json.loads(row["metadata_json"])
+    assert "policy_version" in meta
+    assert meta["request_id"] == "test-request-123"
+    assert "payload_scan_stop_reason" in meta
+    assert "reasons" in meta
+    assert isinstance(meta["reasons"], list)

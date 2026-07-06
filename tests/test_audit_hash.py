@@ -316,3 +316,28 @@ def test_verify_audit_chain_valid_after_multiple_events(conn, svc):
     result = verify_audit_chain(conn)
     assert result.valid is True
     assert result.checked_count == 2  # action_recorded + decision_recorded
+
+
+def test_hash_protocol_version_constant():
+    from voscus.db.audit_hash import HASH_PROTOCOL_VERSION
+    assert HASH_PROTOCOL_VERSION == 1
+
+
+def test_verify_audit_chain_detects_missing_hash(conn, saved_action):
+    """entry_hash tampered to NULL on a post-migration row is detected as missing_hash."""
+    action_id, _ = saved_action
+    with conn:
+        append_audit_event(
+            conn, action_id=action_id, event_type="action_recorded",
+            actor_type="agent", actor_id="bot",
+        )
+    audit_id = conn.execute("SELECT audit_id FROM audit_log").fetchone()["audit_id"]
+
+    conn.executescript("DROP TRIGGER IF EXISTS prevent_audit_log_update;")
+    conn.execute("UPDATE audit_log SET entry_hash = NULL WHERE audit_id = ?", (audit_id,))
+    conn.commit()
+
+    result = verify_audit_chain(conn)
+    assert result.valid is False
+    assert result.failure_reason == "missing_hash"
+    assert result.first_failure_audit_id == audit_id

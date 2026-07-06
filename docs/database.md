@@ -317,10 +317,19 @@ The audit log is append-only **through the Voscus store API**:
 - Internal events (escalation creation, escalation resolution) are written via a
   private `_insert_audit_event` helper, not directly by callers
 
-**Phase 0:** Application-enforced. No database-level trigger prevents mutations.
+**Database-enforced via SQL triggers** — `BEFORE UPDATE` and `BEFORE DELETE` triggers
+on `audit_log` (installed by `migrations/002_audit_triggers.sql`, recreated by
+`005_audit_hash_chain.sql`) raise `sqlite3.OperationalError` on any mutation attempt.
 
-**Phase 1 candidate:** SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers on
-`audit_log` that `RAISE(ABORT, ...)` to enforce immutability at the DB layer.
+**Hash-chain layer** — every new row carries a SHA-256 `entry_hash` over its canonical
+fields; tampering is detectable by `verify_audit_chain()`. See the
+[Audit Hash Chain](#audit-hash-chain) section.
+
+**Tamper-evident, not tamper-proof.** An attacker with full database file replacement
+access could reconstruct a valid chain from scratch. Without external anchoring
+(e.g., periodic publication of the chain-tip hash to an independent log), the
+integrity guarantee is limited to detecting ad-hoc row mutations, not wholesale
+database replacement.
 
 ---
 
