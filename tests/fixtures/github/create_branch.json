@@ -1,0 +1,14 @@
+{
+  "ref": "feature/new-thing",
+  "ref_type": "branch",
+  "master_branch": "main",
+  "pusher_type": "user",
+  "repository": {
+    "id": 12345678,
+    "full_name": "octocat/hello-world",
+    "private": false,
+    "default_branch": "main",
+    "owner": {"login": "octocat"}
+  },
+  "sender": {"login": "octocat"}
+}

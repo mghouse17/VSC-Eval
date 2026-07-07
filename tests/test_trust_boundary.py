@@ -60,6 +60,8 @@ _BANNED_PAYLOAD_READS = [
     'payload.get("critical"',
     'payload.get("recovery_time_minutes"',
     'payload.get("is_reversible"',
+    'payload.get("files_changed"',
+    'payload.get("target_files"',
 ]
 
 _GUARDED_ENGINE_FILES = [
@@ -543,9 +545,61 @@ def test_connector_observation_to_dict_from_dict_with_all_fields():
         users_affected=10_000,
         critical=True,
         recovery_time_minutes=120,
+        files_changed=("services/auth/main.py",),
+        target_files=("services/auth/config.py",),
+        files_changed_complete=True,
     )
     restored = ConnectorObservation.from_dict(obs.to_dict())
     assert restored == obs
+
+
+def test_connector_observation_accepts_files_changed_tuple():
+    obs = ConnectorObservation(
+        source="github",
+        files_changed=("services/auth/main.py", "README.md"),
+    )
+    assert obs.files_changed == ("services/auth/main.py", "README.md")
+    assert obs.target_files is None
+    assert obs.files_changed_complete is None
+
+
+def test_connector_observation_rejects_non_string_in_files_changed():
+    with pytest.raises(ConnectorObservationError, match="files_changed"):
+        ConnectorObservation(source="github", files_changed=("valid.py", 42))  # type: ignore[arg-type]
+    with pytest.raises(ConnectorObservationError, match="files_changed"):
+        ConnectorObservation(source="github", files_changed=("valid.py", "  "))
+    with pytest.raises(ConnectorObservationError, match="files_changed"):
+        ConnectorObservation(source="github", files_changed=["not", "a", "tuple"])  # type: ignore[arg-type]
+
+
+def test_connector_observation_target_files_round_trip():
+    obs = ConnectorObservation(
+        source="ci",
+        target_files=("infra/terraform/network.tf",),
+        files_changed_complete=False,
+    )
+    restored = ConnectorObservation.from_dict(obs.to_dict())
+    assert restored == obs
+    assert restored.target_files == ("infra/terraform/network.tf",)
+    assert restored.files_changed_complete is False
+
+
+def test_empty_file_data_in_observation_does_not_mean_zero_impact():
+    """files_changed=None means data UNAVAILABLE, not "no files affected".
+
+    Blast radius must not shrink below the structural fallback when file data
+    is absent — an observation without file data must produce the same affected
+    systems as no observation at all, never an empty set.
+    """
+    action = make_action(target_system="github")
+    obs_no_files = ConnectorObservation(source="github", files_changed=None)
+
+    with_obs = calculate_software_blast_radius(action, obs_no_files)
+    without_obs = calculate_software_blast_radius(action)
+
+    assert with_obs.affected_systems == without_obs.affected_systems
+    assert with_obs.affected_systems == ["github"]
+    assert with_obs.affected_systems != []
 
 
 # ---------------------------------------------------------------------------

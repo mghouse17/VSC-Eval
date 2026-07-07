@@ -1,0 +1,23 @@
+{
+  "action": "opened",
+  "number": 42,
+  "pull_request": {
+    "number": 42,
+    "state": "open",
+    "merged": false,
+    "draft": false,
+    "updated_at": "2026-07-01T13:00:00Z",
+    "base": {"ref": "main"},
+    "head": {"ref": "feature/x", "sha": "cccccccccccccccccccccccccccccccccccccccc"},
+    "user": {"login": "octocat"},
+    "title": "Add feature x"
+  },
+  "repository": {
+    "id": 12345678,
+    "full_name": "octocat/hello-world",
+    "private": false,
+    "default_branch": "main",
+    "owner": {"login": "octocat"}
+  },
+  "sender": {"login": "octocat"}
+}

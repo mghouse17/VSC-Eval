@@ -35,7 +35,14 @@ from voscus.engine.validation import (
 UNKNOWN_USERS_AFFECTED: int = 0
 
 _ALLOWED_BOOL_FIELDS = frozenset(
-    {"secrets_detected", "ssl_disabled", "permission_escalation", "is_reversible", "critical"}
+    {
+        "secrets_detected",
+        "ssl_disabled",
+        "permission_escalation",
+        "is_reversible",
+        "critical",
+        "files_changed_complete",
+    }
 )
 
 _CONNECTOR_OBS_FIELDS = frozenset(
@@ -51,8 +58,13 @@ _CONNECTOR_OBS_FIELDS = frozenset(
         "users_affected",
         "critical",
         "recovery_time_minutes",
+        "files_changed",
+        "target_files",
+        "files_changed_complete",
     }
 )
+
+_FILE_TUPLE_FIELDS = ("files_changed", "target_files")
 
 
 class ConnectorObservationError(ValueError):
@@ -101,6 +113,18 @@ class ConnectorObservation:
     critical: bool | None = None
     recovery_time_minutes: int | None = None
 
+    # File-level signals — independently observed by connector.
+    # files_changed: files the connector OBSERVED as changed (e.g. from webhook commit data).
+    # target_files: files the action INTENDED to target, independently verified by a
+    #   connector that can check intent (e.g. CI comparing a plan against a diff).
+    #   Never populate both with identical copies of the same list.
+    # files_changed_complete: whether files_changed is known-complete. False means the
+    #   list may be truncated (e.g. GitHub webhooks for large pushes) — absence of a file
+    #   must NOT be interpreted as proof it was unaffected. None = completeness unknown.
+    files_changed: tuple[str, ...] | None = None
+    target_files: tuple[str, ...] | None = None
+    files_changed_complete: bool | None = None
+
     def __post_init__(self) -> None:
         validate_non_empty_string("source", self.source, ConnectorObservationError)
 
@@ -136,6 +160,21 @@ class ConnectorObservation:
                 "recovery_time_minutes", self.recovery_time_minutes, ConnectorObservationError
             )
 
+        for tuple_field in _FILE_TUPLE_FIELDS:
+            val = getattr(self, tuple_field)
+            if val is None:
+                continue
+            if not isinstance(val, tuple):
+                raise ConnectorObservationError(
+                    f"{tuple_field} must be a tuple of strings or None, "
+                    f"got {type(val).__name__!r}"
+                )
+            for i, path in enumerate(val):
+                if not isinstance(path, str) or not path.strip():
+                    raise ConnectorObservationError(
+                        f"{tuple_field}[{i}] must be a non-empty string"
+                    )
+
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible dictionary representation."""
         return {
@@ -150,6 +189,9 @@ class ConnectorObservation:
             "users_affected": self.users_affected,
             "critical": self.critical,
             "recovery_time_minutes": self.recovery_time_minutes,
+            "files_changed": list(self.files_changed) if self.files_changed is not None else None,
+            "target_files": list(self.target_files) if self.target_files is not None else None,
+            "files_changed_complete": self.files_changed_complete,
         }
 
     @classmethod
@@ -179,6 +221,16 @@ class ConnectorObservation:
                     "observed_at must be an ISO 8601 datetime string or None"
                 )
 
+        def _as_tuple(name: str) -> tuple[str, ...] | None:
+            raw = data.get(name)
+            if raw is None:
+                return None
+            if not isinstance(raw, (list, tuple)):
+                raise ConnectorObservationError(
+                    f"{name} must be a list of strings or None, got {type(raw).__name__!r}"
+                )
+            return tuple(raw)
+
         return cls(
             source=data["source"],
             observed_at=observed_at,
@@ -191,6 +243,9 @@ class ConnectorObservation:
             users_affected=data.get("users_affected"),
             critical=data.get("critical"),
             recovery_time_minutes=data.get("recovery_time_minutes"),
+            files_changed=_as_tuple("files_changed"),
+            target_files=_as_tuple("target_files"),
+            files_changed_complete=data.get("files_changed_complete"),
         )
 
     def to_json(self) -> str:

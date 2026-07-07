@@ -121,11 +121,10 @@ def test_evaluation_result_to_dict_includes_all_sections():
 
 
 def test_evaluation_result_blast_radius_reflects_action():
-    action = make_action(
-        target_system="github",
-        payload={"files_changed": ["services/auth/main.py"]},
-    )
-    result = evaluate_action(action=action, policy_set=make_policy_set())
+    # TRUST BOUNDARY: file inference reads observation.files_changed, never payload
+    action = make_action(target_system="github")
+    obs = ConnectorObservation(source="test", files_changed=("services/auth/main.py",))
+    result = evaluate_action(action=action, policy_set=make_policy_set(), observation=obs)
 
     assert "auth" in result.blast_radius.affected_systems
 

@@ -8,6 +8,7 @@ Tests cover two levels:
 from pathlib import Path
 
 from tests.factories import make_action, make_blast_radius, make_risk_score
+from voscus.engine.connector_observation import ConnectorObservation
 from voscus.engine.decision_engine import make_decision
 from voscus.engine.orchestrator import EvaluationResult, evaluate_action
 from voscus.engine.policy_engine import evaluate_policy, load_policy_file
@@ -159,12 +160,14 @@ def test_full_chain_warn_banking():
 
 
 def test_full_chain_blast_radius_populated():
+    # TRUST BOUNDARY: file inference reads observation.files_changed, never payload
     policy_set = load_policy_file(EXAMPLES_POLICY_PATH)
-    action = make_action(
-        target_system="github",
-        payload={"files_changed": ["services/auth/server.py", "services/billing/api.py"]},
+    action = make_action(target_system="github")
+    obs = ConnectorObservation(
+        source="test",
+        files_changed=("services/auth/server.py", "services/billing/api.py"),
     )
-    result = evaluate_action(action=action, policy_set=policy_set)
+    result = evaluate_action(action=action, policy_set=policy_set, observation=obs)
 
     systems = result.blast_radius.affected_systems
     assert "auth" in systems

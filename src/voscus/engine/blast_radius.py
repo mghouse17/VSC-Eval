@@ -1,20 +1,19 @@
 """Software-domain blast-radius calculator for Voscus Core.
 
 Produces a deterministic SoftwareBlastRadius from an Action using heuristics
-derived from ConnectorObservation, action structural fields, and payload path
-inference. No LLMs, ML models, external APIs, database calls, or network access.
+derived from ConnectorObservation and action structural fields. No LLMs, ML
+models, external APIs, database calls, or network access.
 
-Trust boundary: risk-relevant fields (services, users_affected, critical,
-is_reversible, recovery_time_minutes) come ONLY from ConnectorObservation or
-action structural fields — never from action.payload. The single payload exception
-is structural path inference from files_changed and target_files, which can only
-add services to the blast radius (never reduce it below the target_system fallback).
+Trust boundary: risk-relevant fields (services, files_changed, target_files,
+users_affected, critical, is_reversible, recovery_time_minutes) come ONLY from
+ConnectorObservation or action structural fields — never from action.payload.
+This holds without exception: payload file paths are never read, even when no
+observation is provided.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from itertools import chain
 from typing import Any, Callable, NamedTuple
 
 from voscus.engine.action_schema import Action
@@ -216,25 +215,25 @@ class SoftwareBlastRadius(JsonSerializable):
 
 def _infer_affected_systems(
     action: Action,
-    payload: dict[str, Any],
     observation: ConnectorObservation | None = None,
 ) -> list[str]:
     """Infer affected systems using the trust priority chain.
 
     Priority order (exclusive — first non-empty result wins):
       1. observation.services (trusted connector data) — if provided and non-empty
-      2. files_changed + target_files path inference from payload (structural only)
-      3. action.target_system fallback
+      2. observation.files_changed + observation.target_files path inference
+         (trusted, structural)
+      3. action.target_system fallback — only when no trusted file observations exist
 
-    payload["services"] is NOT read — it is untrusted agent self-report. An agent
-    can understate services to reduce blast radius scope; only connectors supply this.
+    action.payload is NEVER read — neither services nor file paths. An agent can
+    understate (or overstate) payload fields to manipulate blast radius scope; only
+    connector-observed values are trusted.
 
-    payload["files_changed"] and payload["target_files"] remain because path-based
-    inference can only ADD services to the blast radius (never reduce it below the
-    target_system fallback), making it safe to use as structural information.
-
-    Malformed payload (wrong type for files_changed/target_files) raises
-    BlastRadiusError immediately — connector bugs must not be silently suppressed.
+    Completeness rule: when observation.files_changed_complete is False, the observed
+    file list may be truncated, so path inference may EXPAND the affected set (add
+    action.target_resource) but must never narrow it. Observed files that match no
+    structural rule fall back to action.target_resource (the affected repository),
+    not action.target_system (the provider).
 
     Output is sorted and deduplicated for deterministic results across runs.
     """
@@ -243,31 +242,27 @@ def _infer_affected_systems(
         if filtered:
             return sorted(set(filtered))
 
-    files_changed_raw = payload.get("files_changed")
-    target_files_raw = payload.get("target_files")
-
-    if files_changed_raw is not None and not isinstance(files_changed_raw, list):
-        raise BlastRadiusError(
-            f"payload.files_changed must be a list, got {type(files_changed_raw).__name__!r}"
-        )
-    if target_files_raw is not None and not isinstance(target_files_raw, list):
-        raise BlastRadiusError(
-            f"payload.target_files must be a list, got {type(target_files_raw).__name__!r}"
-        )
-
-    inferred: set[str] = set()
-    for path in chain(files_changed_raw or [], target_files_raw or []):
-        if not isinstance(path, str):
-            continue
-        for rule in _PATH_INFERENCE_RULES:
-            if path.startswith(rule.prefix):
-                result = rule.extract(path)
-                if result:
-                    inferred.add(result)
-                break
-
-    if inferred:
-        return sorted(inferred)
+    if observation is not None:
+        obs_paths = list(observation.files_changed or ()) + list(observation.target_files or ())
+        if obs_paths:
+            inferred: set[str] = set()
+            for path in obs_paths:
+                for rule in _PATH_INFERENCE_RULES:
+                    if path.startswith(rule.prefix):
+                        result = rule.extract(path)
+                        if result:
+                            inferred.add(result)
+                        break
+            if inferred:
+                # Incomplete file data may expand the blast radius but must never
+                # narrow it: add the repository identifier (target_resource), not
+                # the provider (target_system).
+                if observation.files_changed_complete is False:
+                    inferred.add(action.target_resource)
+                return sorted(inferred)
+            # Observed files exist but match no structural rule (e.g. only README.md):
+            # the affected unit is the repository, not the provider.
+            return [action.target_resource]
 
     return [action.target_system]
 
@@ -380,24 +375,18 @@ def calculate_software_blast_radius(
     """Calculate a deterministic software blast-radius estimate for an action.
 
     Trust boundary: risk-relevant fields come ONLY from ConnectorObservation or
-    action structural fields. payload values for services, users_affected, critical,
-    is_reversible, and recovery_time_minutes are IGNORED.
+    action structural fields. action.payload is never read — payload values for
+    services, files_changed, target_files, users_affected, critical, is_reversible,
+    and recovery_time_minutes all have zero influence on the result.
 
-    Structural path inference from payload["files_changed"] and payload["target_files"]
-    is preserved because it can only add services to blast radius, never reduce it.
-
-    Raises BlastRadiusError if:
-      - action is not an Action instance
-      - payload path fields have wrong types (malformed connector payload)
+    Raises BlastRadiusError if action is not an Action instance.
     """
     if not isinstance(action, Action):
         raise BlastRadiusError(
             f"action must be an Action instance, got {type(action).__name__!r}"
         )
 
-    payload = action.payload
-
-    affected_systems = _infer_affected_systems(action, payload, observation)
+    affected_systems = _infer_affected_systems(action, observation)
 
     # users_affected: from observation only; UNKNOWN_USERS_AFFECTED (0) when not observed.
     # This means "unknown" not "verified zero". payload["users_affected"] is NOT read.

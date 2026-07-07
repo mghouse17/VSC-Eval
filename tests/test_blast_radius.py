@@ -193,20 +193,19 @@ def test_services_blank_entries_filtered():
 
 
 def test_services_all_blank_falls_through_to_file_inference():
-    # TRUST BOUNDARY: payload["services"] no longer read; file inference path shown directly
-    action = make_action(
-        payload={"files_changed": ["services/auth/main.py"]},
-    )
-    result = calculate_software_blast_radius(action)
+    # TRUST BOUNDARY: file inference reads observation.files_changed, never payload
+    obs = ConnectorObservation(source="test", files_changed=("services/auth/main.py",))
+    result = calculate_software_blast_radius(make_action(), obs)
     assert result.affected_systems == ["auth"]
 
 
 def test_services_deduplication():
-    action = make_action(
-        execution_scope="repository",
-        payload={"files_changed": ["services/auth/a.py", "services/auth/b.py"]},
+    obs = ConnectorObservation(
+        source="test",
+        files_changed=("services/auth/a.py", "services/auth/b.py"),
     )
-    result = calculate_software_blast_radius(action)
+    action = make_action(execution_scope="repository")
+    result = calculate_software_blast_radius(action, obs)
     assert result.affected_systems == ["auth"]
 
 
@@ -218,40 +217,31 @@ def test_services_are_sorted_deterministically():
 
 
 def test_file_inference_apps_prefix():
-    action = make_action(
-        execution_scope="local",
-        payload={"files_changed": ["apps/web/index.ts"]},
-    )
-    result = calculate_software_blast_radius(action)
+    obs = ConnectorObservation(source="test", files_changed=("apps/web/index.ts",))
+    action = make_action(execution_scope="local")
+    result = calculate_software_blast_radius(action, obs)
     assert result.affected_systems == ["web"]
 
 
 def test_file_inference_github_workflows():
-    action = make_action(
-        execution_scope="repository",
-        payload={"files_changed": [".github/workflows/build.yml"]},
-    )
-    result = calculate_software_blast_radius(action)
+    obs = ConnectorObservation(source="test", files_changed=(".github/workflows/build.yml",))
+    action = make_action(execution_scope="repository")
+    result = calculate_software_blast_radius(action, obs)
     assert "ci" in result.affected_systems
 
 
 def test_file_inference_infra():
-    action = make_action(
-        execution_scope="local",
-        payload={"files_changed": ["infra/terraform/network.tf"]},
-    )
-    result = calculate_software_blast_radius(action)
+    obs = ConnectorObservation(source="test", files_changed=("infra/terraform/network.tf",))
+    action = make_action(execution_scope="local")
+    result = calculate_software_blast_radius(action, obs)
     assert result.affected_systems == ["infra"]
 
 
-def test_non_string_file_paths_ignored():
-    action = make_action(
-        execution_scope="local",
-        target_system="github",
-        payload={"files_changed": [42, None, "infra/main.tf"]},
-    )
-    result = calculate_software_blast_radius(action)
-    assert result.affected_systems == ["infra"]
+def test_non_string_file_paths_rejected_at_observation_construction():
+    # TRUST BOUNDARY: ConnectorObservation validates file path elements at construction —
+    # malformed paths never reach the blast-radius engine.
+    with pytest.raises(ConnectorObservationError, match="files_changed"):
+        ConnectorObservation(source="test", files_changed=(42, None, "infra/main.tf"))  # type: ignore[arg-type]
 
 
 def test_no_services_no_files_fallback_to_target_system():
@@ -267,20 +257,67 @@ def test_services_wrong_type_raises():
 
 
 def test_files_changed_wrong_type_raises():
-    action = make_action(payload={"files_changed": "README.md"})
-    with pytest.raises(BlastRadiusError, match="files_changed"):
-        calculate_software_blast_radius(action)
+    # TRUST BOUNDARY: non-tuple files_changed is rejected at observation construction
+    with pytest.raises(ConnectorObservationError, match="files_changed"):
+        ConnectorObservation(source="test", files_changed="README.md")  # type: ignore[arg-type]
 
 
 def test_services_wins_over_file_inference():
-    # TRUST BOUNDARY: was reading from payload["services"]
-    obs = ConnectorObservation(source="test", services=["auth"])
-    action = make_action(
-        execution_scope="repository",
-        payload={"files_changed": ["services/payments/main.py"]},
+    # TRUST BOUNDARY: observation.services takes priority over observation file paths
+    obs = ConnectorObservation(
+        source="test",
+        services=["auth"],
+        files_changed=("services/payments/main.py",),
     )
+    action = make_action(execution_scope="repository")
     result = calculate_software_blast_radius(action, obs)
     assert result.affected_systems == ["auth"]
+
+
+def test_observation_files_used_for_system_inference():
+    # TRUST BOUNDARY: engine reads observation.files_changed, not payload["files_changed"]
+    obs = ConnectorObservation(source="test", files_changed=("services/auth/main.py",))
+    action = make_action(payload={"files_changed": ["services/api/main.py"]})
+    result = calculate_software_blast_radius(action, obs)
+    assert result.affected_systems == ["auth"]
+    assert "api" not in result.affected_systems
+
+
+def test_payload_only_file_paths_do_not_affect_blast_radius():
+    # TRUST BOUNDARY regression: payload paths have ZERO influence, even with no
+    # observation at all — there is no payload fallback in the inference chain.
+    action = make_action(
+        target_system="github",
+        payload={"files_changed": ["services/payments/main.py"]},
+    )
+    result = calculate_software_blast_radius(action)
+    assert result.affected_systems == ["github"]
+
+    obs_without_files = ConnectorObservation(source="test")
+    result = calculate_software_blast_radius(action, obs_without_files)
+    assert result.affected_systems == ["github"]
+
+
+def test_incomplete_observed_files_cannot_narrow_blast_radius():
+    # Exact-result test: incomplete file data may EXPAND the affected set with the
+    # repository identifier (target_resource), never the provider (target_system).
+    obs = ConnectorObservation(
+        source="test",
+        files_changed=("services/auth/main.py",),
+        files_changed_complete=False,
+    )
+    action = make_action(target_resource="repo:org/project")
+    result = calculate_software_blast_radius(action, obs)
+    assert result.affected_systems == ["auth", "repo:org/project"]
+
+
+def test_unmatched_observed_files_fall_back_to_repository_resource():
+    # Observed files that match no structural rule identify the repository as the
+    # affected unit — not the provider "github".
+    obs = ConnectorObservation(source="test", files_changed=("README.md",))
+    action = make_action(target_system="github", target_resource="repo:org/project")
+    result = calculate_software_blast_radius(action, obs)
+    assert result.affected_systems == ["repo:org/project"]
 
 
 # ---------------------------------------------------------------------------
@@ -515,24 +552,32 @@ def test_golden_irreversible_db_migration():
 
 
 def test_golden_ci_update():
+    obs = ConnectorObservation(
+        source="test",
+        files_changed=(".github/workflows/build.yml",),
+        files_changed_complete=True,
+    )
     action = make_action(
         execution_scope="repository",
         reversibility={"is_reversible": True, "difficulty": "easy"},
-        payload={"files_changed": [".github/workflows/build.yml"]},
     )
-    result = calculate_software_blast_radius(action)
+    result = calculate_software_blast_radius(action, obs)
     assert result.affected_systems == ["ci"]
     assert result.scope == "team"
     assert result.recovery_difficulty == "easy"
 
 
 def test_golden_infra_terraform_global():
+    obs = ConnectorObservation(
+        source="test",
+        files_changed=("infra/terraform/network.tf",),
+        files_changed_complete=True,
+    )
     action = make_action(
         execution_scope="global",
         reversibility={"is_reversible": True, "difficulty": "hard"},
-        payload={"files_changed": ["infra/terraform/network.tf"]},
     )
-    result = calculate_software_blast_radius(action)
+    result = calculate_software_blast_radius(action, obs)
     assert result.affected_systems == ["infra"]
     assert result.scope == "critical"
 

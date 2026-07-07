@@ -45,6 +45,16 @@ Multi-worker deployments are **unsupported** in Phase 0: `create_app()` raises
 The `/health` and `/admin/reload-policy` responses include the in-process provider
 version to make the loaded policy visible during operations.
 
+## Connectors
+
+Connectors translate external system events into canonical Voscus `Action` objects
+plus trusted `ConnectorObservation` facts. The first connector is GitHub
+(`voscus.connectors.github.GitHubConnector`), covering `push`, `pull_request`,
+`create`, and `delete` webhook events. Normalization is deterministic, makes no
+network requests, and contains no policy logic. See
+[docs/connectors/github.md](docs/connectors/github.md) for the event mapping,
+trust model, and current limitations.
+
 ## Project Structure
 
 ```text

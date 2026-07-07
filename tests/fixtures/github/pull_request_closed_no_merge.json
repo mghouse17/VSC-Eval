@@ -1,0 +1,23 @@
+{
+  "action": "closed",
+  "number": 43,
+  "pull_request": {
+    "number": 43,
+    "state": "closed",
+    "merged": false,
+    "draft": false,
+    "updated_at": "2026-07-02T10:00:00Z",
+    "base": {"ref": "main"},
+    "head": {"ref": "feature/abandoned", "sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},
+    "user": {"login": "octocat"},
+    "title": "Abandoned change"
+  },
+  "repository": {
+    "id": 12345678,
+    "full_name": "octocat/hello-world",
+    "private": false,
+    "default_branch": "main",
+    "owner": {"login": "octocat"}
+  },
+  "sender": {"login": "octocat"}
+}
