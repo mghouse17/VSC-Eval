@@ -15,7 +15,6 @@ from voscus.engine.blast_radius import (
     calculate_software_blast_radius,
 )
 from voscus.engine.connector_observation import (
-    UNKNOWN_USERS_AFFECTED,
     ConnectorObservation,
     ConnectorObservationError,
 )
@@ -585,6 +584,39 @@ def test_golden_infra_terraform_global():
 # ---------------------------------------------------------------------------
 # H — Error type
 # ---------------------------------------------------------------------------
+
+
+def test_affected_users_none_is_valid_and_round_trips():
+    # None = unknown user impact — a first-class value, distinct from trusted zero.
+    sbr = _make_sbr(affected_users=None, human_summary="Estimated affected users: unknown.")
+    assert sbr.affected_users is None
+    restored = SoftwareBlastRadius.from_dict(sbr.to_dict())
+    assert restored == sbr
+    assert restored.affected_users is None
+
+
+def test_unknown_users_reported_as_none_not_zero():
+    # No observation → the result reports unknown, never a claimed zero.
+    result = calculate_software_blast_radius(make_action())
+    assert result.affected_users is None
+    assert "Estimated affected users: unknown" in result.human_summary
+
+
+def test_affected_users_compat_zero_null_and_missing():
+    # Historical 0 (trusted zero) deserializes; null (unknown) deserializes;
+    # a missing key still violates the schema contract.
+    base = _make_sbr().to_dict()
+
+    zero = dict(base, affected_users=0)
+    assert SoftwareBlastRadius.from_dict(zero).affected_users == 0
+
+    null = dict(base, affected_users=None)
+    assert SoftwareBlastRadius.from_dict(null).affected_users is None
+
+    missing = dict(base)
+    del missing["affected_users"]
+    with pytest.raises(BlastRadiusError, match="affected_users"):
+        SoftwareBlastRadius.from_dict(missing)
 
 
 def test_blast_radius_error_is_value_error():

@@ -18,9 +18,9 @@ from voscus.db.store import (
     resolve_escalation,
 )
 from voscus.engine.action_schema import Action
-from voscus.engine.blast_radius import SoftwareBlastRadius
 from voscus.engine.decision_engine import DecisionResult
 from voscus.engine.explanation_engine import Explanation
+from voscus.engine.orchestrator import EvaluationResult
 from voscus.engine.types import FinalDecision
 
 _SCOPE_TO_URGENCY: dict[str, str] = {
@@ -82,10 +82,7 @@ class DatabaseService:
     def persist_evaluation(
         self,
         action: Action,
-        decision_result: DecisionResult,
-        blast_radius: SoftwareBlastRadius,
-        explanation: Explanation,
-        facts_source: str | None = None,
+        evaluation: EvaluationResult,
         request_id: str | None = None,
     ) -> tuple[str, str, str | None]:
         """Persist action, decision, audit events, and optional escalation atomically.
@@ -95,8 +92,23 @@ class DatabaseService:
         record_action, record_decision, create_escalation, or append_audit_event
         directly.
 
+        Provenance: facts_source is read from evaluation.facts_source — there is
+        no separate provenance parameter, so an audit record that contradicts the
+        returned result cannot be expressed. Provenance vocabulary validity is
+        guaranteed by EvaluationResult.__post_init__; the authenticated-ingress
+        and evaluation paths determine which canonical value is appropriate.
+        Historical audit rows written before this field existed have no
+        facts_source key and remain readable.
+
         Returns (action_id, decision_id, escalation_id | None).
         """
+        if not isinstance(evaluation, EvaluationResult):
+            raise DatabaseError(
+                f"evaluation must be an EvaluationResult, got {type(evaluation).__name__!r}"
+            )
+        decision_result = evaluation.decision_result
+        blast_radius = evaluation.blast_radius
+        explanation = evaluation.explanation
         with self._conn:
             action_id = record_action(self._conn, action)
             action_meta: dict[str, Any] = {
@@ -123,6 +135,7 @@ class DatabaseService:
                 "policy_decision": decision_result.policy_decision.value,
                 "risk_threshold_triggered": decision_result.risk_threshold_triggered,
                 "payload_scan_stop_reason": decision_result.payload_scan_stop_reason,
+                "facts_source": evaluation.facts_source,
                 "reasons": list(decision_result.reasons),
                 "explanation": explanation.to_dict(),
             }

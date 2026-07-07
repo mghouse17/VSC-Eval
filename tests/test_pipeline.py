@@ -10,6 +10,7 @@ from pathlib import Path
 from tests.factories import make_action, make_blast_radius, make_risk_score
 from voscus.engine.connector_observation import ConnectorObservation
 from voscus.engine.decision_engine import make_decision
+from voscus.engine.provenance import CONNECTOR_OBSERVED
 from voscus.engine.orchestrator import EvaluationResult, evaluate_action
 from voscus.engine.policy_engine import evaluate_policy, load_policy_file
 from voscus.engine.types import FinalDecision
@@ -167,7 +168,10 @@ def test_full_chain_blast_radius_populated():
         source="test",
         files_changed=("services/auth/server.py", "services/billing/api.py"),
     )
-    result = evaluate_action(action=action, policy_set=policy_set, observation=obs)
+    result = evaluate_action(
+        action=action, policy_set=policy_set, observation=obs,
+        facts_source=CONNECTOR_OBSERVED,
+    )
 
     systems = result.blast_radius.affected_systems
     assert "auth" in systems

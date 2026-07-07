@@ -147,11 +147,11 @@ def create_decision():  # pylint: disable=too-many-return-statements
     if svc is None:
         return _make_rid_error(503, "db_not_configured", "Database service is not available", request_id)
     try:
+        # The complete EvaluationResult carries its own facts_source — the audit
+        # record and the API response are derived from the same object.
         svc.persist_evaluation(
             action=action,
-            decision_result=result.decision_result,
-            blast_radius=result.blast_radius,
-            explanation=result.explanation,
+            evaluation=result,
             request_id=request_id,
         )
     except Exception as exc:

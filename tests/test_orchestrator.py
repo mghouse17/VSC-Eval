@@ -20,6 +20,7 @@ from voscus.engine.orchestrator import (
 )
 from voscus.engine.policy_engine import PolicyEvaluationStats
 from voscus.engine.policy_engine import PolicySet
+from voscus.engine.provenance import CONNECTOR_OBSERVED, UNVERIFIED_INPUT
 from voscus.engine.types import FinalDecision
 
 
@@ -124,7 +125,10 @@ def test_evaluation_result_blast_radius_reflects_action():
     # TRUST BOUNDARY: file inference reads observation.files_changed, never payload
     action = make_action(target_system="github")
     obs = ConnectorObservation(source="test", files_changed=("services/auth/main.py",))
-    result = evaluate_action(action=action, policy_set=make_policy_set(), observation=obs)
+    result = evaluate_action(
+        action=action, policy_set=make_policy_set(), observation=obs,
+        facts_source=CONNECTOR_OBSERVED,
+    )
 
     assert "auth" in result.blast_radius.affected_systems
 
@@ -178,3 +182,57 @@ def test_evaluate_action_updates_policy_stats_from_context():
     assert stats.rules_evaluated == 1
     assert stats.matched_rules == 1
     assert stats.level_evaluated == "warn"
+
+
+# ---------------------------------------------------------------------------
+# facts_source provenance
+# ---------------------------------------------------------------------------
+
+
+def test_facts_source_defaults_to_unverified_input_and_serializes():
+    # No observation + omitted facts_source → default unverified_input,
+    # present in the serialized result.
+    result = evaluate_action(action=make_action(), policy_set=make_policy_set())
+    assert result.facts_source == UNVERIFIED_INPUT
+    assert result.to_dict()["facts_source"] == UNVERIFIED_INPUT
+
+
+def test_invalid_facts_source_raises_evaluation_error():
+    with pytest.raises(EvaluationError, match="facts_source must be one of"):
+        evaluate_action(
+            action=make_action(),
+            policy_set=make_policy_set(),
+            facts_source="trusted_somehow",
+        )
+
+
+def test_observation_requires_connector_observed_provenance():
+    # Observation + omitted facts_source → provenance must be explicit.
+    obs = ConnectorObservation(source="test")
+    with pytest.raises(EvaluationError, match="requires explicit facts_source"):
+        evaluate_action(
+            action=make_action(), policy_set=make_policy_set(), observation=obs
+        )
+
+
+def test_connector_observed_requires_observation():
+    # No observation + connector_observed → provenance claim without evidence.
+    with pytest.raises(EvaluationError, match="requires a connector observation"):
+        evaluate_action(
+            action=make_action(),
+            policy_set=make_policy_set(),
+            facts_source=CONNECTOR_OBSERVED,
+        )
+
+
+def test_unverified_evaluation_rejects_authoritative_observation():
+    # Observation + unverified_input → contradictory: trusted facts would flow
+    # into a result claiming none were used.
+    obs = ConnectorObservation(source="test")
+    with pytest.raises(EvaluationError, match="connector_observed"):
+        evaluate_action(
+            action=make_action(),
+            policy_set=make_policy_set(),
+            observation=obs,
+            facts_source=UNVERIFIED_INPUT,
+        )

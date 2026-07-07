@@ -40,7 +40,7 @@ calculate_software_blast_radius()
 |---|---|---|---|
 | `scope` | `str` | required | `local`, `team`, `organization`, `critical` |
 | `affected_systems` | `list[str]` | required | non-empty string items |
-| `affected_users` | `int` | required | `>= 0`, not bool |
+| `affected_users` | `int \| null` | required | `null` = unknown; else `>= 0`, not bool |
 | `is_reversible` | `bool` | required | `True` or `False` |
 | `recovery_difficulty` | `str` | required | `trivial`, `easy`, `hard`, `impossible` |
 | `recovery_time_minutes` | `int` | required | `>= 0`, not bool |
@@ -54,8 +54,14 @@ calculate_software_blast_radius()
 
 - `scope` must be one of the four allowed values; any other string raises `BlastRadiusError`.
 - `affected_systems` items must be non-empty strings; `None`, integers, or blank strings are rejected.
-- `affected_users` must be a non-negative `int`. `bool` values are explicitly rejected (`True`/`False`
-  are subclasses of `int` in Python and would otherwise pass silently).
+- `affected_users` is `None` when user impact is unknown; otherwise it must be a non-negative
+  `int` (a `0` is a **trusted zero** explicitly observed by a connector). `bool` values are
+  explicitly rejected (`True`/`False` are subclasses of `int` in Python and would otherwise
+  pass silently). Unknown is never rendered as `0` — the human summary prints
+  "Estimated affected users: unknown". *Unknown user impact is represented as `None` rather
+  than falsely reported as zero, but currently contributes the same numerical risk as a known
+  count of zero* (the risk engine's users signal is an additive aggravator for known-large
+  impact, not a mitigator).
 - `is_reversible` must be `bool`.
 - `recovery_difficulty` must be one of the four allowed values.
 - `recovery_time_minutes` must be a non-negative `int`. `bool` values are rejected.
@@ -373,12 +379,12 @@ sbr = calculate_software_blast_radius(action)
 
 - **Deterministic heuristics only.** There is no dependency graph, call graph, or import analysis.
   A change to `services/auth/` is assumed to affect only `auth`, even if ten other services import it.
-- **No runtime traffic data.** `affected_users` must be supplied by the connector payload.
-  If omitted, it defaults to `0`.
+- **No runtime traffic data.** `affected_users` comes only from a trusted
+  `ConnectorObservation`. Without one it is `null` (unknown) — never a claimed `0`.
 - **No service ownership lookup.** Teams, on-call rotations, and SLAs are not considered.
 - **No external enrichment.** No network calls, database queries, or external APIs are used.
-- **`affected_users` is payload-supplied.** The calculator cannot infer user impact without
-  connector-provided data.
+- **`affected_users` is observation-supplied.** The calculator cannot infer user impact
+  without connector-provided data; unknown impact is reported honestly as `null`.
 - **`calculation_source` is fixed to `"heuristic"` in Phase 0.** More sophisticated sources
   will require new implementations and a version bump.
 - **Path inference is prefix-based.** Only `services/`, `apps/`, `infra/`, and

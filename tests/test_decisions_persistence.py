@@ -285,3 +285,27 @@ def test_decision_audit_metadata_contains_policy_version_request_id_scan_reason_
     assert "payload_scan_stop_reason" in meta
     assert "reasons" in meta
     assert isinstance(meta["reasons"], list)
+
+
+# ── facts_source provenance ───────────────────────────────────────────────────
+
+
+def test_unverified_facts_source_persists_and_round_trips():
+    """The /decisions response and the decision_recorded audit metadata carry
+    the SAME facts_source value — agreement is structural, because the route
+    passes the complete EvaluationResult to persistence."""
+    import json as _json
+
+    client, conn = _setup()
+    response = client.post("/decisions", json=_block_payload(), headers=_headers())
+    assert response.status_code == 200
+
+    body = response.get_json()
+    assert body["facts_source"] == "unverified_input"  # agent self-report path
+
+    row = conn.execute(
+        "SELECT metadata_json FROM audit_log WHERE event_type = 'decision_recorded'"
+    ).fetchone()
+    assert row is not None
+    meta = _json.loads(row["metadata_json"])
+    assert meta["facts_source"] == body["facts_source"] == "unverified_input"

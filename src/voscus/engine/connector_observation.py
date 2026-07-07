@@ -27,13 +27,10 @@ from voscus.engine.validation import (
     validate_non_negative_int,
 )
 
-# Sentinel: 0 means "unknown / no trusted observation", NOT "verified zero users affected".
-# Callers that need to distinguish these cases must check whether a ConnectorObservation
-# with users_affected=0 was explicitly provided, or whether this default was applied.
-# Future work: BlastRadiusConfidence enum (HIGH / MEDIUM / LOW / UNKNOWN) to make
-# the distinction machine-readable downstream.
-UNKNOWN_USERS_AFFECTED: int = 0
-
+# ConnectorObservation.users_affected semantics: None = unknown / no trusted
+# observation; 0 = trusted zero explicitly observed by a connector. The canonical
+# SoftwareBlastRadius output preserves this distinction (affected_users: int | None) —
+# unknown is never converted into a claimed zero.
 _ALLOWED_BOOL_FIELDS = frozenset(
     {
         "secrets_detected",

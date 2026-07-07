@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, NamedTuple
 
 from voscus.engine.action_schema import Action
-from voscus.engine.connector_observation import UNKNOWN_USERS_AFFECTED, ConnectorObservation
+from voscus.engine.connector_observation import ConnectorObservation
 from voscus.engine.serialization import JsonSerializable
 from voscus.engine.validation import (
     ensure_mapping,
@@ -99,7 +99,7 @@ class SoftwareBlastRadius(JsonSerializable):
 
     scope: str
     affected_systems: list[str]
-    affected_users: int
+    affected_users: int | None  # None = unknown (never a claimed zero); 0 = trusted zero
     is_reversible: bool
     recovery_difficulty: str
     recovery_time_minutes: int
@@ -122,9 +122,10 @@ class SoftwareBlastRadius(JsonSerializable):
                     f"SoftwareBlastRadius.affected_systems[{i}] must be a non-empty string"
                 )
 
-        validate_non_negative_int(
-            "SoftwareBlastRadius.affected_users", self.affected_users, BlastRadiusError
-        )
+        if self.affected_users is not None:
+            validate_non_negative_int(
+                "SoftwareBlastRadius.affected_users", self.affected_users, BlastRadiusError
+            )
 
         if not isinstance(self.is_reversible, bool):
             raise BlastRadiusError("SoftwareBlastRadius.is_reversible must be a bool")
@@ -338,7 +339,7 @@ def _calculate_recovery_time(
 def _build_human_summary(  # pylint: disable=too-many-arguments
     systems: list[str],
     scope: str,
-    users: int,
+    users: int | None,
     difficulty: str,
     minutes: int,
     is_reversible: bool,
@@ -357,10 +358,11 @@ def _build_human_summary(  # pylint: disable=too-many-arguments
     else:
         csv = ", ".join(systems)
 
+    users_text = "unknown" if users is None else str(users)
     summary = (
         f"This action affects {n} system(s): {csv}. "
         f"Scope is {scope}. "
-        f"Estimated affected users: {users}. "
+        f"Estimated affected users: {users_text}. "
         f"Recovery is {difficulty} and expected to take {minutes} minutes."
     )
     if not is_reversible:
@@ -388,12 +390,13 @@ def calculate_software_blast_radius(
 
     affected_systems = _infer_affected_systems(action, observation)
 
-    # users_affected: from observation only; UNKNOWN_USERS_AFFECTED (0) when not observed.
-    # This means "unknown" not "verified zero". payload["users_affected"] is NOT read.
+    # users_affected: from observation only; None when not observed — unknown is
+    # never converted into a claimed zero. A trusted 0 from a connector remains 0.
+    # payload["users_affected"] is NOT read.
     if observation is not None and observation.users_affected is not None:
         affected_users = observation.users_affected
     else:
-        affected_users = UNKNOWN_USERS_AFFECTED
+        affected_users = None
 
     scope = _calculate_scope(action, affected_systems, observation)
 

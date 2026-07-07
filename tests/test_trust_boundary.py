@@ -26,11 +26,11 @@ import pytest
 from tests.factories import make_action, make_policy_set
 from voscus.engine.blast_radius import calculate_software_blast_radius
 from voscus.engine.connector_observation import (
-    UNKNOWN_USERS_AFFECTED,
     ConnectorObservation,
     ConnectorObservationError,
 )
 from voscus.engine.orchestrator import evaluate_action
+from voscus.engine.provenance import CONNECTOR_OBSERVED
 from voscus.engine.risk_engine import calculate_operational_risk, calculate_security_risk
 from voscus.engine.types import FinalDecision
 
@@ -133,8 +133,8 @@ def test_blast_radius_does_not_read_risk_payload_fields():
 
     # services payload ignored → fallback to target_system
     assert result.affected_systems == ["github"]
-    # users_affected payload ignored → unknown
-    assert result.affected_users == UNKNOWN_USERS_AFFECTED
+    # users_affected payload ignored → unknown (None, never a claimed zero)
+    assert result.affected_users is None
     # critical payload ignored; execution_scope="local", no infra, no observation → local
     assert result.scope == "local"
     # is_reversible payload ignored; action.reversibility.is_reversible=True → trivial
@@ -185,6 +185,7 @@ def test_adversarial_payload_cannot_reduce_final_decision():
         action=action,
         policy_set=make_policy_set(),
         observation=observation,
+        facts_source=CONNECTOR_OBSERVED,
     )
 
     assert result.decision_result.decision in {FinalDecision.ESCALATE, FinalDecision.BLOCK}, (
@@ -210,7 +211,7 @@ def test_untrusted_payload_only_cannot_increase_safety():
         payload={
             "environment": "staging",   # lie: ignored; context.environment="production" wins
             "services": ["docs"],       # lie: ignored; fallback is target_system
-            "users_affected": 0,        # lie: ignored; UNKNOWN_USERS_AFFECTED is used
+            "users_affected": 0,        # lie: ignored; unknown (None) is used
             "is_reversible": True,      # lie: ignored; action.reversibility.is_reversible=False
             "critical": False,          # lie: ignored
             "recovery_time_minutes": 1, # lie: ignored
@@ -358,7 +359,7 @@ def test_payload_users_affected_ignored_no_observation():
     action = make_action(payload={"users_affected": 500_000})
     result = calculate_software_blast_radius(action)
 
-    assert result.affected_users == UNKNOWN_USERS_AFFECTED
+    assert result.affected_users is None
 
 
 def test_payload_users_affected_ignored_observation_wins():
@@ -623,7 +624,13 @@ def test_evaluate_action_with_observation_is_deterministic():
     )
     policy_set = make_policy_set()
 
-    result1 = evaluate_action(action=action, policy_set=policy_set, observation=obs)
-    result2 = evaluate_action(action=action, policy_set=policy_set, observation=obs)
+    result1 = evaluate_action(
+        action=action, policy_set=policy_set, observation=obs,
+        facts_source=CONNECTOR_OBSERVED,
+    )
+    result2 = evaluate_action(
+        action=action, policy_set=policy_set, observation=obs,
+        facts_source=CONNECTOR_OBSERVED,
+    )
 
     assert result1.to_dict() == result2.to_dict()

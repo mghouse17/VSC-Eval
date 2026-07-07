@@ -2,18 +2,34 @@
 
 The GitHub connector (`voscus.connectors.github.GitHubConnector`) converts GitHub
 webhook events into the canonical Voscus `Action` model plus a `ConnectorObservation`
-of connector-derived facts. It contains no policy or decision logic, makes no network
-requests during normalization, and produces deterministic output.
+of connector-derived facts, and can evaluate them through the core engine in-process.
+It contains no policy or decision logic, makes no network requests, and produces
+deterministic output.
 
 ```python
-from voscus.connectors.github import GitHubConnector
+from voscus.connectors.github import GitHubConnector, GitHubWebhookVerifier
 
 connector = GitHubConnector.from_env()   # reads VOSCUS_GITHUB_TOKEN (optional)
+
+# Normalization only:
 action, observation = connector.normalize_event(
     event_type="push",                   # the X-GitHub-Event header value
     payload=webhook_body,                # parsed JSON webhook payload
     delivery_id=delivery_header,         # the X-GitHub-Delivery header value
 )
+
+# Verified evaluation (authoritative observation):
+verifier = GitHubWebhookVerifier(app.config["VOSCUS_GITHUB_WEBHOOK_SECRET"])
+event = verifier.verify(
+    raw_body=request_bytes,              # EXACT raw request body bytes
+    signature_header=sig_header,         # X-Hub-Signature-256
+    event_type="push",
+    delivery_id=delivery_header,
+)
+result = connector.evaluate_verified(event, policy_set)   # EvaluationResult
+
+# Preview evaluation (advisory; observation withheld):
+result = connector.evaluate_preview("push", webhook_body, policy_set)
 ```
 
 ---
@@ -123,6 +139,110 @@ connector-security task.
 
 ---
 
+## Webhook Verification
+
+`GitHubWebhookVerifier` verifies `X-Hub-Signature-256` over the **exact raw request
+bytes** using HMAC-SHA256 and `hmac.compare_digest`. Its output,
+`VerifiedGitHubEvent`, is the capability that unlocks authoritative observations:
+
+- **Configured secret.** The verifier binds the secret at construction from
+  validated application config
+  (`GitHubWebhookVerifier(app.config["VOSCUS_GITHUB_WEBHOOK_SECRET"])`) — it never
+  reads the environment itself, and there is no per-call secret parameter. A
+  missing/empty secret raises `GitHubWebhookConfigurationError` (a configuration
+  failure, distinct from signature failure). The secret never appears in `repr`,
+  logs, or exceptions.
+- **Factory-only construction.** `VerifiedGitHubEvent` can only be created by
+  `verifier.verify()`; direct construction raises. The capability is
+  **misuse-resistant, not cryptographically non-forgeable against arbitrary code
+  in the same Python process** — the real security boundary is the authenticated
+  ingress layer and trusted configuration. `evaluate_verified` checks the exact
+  type, so subclasses cannot bypass the guard.
+- **Raw-bytes binding.** The event stores the immutable verified `raw_body` and
+  its `body_sha256`; the `payload` property parses the verified bytes fresh on
+  every access, so the parsed mapping can never be substituted or mutated in
+  place of the verified source.
+- **What the signature covers.** The webhook body is cryptographically
+  authenticated. `event_type` and `delivery_id` are transport metadata captured
+  alongside the verified body but are **not** covered by GitHub's body signature;
+  header integrity depends on the TLS-protected ingress path. Normalization
+  performs best-effort event-type compatibility validation (a pull_request body
+  presented as "push" fails required-field validation), but structurally similar
+  event families (create vs delete) are not universally distinguishable this way.
+- **Replay.** Signature verification proves body authenticity, **not freshness or
+  uniqueness**. `VerifiedGitHubEvent.body_fingerprint`
+  (`github:sha256:<digest>`) anchors the future route's bounded replay strategy:
+
+  | Observation | Interpretation |
+  |---|---|
+  | same delivery ID + same digest | duplicate delivery |
+  | same delivery ID + different digest | integrity conflict |
+  | same digest + different delivery ID, inside window | probable replay |
+  | same digest, outside window | not conclusively a replay |
+
+  Replay mitigation must combine the verified-body digest, the delivery ID,
+  receipt time, and a bounded deduplication window, scoped per webhook
+  configuration/tenant/installation. `X-GitHub-Delivery` is unsigned and may only
+  serve as an additional correlation identifier — never the sole uniqueness
+  mechanism.
+- **Body size.** The verifier rejects bodies above 25 MiB (a Voscus
+  defense-in-depth limit) before any hashing or parsing. This cannot replace
+  ingress-level request limits: the future HTTP route must enforce
+  `MAX_CONTENT_LENGTH` while reading the body.
+- **JSON handling.** Malformed JSON, invalid byte encoding, and excessive-nesting
+  failures are normalized to a sanitized `InvalidGitHubEventError`; the body is
+  never echoed into error messages.
+
+## Evaluation
+
+```text
+webhook event
+      ↓
+GitHubWebhookVerifier.verify()          (authenticated path only)
+      ↓
+GitHubConnector.evaluate_preview() / evaluate_verified()
+      ↓
+normalize_event() → (Action, ConnectorObservation)
+      ↓
+evaluate_action(action, policy_set, observation, facts_source)   ← in-process
+      ↓
+EvaluationResult (canonical)
+```
+
+**GitHubConnector performs in-process normalization and evaluation. It does not
+authenticate webhook signatures by itself** — `GitHubWebhookVerifier` does, and
+only its `VerifiedGitHubEvent` output unlocks authoritative observations.
+
+| API | Input | Observation | `facts_source` | Use |
+|---|---|---|---|---|
+| `evaluate_preview(event_type, payload, policy_set, *, delivery_id=None)` | unverified payload | **withheld** (`None`) | `unverified_input` | advisory only |
+| `evaluate_verified(event, policy_set)` | `VerifiedGitHubEvent` | passed to engine | `connector_observed` | authenticated ingestion |
+
+The honest preview guarantee: unverified evaluation withholds authoritative
+connector observations, but the normalized `Action` remains low-trust input and
+still affects structural safeguards (action-type escalation floors) and policy
+evaluation. **Preview results must not be persisted as authenticated decisions.**
+
+Both APIs return the canonical `EvaluationResult` (decision, triggered rules, risk
+scores, canonical `SoftwareBlastRadius`, rich explanation, policy version, payload
+scan stop reason, `facts_source`). Provenance is persisted end-to-end:
+`persist_evaluation(action, evaluation, request_id)` reads `facts_source` from the
+`EvaluationResult` itself, so the API response and the `decision_recorded` audit
+metadata always agree — a contradictory record is structurally impossible.
+Historical audit rows without the field remain readable.
+
+Blast radius is derived by the core engine from `observation.files_changed` — the
+connector adds no inference logic of its own; incomplete file lists expand the
+affected set, never narrow it. User impact is always unknown in Phase 0
+(`affected_users: null`); the connector never fabricates a count.
+
+Dependency injection: the evaluator is injectable via the constructor
+(`GitHubConnector(evaluator=...)`) for test determinism, defaulting to the
+canonical `evaluate_action`. The injected evaluator's result is validated for type
+and matching provenance. `policy_set` arrives per call, mirroring the route
+pattern. A remote connector deployment may call the public API once connector/API
+separation is needed — not implemented.
+
 ## Action Identity and Idempotency
 
 `Action.id` is a deterministic UUIDv5:
@@ -176,8 +296,11 @@ exception messages.
 |---|---|
 | `GitHubConnectorError` | Base class for all connector errors |
 | `UnsupportedGitHubEventError` | Event type or `pull_request` action not supported |
-| `InvalidGitHubEventError` | Payload is not a mapping; malformed timestamp; bad `delivery_id` |
+| `InvalidGitHubEventError` | Payload is not a mapping; malformed timestamp; bad `delivery_id`; oversized or non-JSON-object webhook body |
 | `MissingGitHubFieldError` | Required field absent — message names the dotted path (e.g. `repository.full_name`), never dumps the payload |
+| `GitHubEvaluationError` | A known engine failure during `evaluate_preview`/`evaluate_verified` (chained from the original; sanitized), or the injected evaluator broke its result/provenance contract. Unexpected errors propagate unwrapped |
+| `GitHubSignatureVerificationError` | Webhook signature missing, malformed, or mismatched — one sanitized exception for all signature failures; never contains the secret, the supplied signature, or the body |
+| `GitHubWebhookConfigurationError` | Webhook secret missing/empty — configuration failure, distinct from signature failure |
 | `GitHubAuthenticationError` | Reserved for future authenticated enrichment |
 
 ---
@@ -186,11 +309,21 @@ exception messages.
 
 - **No live API enrichment** — `VOSCUS_GITHUB_TOKEN` is stored but unused; PR file
   lists and sender roles require the authenticated GitHub API (deferred).
+- **No precise user estimate** — user impact is reported as unknown
+  (`affected_users: null`); a repository→services/users configuration mapping is
+  future work. *Unknown user impact is represented as `None` rather than falsely
+  reported as zero, but currently contributes the same numerical risk as a known
+  count of zero.*
+- **No HTTP connector client** — evaluation is in-process only; a remote connector
+  deployment calling the public API is a future boundary.
+- **Normalization alone does not prove webhook authenticity** — only
+  `GitHubWebhookVerifier` does; `evaluate_preview` results are advisory and must
+  not be persisted as authenticated decisions.
+- **No webhook HTTP route yet** — the verifier and capability are ready for it;
+  the route owns `MAX_CONTENT_LENGTH` enforcement and replay deduplication.
 - **`files_changed_complete=False` always** — webhook commit data may be truncated.
 - **No production inference** — `execution_scope` is always `"repository"`;
   deployment-tier mapping requires explicit configuration (future work).
-- **Webhook signature verification deferred** — output must not be treated as
-  `connector_observed` until `X-Hub-Signature-256` verification exists.
 - **Only 4 event types** — `push`, `pull_request`, `create`, `delete`. Not covered:
   `release`, `workflow_run`, `workflow_dispatch`, repository settings/permission
   events, and all other webhook families.

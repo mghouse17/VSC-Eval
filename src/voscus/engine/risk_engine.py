@@ -100,7 +100,7 @@ def calculate_security_risk(
 def calculate_operational_risk(
     action: Action,
     services_affected: int = 0,
-    users_affected: int = 0,
+    users_affected: int | None = None,
     observation: ConnectorObservation | None = None,
 ) -> float:
     """Compute operational risk [0.0, 1.0] from blast radius and environment signals.
@@ -109,16 +109,23 @@ def calculate_operational_risk(
       - production environment (observation or context, NOT payload) → +0.30
       - services_affected > 5                                         → +0.30
       - not action.reversibility.is_reversible                        → +0.40
-      - users_affected > 100_000                                      → +0.20
+      - users_affected is a KNOWN count > 100_000                     → +0.20
 
-    services_affected and users_affected must be non-negative ints; bools are rejected.
+    users_affected=None means unknown user impact. Unknown user impact is
+    represented as None rather than falsely reported as zero, but currently
+    contributes the same numerical risk as a known count of zero — the users
+    signal is an additive aggravator for known-large impact, not a mitigator.
+
+    services_affected must be a non-negative int; users_affected must be a
+    non-negative int or None; bools are rejected in both.
     """
     if not isinstance(action, Action):
         raise RiskEngineError(
             f"action must be an Action instance, got {type(action).__name__!r}"
         )
     _validate_count("services_affected", services_affected)
-    _validate_count("users_affected", users_affected)
+    if users_affected is not None:
+        _validate_count("users_affected", users_affected)
     score = 0.0
     if _is_production(action, observation):
         score += 0.30
@@ -126,7 +133,7 @@ def calculate_operational_risk(
         score += 0.30
     if not action.reversibility.is_reversible:
         score += 0.40
-    if users_affected > 100_000:
+    if users_affected is not None and users_affected > 100_000:
         score += 0.20
     return min(score, 1.0)
 
@@ -182,7 +189,7 @@ def calculate_risk_score(
     action: Action,
     policy_violation: bool = False,
     services_affected: int = 0,
-    users_affected: int = 0,
+    users_affected: int | None = None,
     observation: ConnectorObservation | None = None,
 ) -> RiskScore:
     """Compute a full RiskScore for an action using RISK_ENGINE_WEIGHTS.
@@ -192,6 +199,9 @@ def calculate_risk_score(
       - operational_risk: blast radius, reversibility, and environment
       - compliance_risk:  policy violation flag (0.0 or 0.70)
       - financial_risk:   expected_loss for banking actions (zero-weighted in overall_risk)
+
+    users_affected=None means unknown user impact — see calculate_operational_risk
+    for the unknown-vs-zero semantics.
 
     Risk-relevant signals come from ConnectorObservation (when provided) or from
     action structural fields — never from action.payload.
@@ -203,7 +213,8 @@ def calculate_risk_score(
             f"action must be an Action instance, got {type(action).__name__!r}"
         )
     _validate_count("services_affected", services_affected)
-    _validate_count("users_affected", users_affected)
+    if users_affected is not None:
+        _validate_count("users_affected", users_affected)
     if not isinstance(policy_violation, bool):
         raise RiskEngineError(
             f"policy_violation must be a bool, got {type(policy_violation).__name__!r}"

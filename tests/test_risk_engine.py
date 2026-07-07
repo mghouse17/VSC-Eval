@@ -391,3 +391,21 @@ def test_default_risk_weights_are_not_live_weights():
 
     assert DEFAULT_RISK_WEIGHTS != RISK_ENGINE_WEIGHTS
     assert DEFAULT_RISK_WEIGHTS.operational != RISK_ENGINE_WEIGHTS.operational
+
+
+def test_none_users_affected_is_accepted_and_adds_no_bonus():
+    """None = unknown user impact. Unknown is represented as None rather than
+    falsely reported as zero, but currently contributes the same numerical risk
+    as a known count of zero (the users signal is an additive aggravator for
+    known-large impact, not a mitigator). Bools must not pass as integers."""
+    action = _make_action()
+
+    unknown = calculate_operational_risk(action, users_affected=None)
+    known_zero = calculate_operational_risk(action, users_affected=0)
+    assert unknown == known_zero  # Policy B: identical scoring, honest reporting
+
+    large = calculate_operational_risk(action, users_affected=200_000)
+    assert large == pytest.approx(unknown + 0.20)  # known-large impact aggravates
+
+    with pytest.raises(RiskEngineError):
+        calculate_operational_risk(action, users_affected=True)  # bool rejected

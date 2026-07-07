@@ -19,6 +19,8 @@ from voscus.db.store import (
 )
 from voscus.engine.decision_engine import DecisionResult
 from voscus.engine.explanation_engine import Explanation, TriggeredRule
+from voscus.engine.orchestrator import EvaluationResult
+from voscus.engine.provenance import CONNECTOR_OBSERVED, UNVERIFIED_INPUT
 from voscus.engine.types import FinalDecision, PolicyDecision
 
 # ---------------------------------------------------------------------------
@@ -452,12 +454,15 @@ def test_persist_evaluation_is_atomic(svc, conn):
     )
     explanation = build_explanation(action, dr, sbr)
 
+    evaluation = EvaluationResult(
+        decision_result=dr, blast_radius=sbr, explanation=explanation
+    )
     with patch(
         "voscus.db.service.create_escalation",
         side_effect=sqlite3.OperationalError("escalation fail"),
     ):
         with pytest.raises(sqlite3.OperationalError):
-            svc.persist_evaluation(action, dr, sbr, explanation)
+            svc.persist_evaluation(action, evaluation)
 
     assert conn.execute("SELECT COUNT(*) FROM actions").fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 0
@@ -534,8 +539,11 @@ def test_persist_evaluation_known_scope_does_not_warn(svc, caplog):
     dr = _make_require_approval_result()
     explanation = build_explanation(action, dr, sbr)
 
+    evaluation = EvaluationResult(
+        decision_result=dr, blast_radius=sbr, explanation=explanation
+    )
     with caplog.at_level(logging.WARNING, logger="voscus.db.service"):
-        svc.persist_evaluation(action, dr, sbr, explanation)
+        svc.persist_evaluation(action, evaluation)
 
     assert "Unknown" not in caplog.text
 
@@ -564,8 +572,11 @@ def test_persist_evaluation_unknown_scope_warns_and_falls_back_to_high(svc, conn
     mock_sbr = MagicMock(spec=SoftwareBlastRadius)
     mock_sbr.scope = "unknown_scope"
 
+    evaluation = EvaluationResult(
+        decision_result=dr, blast_radius=mock_sbr, explanation=explanation
+    )
     with caplog.at_level(logging.WARNING, logger="voscus.db.service"):
-        svc.persist_evaluation(action, dr, mock_sbr, explanation)
+        svc.persist_evaluation(action, evaluation)
 
     assert "Unknown blast_radius.scope" in caplog.text
     assert "unknown_scope" in caplog.text
@@ -588,6 +599,72 @@ def test_scope_to_urgency_uses_canonical_scope_values():
     assert _SCOPE_TO_URGENCY["organization"] == "high"
     assert _SCOPE_TO_URGENCY["critical"] == "critical"
     assert set(_SCOPE_TO_URGENCY.keys()) == {"local", "team", "organization", "critical"}
+
+
+def test_connector_observed_facts_source_persists_and_round_trips(conn, svc):
+    """persist_evaluation records evaluation.facts_source in the decision_recorded
+    audit metadata — round-trips for the connector_observed value."""
+    action = make_action()
+    dr = _make_decision_result()
+    evaluation = EvaluationResult(
+        decision_result=dr,
+        blast_radius=make_blast_radius(),
+        explanation=_make_explanation(),
+        facts_source=CONNECTOR_OBSERVED,
+    )
+
+    svc.persist_evaluation(action, evaluation)
+
+    row = conn.execute(
+        "SELECT metadata_json FROM audit_log WHERE event_type = 'decision_recorded'"
+    ).fetchone()
+    meta = json.loads(row["metadata_json"])
+    assert meta["facts_source"] == CONNECTOR_OBSERVED
+
+
+def test_persisted_facts_source_matches_evaluation_result(conn, svc):
+    """Structural-agreement regression: the audit value equals
+    evaluation.facts_source — the old two-parameter mismatch (result says one
+    thing, audit another) is no longer expressible through the API."""
+    action = make_action()
+    evaluation = EvaluationResult(
+        decision_result=_make_decision_result(),
+        blast_radius=make_blast_radius(),
+        explanation=_make_explanation(),
+        facts_source=UNVERIFIED_INPUT,
+    )
+
+    svc.persist_evaluation(action, evaluation)
+
+    row = conn.execute(
+        "SELECT metadata_json FROM audit_log WHERE event_type = 'decision_recorded'"
+    ).fetchone()
+    meta = json.loads(row["metadata_json"])
+    assert meta["facts_source"] == evaluation.facts_source
+
+
+def test_historical_null_facts_source_remains_readable(conn, svc):
+    """Audit rows written before the facts_source field existed carry no such
+    key in their metadata — they must remain readable (read compatibility;
+    only new writes are strict)."""
+    from voscus.db.store import append_audit_event
+
+    action_id = svc.log_action(make_action())
+    with conn:
+        append_audit_event(
+            conn,
+            action_id=action_id,
+            event_type="decision_recorded",
+            actor_type="system",
+            actor_id="voscus",
+            metadata={"audit_schema_version": "1.0"},  # no facts_source key
+        )
+
+    trail = svc.get_audit_trail(filters={"action_id": action_id})
+    decision_rows = [r for r in trail if r["event_type"] == "decision_recorded"]
+    assert len(decision_rows) == 1
+    meta = json.loads(decision_rows[0]["metadata_json"])
+    assert "facts_source" not in meta  # historical shape, still readable
 
 
 def test_record_decision_persists_canonical_blast_radius_shape(conn, svc):

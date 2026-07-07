@@ -13,7 +13,6 @@ from voscus.engine.action_schema import (
     validate_action_dict,
 )
 from voscus.engine.connector_observation import (
-    UNKNOWN_USERS_AFFECTED,
     ConnectorObservation,
     ConnectorObservationError,
 )
@@ -79,9 +78,16 @@ from voscus.engine.risk_engine import (
     calculate_security_risk,
 )
 from voscus.engine.orchestrator import EvaluationError, EvaluationResult, evaluate_action
+from voscus.engine.provenance import (
+    CONNECTOR_OBSERVED,
+    UNVERIFIED_INPUT,
+    VALID_FACTS_SOURCES,
+)
 
 __all__ = [
-    "UNKNOWN_USERS_AFFECTED",
+    "CONNECTOR_OBSERVED",
+    "UNVERIFIED_INPUT",
+    "VALID_FACTS_SOURCES",
     "ConnectorObservation",
     "ConnectorObservationError",
     "ACTION_FIELDS",
