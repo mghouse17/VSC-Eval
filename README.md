@@ -55,6 +55,15 @@ network requests, and contains no policy logic. See
 [docs/connectors/github.md](docs/connectors/github.md) for the event mapping,
 trust model, and current limitations.
 
+## CLI
+
+`python -m voscus evaluate --action-json action.json` locally preview-evaluates
+a canonical `Action` through the same engine path as `POST /evaluate` — no
+connector observation, `facts_source=unverified_input`, nothing persisted. Run
+it from the repository root (the default `--policy` path is resolved relative
+to the current working directory) or pass `--policy path/to/policy.yaml`
+explicitly. See [docs/cli.md](docs/cli.md) for flags, exit codes, and examples.
+
 ## Project Structure
 
 ```text

@@ -187,6 +187,8 @@ def test_decisions_endpoint_engine_error_returns_500(caplog):
     assert body["error"]["code"] == "engine_error"
     assert body["error"]["message"] == "Decision engine failed"
     assert "internal-secret-policy-path" not in response.get_data(as_text=True)
+    # The redaction guarantee covers logs, not just the HTTP response.
+    assert "internal-secret-policy-path" not in caplog.text
 
     records = [
         r
@@ -194,8 +196,28 @@ def test_decisions_endpoint_engine_error_returns_500(caplog):
         if r.name == "voscus.routes.decisions" and r.levelno == logging.ERROR
     ]
     assert len(records) == 1
-    assert records[0].getMessage() == "Decision engine failed"
-    assert records[0].exc_info is not None
+    assert records[0].getMessage() == "voscus.decisions.engine_failure"
+    assert records[0].exception_type == "RiskEngineError"
+    assert records[0].exc_info is None  # metadata-only — no traceback logged
+
+
+def test_decisions_blast_radius_error_during_evaluation_returns_500():
+    """A BlastRadiusError raised during evaluation (not construction) is a
+    runtime engine failure — 500, not the 400 used for construction failures."""
+    from unittest.mock import patch
+
+    from voscus.engine.blast_radius import BlastRadiusError
+
+    with patch(
+        "voscus.routes.decisions.evaluate_action",
+        side_effect=BlastRadiusError("runtime blast-radius failure"),
+    ):
+        response = _client().post("/decisions", json=_valid_payload(), headers=_headers())
+
+    assert response.status_code == 500
+    body = response.get_json()
+    assert body["error"]["code"] == "engine_error"
+    assert "runtime blast-radius failure" not in response.get_data(as_text=True)
 
 
 def test_action_parsed_exactly_once_and_identity_preserved():

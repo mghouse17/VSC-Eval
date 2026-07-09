@@ -2,15 +2,19 @@
 
 import atexit
 from pathlib import Path
+from uuid import uuid4
 
-from flask import Flask
+from flask import Flask, g
+from werkzeug.exceptions import HTTPException
 
 from voscus.config import Config
 from voscus.db import DatabaseService, connect_db, initialize_db
 from voscus.policy_provider import PolicyProvider
 from voscus.routes.admin import admin_blueprint
 from voscus.routes.decisions import decisions_blueprint
+from voscus.routes.evaluate import evaluate_blueprint, register_completion_logger
 from voscus.routes.health import health_blueprint
+from voscus.routes.support import error_response, inject_request_id
 
 
 def create_app(config_object: type[Config] = Config) -> Flask:
@@ -46,4 +50,26 @@ def create_app(config_object: type[Config] = Config) -> Flask:
     app.register_blueprint(health_blueprint)
     app.register_blueprint(decisions_blueprint)
     app.register_blueprint(admin_blueprint)
+    app.register_blueprint(evaluate_blueprint)
+    register_completion_logger(app)
+
+    @app.errorhandler(Exception)
+    def handle_unexpected_error(exc: Exception):
+        # Global redaction guarantee: intercepts BEFORE Flask's default
+        # exception logging, so an unexpected error's message and traceback
+        # never reach Voscus-owned application logs or the HTTP response —
+        # only the exception class does. HTTPException instances (404, 405,
+        # 413, etc.) keep their own standard semantics and are not converted.
+        if isinstance(exc, HTTPException):
+            return exc
+        request_id = getattr(g, "voscus_request_id", None) or str(uuid4())
+        g.voscus_request_id = request_id
+        g.voscus_error_code = "internal_error"
+        app.logger.error(
+            "voscus.internal_error",
+            extra={"request_id": request_id, "exception_type": type(exc).__name__},
+        )
+        response = error_response(500, "internal_error", "An internal error occurred")
+        return inject_request_id(response, request_id)
+
     return app

@@ -3,52 +3,36 @@
 from __future__ import annotations
 
 import logging
-import re as _re
-from uuid import uuid4
 
-from flask import Blueprint, current_app, jsonify, request
-from werkzeug.exceptions import RequestEntityTooLarge
+from flask import Blueprint, current_app, jsonify
 
 from voscus.db import DatabaseService
 from voscus.engine.action_schema import Action, ActionValidationError
 from voscus.engine.blast_radius import BlastRadiusError
-from voscus.engine.decision_engine import DecisionEngineError
-from voscus.engine.orchestrator import EvaluationContext, EvaluationError, evaluate_action
-from voscus.engine.policy_engine import PolicyEvaluationStats, PolicyValidationError
-from voscus.engine.risk_engine import RiskEngineError
+from voscus.engine.orchestrator import EvaluationContext, evaluate_action
+from voscus.engine.policy_engine import PolicyEvaluationStats
 from voscus.policy_provider import PolicyProvider
 from voscus.routes.support import (
+    ENGINE_EVALUATION_ERRORS,
+    apply_body_request_id,
     check_agent_api_key,
     error_response,
+    inject_request_id,
     load_json_object_request,
+    request_id_error,
     require_agent_for_action,
+    resolve_header_request_id,
 )
+from werkzeug.exceptions import RequestEntityTooLarge
 
 _log = logging.getLogger(__name__)
 
 decisions_blueprint = Blueprint("decisions", __name__)
 
-# ASCII printable characters only (0x20 space through 0x7E tilde).
-# Rejects control characters (newlines, carriage returns, null bytes, etc.)
-# before they can reach audit logs or downstream systems.
-_REQUEST_ID_RE = _re.compile(r"^[\x20-\x7E]+$")
-_REQUEST_ID_MAX_LEN = 128
-
-
-def _inject_rid(response, request_id: str):
-    """Patch request_id into the JSON body of an existing Response object."""
-    body = response.get_json(force=True, silent=True)
-    if isinstance(body, dict):
-        body["request_id"] = request_id
-        new_response = jsonify(body)
-        new_response.status_code = response.status_code
-        return new_response
-    return response
-
-
-def _make_rid_error(status: int, code: str, message: str, request_id: str):
-    response = error_response(status, code, message)
-    return _inject_rid(response, request_id)
+# Aliases retained so existing call sites / test patch targets are unaffected
+# by the move of these helpers into routes/support.py.
+_inject_rid = inject_request_id
+_make_rid_error = request_id_error
 
 
 @decisions_blueprint.errorhandler(RequestEntityTooLarge)
@@ -60,21 +44,9 @@ def handle_request_entity_too_large(_: RequestEntityTooLarge):
 def create_decision():  # pylint: disable=too-many-return-statements
     # --- Step 1: Extract/validate request_id from header BEFORE auth ---
     # This ensures every response — including auth failures — carries a stable request_id.
-    _header_rid = request.headers.get("X-Request-ID", "").strip()
-    if _header_rid:
-        if len(_header_rid) > _REQUEST_ID_MAX_LEN:
-            return _make_rid_error(
-                400, "invalid_request_id",
-                "X-Request-ID must not exceed 128 characters",
-                str(uuid4()),
-            )
-        if not _REQUEST_ID_RE.match(_header_rid):
-            return _make_rid_error(
-                400, "invalid_request_id",
-                "X-Request-ID must contain only printable ASCII characters",
-                str(uuid4()),
-            )
-    request_id: str = _header_rid if _header_rid else str(uuid4())
+    request_id, header_present, rid_error = resolve_header_request_id()
+    if rid_error is not None:
+        return rid_error
 
     # --- Auth ---
     auth_result = check_agent_api_key()
@@ -90,28 +62,10 @@ def create_decision():  # pylint: disable=too-many-return-statements
     assert auth_result.principal is not None
 
     # --- Step 2: Body request_id override (only when header was absent) ---
-    if not _header_rid:
-        body_rid = data.get("request_id")
-        if body_rid is not None:
-            if not isinstance(body_rid, str) or not body_rid.strip():
-                return _make_rid_error(
-                    400, "invalid_request_id",
-                    "request_id must be a non-empty string",
-                    request_id,
-                )
-            if len(body_rid) > _REQUEST_ID_MAX_LEN:
-                return _make_rid_error(
-                    400, "invalid_request_id",
-                    "request_id must not exceed 128 characters",
-                    request_id,
-                )
-            if not _REQUEST_ID_RE.match(body_rid):
-                return _make_rid_error(
-                    400, "invalid_request_id",
-                    "request_id must contain only printable ASCII characters",
-                    request_id,
-                )
-            request_id = body_rid.strip()
+    if not header_present:
+        request_id, body_rid_error = apply_body_request_id(data, request_id)
+        if body_rid_error is not None:
+            return body_rid_error
 
     # --- Agent authorization ---
     action_data = data["action"]
@@ -126,20 +80,36 @@ def create_decision():  # pylint: disable=too-many-return-statements
     policy_set = provider.get()
     policy_stats = PolicyEvaluationStats()
 
+    # Construction and evaluation use SEPARATE exception scopes: a
+    # BlastRadiusError raised while building the Action (a caller-controlled
+    # validation failure) must stay 400. A BlastRadiusError raised during
+    # evaluate_action() (a runtime engine failure) is a server-side problem —
+    # sharing one scope with the construction handler would misclassify it.
     try:
         action = Action.from_dict(action_data)
-        result = evaluate_action(
-            action=action,
-            policy_set=policy_set,
-            context=EvaluationContext(policy_stats=policy_stats),
-        )
     # ActionValidationError and BlastRadiusError produce structured field-validation
     # messages that are safe for client exposure. If these types ever acquire rich
     # messages containing internal state, sanitize str(exc) here.
     except (ActionValidationError, BlastRadiusError) as exc:
         return _make_rid_error(400, "invalid_action", str(exc), request_id)
-    except (RiskEngineError, PolicyValidationError, DecisionEngineError, EvaluationError):
-        _log.exception("Decision engine failed")
+
+    try:
+        result = evaluate_action(
+            action=action,
+            policy_set=policy_set,
+            context=EvaluationContext(policy_stats=policy_stats),
+        )
+    except ENGINE_EVALUATION_ERRORS as exc:
+        # Metadata-only: the redaction guarantee covers logs, not just the
+        # HTTP response. Never log the exception message or a traceback.
+        _log.error(
+            "voscus.decisions.engine_failure",
+            extra={
+                "request_id": request_id,
+                "action_id": str(action.id),
+                "exception_type": type(exc).__name__,
+            },
+        )
         return _make_rid_error(500, "engine_error", "Decision engine failed", request_id)
 
     # --- Persistence ---
@@ -156,10 +126,12 @@ def create_decision():  # pylint: disable=too-many-return-statements
         )
     except Exception as exc:
         _log.error(
-            "voscus.decisions.persistence_error request_id=%s error=%s",
-            request_id,
-            exc,
-            exc_info=True,
+            "voscus.decisions.persistence_error",
+            extra={
+                "request_id": request_id,
+                "action_id": str(action.id),
+                "exception_type": type(exc).__name__,
+            },
         )
         return _make_rid_error(500, "persistence_error", "Failed to persist decision record", request_id)
 

@@ -1,0 +1,16 @@
+schema_version: "0.2.0"
+policy_version: "evaluate-cli-test-1"
+name: "evaluate-cli-test"
+source: "tests"
+
+hard_blocks: []
+
+require_approval:
+  - id: "escalate-sandbox-config"
+    description: "Deterministic escalation rule owned by the CLI tests."
+    conditions:
+      target_system: "sandbox"
+      action_type: "config_change"
+    reason: "Test-owned escalation rule."
+
+warn: []

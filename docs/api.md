@@ -1,0 +1,248 @@
+# HTTP API Reference
+
+Voscus Core exposes a small set of Flask routes. This document covers the
+request/response contract, trust model, error shape, and operational
+conventions shared across them.
+
+---
+
+## Routes overview
+
+| Route | Method | Auth | Persists? | Purpose |
+|---|---|---|---|---|
+| `/health` | GET | none | no | Liveness/readiness probe |
+| `/decisions` | POST | agent API key | **yes** | Authenticated, audited evaluation |
+| `/evaluate` | POST | agent API key | **no** | Unverified preview evaluation |
+| `/admin/reload-policy` | POST | admin key | no | Hot-reload the active policy file |
+
+---
+
+## POST /evaluate
+
+Evaluates a caller-supplied `Action` through the canonical policy → risk →
+blast-radius → decision → explanation pipeline and returns the result. Nothing
+is written to the database.
+
+> **`/evaluate` evaluates caller-supplied actions as unverified preview
+> input. It does not authenticate connector observations. Authenticated
+> GitHub webhook evaluation uses the verified webhook ingestion path.**
+
+### Auth
+
+`X-Voscus-API-Key: <agent key>` — same header and key set as `/decisions`.
+The authenticated agent's id must match `action.agent_id`.
+
+### Request
+
+```http
+POST /evaluate
+Content-Type: application/json
+X-Voscus-API-Key: <agent key>
+X-Request-ID: <optional, printable ASCII, <= 128 chars>
+```
+
+```json
+{
+  "action": { "...": "canonical Action fields — see schemas/action.schema.json" },
+  "request_id": "optional-string, used only when X-Request-ID header is absent"
+}
+```
+
+The top-level request body accepts **exactly** `action` and `request_id` — an
+allowlist, not a denylist. Any other top-level field (`facts_source`,
+`observation`, `decision`, `risk_scores`, `blast_radius`, `policy_set`,
+`policy_version`, `escalation`, or anything else) is rejected with
+`400 invalid_request`. The server derives every evaluation field itself;
+callers cannot select a decision, inject risk data, or choose a policy.
+
+Fields inside `action.payload` are never trusted for risk or blast-radius
+calculations — a caller claiming `"users_affected": 500000` or
+`"environment": "production"` in the payload has no effect on the result.
+
+### Response — 200
+
+The canonical `EvaluationResult` serialization, plus `request_id`:
+
+```json
+{
+  "decision": "ALLOW",
+  "triggered_rules": [],
+  "risk_scores": {
+    "security_risk": 0.0,
+    "operational_risk": 0.0,
+    "compliance_risk": 0.0,
+    "financial_risk": 0.0,
+    "overall_risk": 0.0,
+    "weights": { "security": 0.15, "operational": 0.8, "compliance": 0.05, "financial": 0.0 }
+  },
+  "blast_radius": {
+    "scope": "team",
+    "affected_systems": ["github"],
+    "affected_users": null,
+    "is_reversible": true,
+    "recovery_difficulty": "easy",
+    "recovery_time_minutes": 30,
+    "human_summary": "This action affects 1 system(s): github. Scope is team. Estimated affected users: unknown. Recovery is easy and expected to take 30 minutes.",
+    "version": "1.0",
+    "calculation_source": "heuristic"
+  },
+  "explanation": "Allowed because no blocking policy matched and overall risk is within threshold",
+  "policy_decision": "ALLOW",
+  "risk_threshold_triggered": null,
+  "policy_version": "2026.06.09",
+  "payload_scan_stop_reason": null,
+  "reasons": [],
+  "rich_explanation": {
+    "triggered_rule": null,
+    "relevance": "No policy rule directly triggered. The explanation is derived from risk assessment and blast-radius context.",
+    "blast_radius_summary": "This action affects 1 system(s): github. Scope is team. Estimated affected users: unknown. Recovery is easy and expected to take 30 minutes.",
+    "recommended_action": "Proceed with the action.",
+    "narrative": "Agent is modifying repo:org/project. This action is within current policy and risk bounds. Decision: ALLOW. Therefore: Proceed with the action.",
+    "version": "1.0",
+    "source": "template"
+  },
+  "facts_source": "unverified_input",
+  "request_id": "178270e7-6e81-4e7d-b0c6-8955d1fadf2e"
+}
+```
+
+(Captured from a real `POST /evaluate` call against the test-owned policy
+fixture — field values will differ for other actions/policies, but the shape
+is exact.)
+
+Notes:
+
+- **`decision`** always uses the canonical vocabulary — `ALLOW`, `WARN`,
+  `ESCALATE`, `BLOCK`. Never the legacy `REQUIRE_APPROVAL`.
+- **`blast_radius.affected_users`** is nullable. `null` means unknown user
+  impact — a webhook or a caller-supplied action cannot prove how many users
+  are affected. It is never rendered as a fabricated `0`.
+- **`facts_source`** is always `"unverified_input"` on this endpoint (see
+  Trust Model below). It is present on every successful response.
+- There is **no separate `escalation` object**. Escalation is expressed
+  entirely through `"decision": "ESCALATE"` plus `triggered_rules` /
+  `reasons`; the canonical `EvaluationResult` has no such field, and this
+  endpoint does not fabricate one.
+
+### Trust model
+
+`/evaluate` calls the engine with:
+
+```python
+evaluate_action(
+    action=action,
+    policy_set=policy_set,
+    observation=None,
+    facts_source=UNVERIFIED_INPUT,
+)
+```
+
+`observation` is always `None` — the endpoint never constructs a
+`ConnectorObservation` from request data, and `facts_source` is always
+`"unverified_input"`, never `"connector_observed"`. This is not merely a
+label: the normalized `Action` itself remains low-trust input and still
+affects structural safeguards (e.g. the `data_mutate` / `permission_grant`
+action-type escalation floor) and policy evaluation — a caller cannot use
+`/evaluate` to get an authoritative, connector-observed result. Authenticated
+GitHub webhook evaluation (with a real `ConnectorObservation` and
+`facts_source="connector_observed"`) goes through
+`voscus.connectors.github.GitHubConnector.evaluate_verified`, not this route.
+
+### Status codes
+
+| Status | Code | When |
+|---|---|---|
+| 200 | — | Evaluation completed |
+| 400 | `invalid_json` | Body missing, empty, or malformed JSON |
+| 400 | `invalid_request` | Non-object body; missing `action`; unsupported top-level field |
+| 400 | `invalid_action` | `action` failed canonical validation — message is always the generic `"The action payload is invalid"`, never the raw validation exception text |
+| 400 | `invalid_request_id` | `X-Request-ID` header or body `request_id` is malformed |
+| 401 | `missing_api_key` | No `X-Voscus-API-Key` header |
+| 403 | `invalid_api_key` | Key does not match any configured agent |
+| 403 | `agent_id_mismatch` | Authenticated agent does not match `action.agent_id` |
+| 413 | `payload_too_large` | Body exceeds `VOSCUS_MAX_CONTENT_LENGTH` |
+| 415 | *(Werkzeug default)* | No `Content-Type` header at all — inherited framework behavior, shared with `/decisions`; not a Voscus-defined contract |
+| 503 | `policy_not_loaded` | No policy provider configured, or the current snapshot is unavailable |
+| 500 | `evaluation_error` | A known engine or policy-loading failure — the validated action could not be evaluated (sanitized; exception message never included) |
+| 500 | `internal_error` | An unexpected application failure — caught by the global exception handler (sanitized; exception message never included) |
+
+Every response — success or error — carries `request_id` in the JSON body.
+
+### Request-ID behavior
+
+Same convention as `/decisions`: `X-Request-ID` header is validated
+(printable ASCII, ≤ 128 chars) and echoed back in the JSON body as
+`request_id`. If the header is absent, an optional body `request_id` field is
+used instead (same validation); if neither is present, a fresh UUID4 is
+generated. There is **no response header** for the request id — it is a body
+field only.
+
+### Request size
+
+Governed by `VOSCUS_MAX_CONTENT_LENGTH` (`MAX_CONTENT_LENGTH` in Flask config;
+default 1 MiB). Oversized bodies return `413 payload_too_large` before the
+body is parsed.
+
+### Logging and redaction
+
+Every completed `/evaluate` request produces exactly one structured
+`voscus.evaluate.request_completed` log record containing: request id, route,
+method, HTTP status, and — when available — action id, action type, decision,
+policy version, facts source, and the stable error code. This holds for
+*every* response shape, including auth failures, validation failures, `413`,
+`503`, sanitized `500`s, and unexpected errors reaching the global exception
+handler.
+
+**Never logged:** the request body, the action payload, the response body,
+API keys, tokens, or raw exception messages/tracebacks. Known engine and
+policy-loading failures log only the exception **class name**
+(`exception_type`), never `str(exc)`. This redaction guarantee is enforced by
+a global `Exception` handler that intercepts before Flask's default exception
+logging, so it also covers exceptions the route itself doesn't catch.
+
+### Preview vs. audited evaluation
+
+`/evaluate` never calls `persist_evaluation`. No row is written to `actions`,
+`decisions`, `escalations`, or `audit_log`. If you need a durable, audited
+record — including for GitHub webhook automation — use `POST /decisions` (or
+the future authenticated webhook ingestion path), not `/evaluate`.
+
+---
+
+## Shared conventions (all authenticated routes)
+
+### Error shape
+
+```json
+{
+  "error": { "code": "stable_snake_case_code", "message": "Human-readable message" },
+  "request_id": "..."
+}
+```
+
+`code` is a stable identifier safe to branch on programmatically. `message` is
+for humans and is never a raw Python exception string.
+
+### `/decisions` behavior note (this task)
+
+As part of adding `/evaluate`, `/decisions` now uses the same engine-error
+exception classification and separates action construction from evaluation
+into distinct exception-handling scopes. This is an intentional, externally
+visible behavior change: a `BlastRadiusError` raised while *constructing* the
+`Action` remains `400 invalid_action` (a caller-controlled validation
+failure); the same exception type raised *during evaluation* (a runtime
+engine failure) is now classified as the sanitized `500 engine_error`, like
+every other engine-domain exception. No prior test pinned the old mapping.
+
+---
+
+## Not implemented in this repository
+
+- **No OpenAPI / JSON Schema for API responses.** `schemas/action.schema.json`
+  documents the canonical `Action` **input** shape only; this document is the
+  source of truth for the response contract.
+- **No HTTP connector client.** Connectors (e.g. GitHub) call the evaluation
+  engine in-process; they do not call `/evaluate` or `/decisions` over HTTP.
+- **No caller-selectable policy.** The policy snapshot is always the server's
+  active `PolicyProvider` state; there is no way to select or override it per
+  request.
