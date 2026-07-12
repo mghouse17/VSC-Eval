@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any
+from uuid import UUID
 
 _log = logging.getLogger(__name__)
 
+from voscus.db.audit_hash import canonicalize_audit_row, compute_entry_hash
+from voscus.db.errors import (
+    ApprovalAlreadyResolvedError,
+    ApprovalNotFoundError,
+    ApprovalValidationError,
+)
 from voscus.db.store import (
     DatabaseError,
+    EscalationNotPendingError,
     append_audit_event,
     create_escalation,
     record_action,
@@ -35,6 +45,47 @@ _AUDIT_FILTER_COLUMNS: frozenset[str] = frozenset(
 )
 
 _VALID_REVIEW_DECISIONS: frozenset[str] = frozenset({"approved", "rejected"})
+
+_MAX_REASON_LENGTH = 2000
+_MAX_REVIEWER_LENGTH = 320
+_MAX_APPROVALS_LIST_LIMIT = 1000
+_APPROVAL_OUTCOMES: frozenset[str] = frozenset({"approved", "rejected"})
+
+_JOINED_APPROVAL_SELECT = """
+    SELECT e.escalation_id, e.decision_id, e.role, e.urgency,
+           e.status, e.created_at, e.resolved_at,
+           d.decision, d.policy_version, d.risk_scores_json,
+           a.action_id, a.action_type, a.agent_id
+    FROM escalations e
+    JOIN decisions d ON e.decision_id = d.decision_id
+    JOIN actions a ON d.action_id = a.action_id
+    WHERE e.escalation_id = ?
+"""
+
+
+def _overall_risk_from_json(risk_scores_json: str) -> float | None:
+    """Fail-closed decode of the persisted overall_risk value.
+
+    json.loads accepts NaN/Infinity/-Infinity by default (a non-standard
+    extension), so a corrupted stored value could otherwise parse to a
+    "valid" float undetected — math.isfinite() plus the canonical [0, 1]
+    range check close that gap.
+    """
+    try:
+        decoded = json.loads(risk_scores_json)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise DatabaseError("Stored risk scores are invalid") from exc
+    if not isinstance(decoded, dict):
+        raise DatabaseError("Stored risk scores are invalid")
+    value = decoded.get("overall_risk")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise DatabaseError("Stored overall risk is invalid")
+    numeric_value = float(value)
+    if not math.isfinite(numeric_value) or not 0.0 <= numeric_value <= 1.0:
+        raise DatabaseError("Stored overall risk is invalid")
+    return numeric_value
 
 
 class DatabaseService:
@@ -377,6 +428,163 @@ class DatabaseService:
             return self.approve_action(decision_id, human_id=human_id, feedback=feedback)
         return self.reject_action(decision_id, human_id=human_id, feedback=feedback)
 
+    def resolve_approval(  # pylint: disable=too-many-branches,too-many-statements
+        self,
+        *,
+        approval_id: str,
+        outcome: str,
+        reason: str,
+        reviewed_by: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve a pending ESCALATE approval (voscus approvals approve/reject).
+
+        approval_id is the escalation_id, canonicalized to a UUID. outcome must
+        be "approved" or "rejected". reason is required; reviewed_by is an
+        optional, self-asserted audit label — this service has no identity
+        verification mechanism, so reviewed_by is never treated as an
+        authenticated identity.
+
+        The conditional UPDATE inside resolve_escalation() is the sole arbiter
+        of a resolution race: no busy-timeout/retry logic is added, and a
+        losing concurrent caller receives an approval-domain result
+        (ApprovalAlreadyResolvedError), not a raw database error.
+
+        Everything after the conditional UPDATE succeeds runs inside the SAME
+        transaction and is fail-closed: any inconsistency between what was
+        requested and what was actually persisted rolls back the status
+        transition too. A resolution whose own audit event cannot be fully
+        verified is not considered to have succeeded at all.
+        """
+        approval_id = approval_id.strip() if isinstance(approval_id, str) else ""
+        if not approval_id:
+            raise ApprovalValidationError("approval_id must not be empty")
+        try:
+            approval_id = str(UUID(approval_id))
+        except ValueError:
+            raise ApprovalValidationError("approval_id must be a valid UUID") from None
+
+        if not isinstance(outcome, str) or outcome not in _APPROVAL_OUTCOMES:
+            raise ApprovalValidationError(
+                f"outcome must be one of {sorted(_APPROVAL_OUTCOMES)!r}"
+            )
+        if not isinstance(reason, str) or not reason.strip():
+            raise ApprovalValidationError("reason must not be empty")
+        reason = reason.strip()
+        if len(reason) > _MAX_REASON_LENGTH:
+            raise ApprovalValidationError(
+                f"reason must not exceed {_MAX_REASON_LENGTH} characters"
+            )
+        if reviewed_by is not None:
+            if not isinstance(reviewed_by, str) or not reviewed_by.strip():
+                raise ApprovalValidationError("reviewed_by must be a non-empty string or None")
+            reviewed_by = reviewed_by.strip()
+            if len(reviewed_by) > _MAX_REVIEWER_LENGTH:
+                raise ApprovalValidationError(
+                    f"reviewed_by must not exceed {_MAX_REVIEWER_LENGTH} characters"
+                )
+
+        with self._conn:
+            try:
+                audit_id = resolve_escalation(
+                    self._conn,
+                    approval_id,
+                    status=outcome,
+                    human_review={
+                        "reviewer": reviewed_by,
+                        "decision": outcome,
+                        "feedback": reason,
+                        "reviewer_identity_source": "cli_self_asserted",
+                    },
+                )
+            except EscalationNotPendingError:
+                row = self._conn.execute(
+                    "SELECT status FROM escalations WHERE escalation_id = ?",
+                    (approval_id,),
+                ).fetchone()
+                if row is None:
+                    raise ApprovalNotFoundError(f"approval {approval_id!r} not found") from None
+                if row["status"] not in _APPROVAL_OUTCOMES:
+                    raise DatabaseError("Stored approval status is invalid") from None
+                raise ApprovalAlreadyResolvedError(
+                    f"approval {approval_id!r} is already resolved"
+                ) from None
+
+            # Everything below is inside the SAME open transaction as the status
+            # UPDATE + audit INSERT above. Any failure rolls back the status
+            # transition too: a resolution whose own audit event cannot be
+            # fully verified is not considered to have succeeded.
+            if audit_id is None:
+                raise DatabaseError("Resolved approval did not produce an audit record")
+
+            row = self._conn.execute(_JOINED_APPROVAL_SELECT, (approval_id,)).fetchone()
+            if row is None:
+                raise DatabaseError("Resolved approval record could not be loaded")
+            if row["decision"] != "ESCALATE":
+                raise DatabaseError("Resolved approval is linked to an invalid decision")
+            if row["status"] != outcome:
+                raise DatabaseError("Resolved approval status is inconsistent")
+            if row["resolved_at"] is None:
+                raise DatabaseError("Resolved approval timestamp is missing")
+
+            audit_row = self._conn.execute(
+                "SELECT audit_id, event_type, actor_type, actor_id, decision_id,"
+                " action_id, escalation_id, decision, triggered_rules_json,"
+                " risk_scores_json, blast_radius_json, human_review_json,"
+                " metadata_json, created_at, previous_hash, entry_hash"
+                " FROM audit_log WHERE audit_id = ?",
+                (audit_id,),
+            ).fetchone()
+            if audit_row is None:
+                raise DatabaseError("Resolved approval audit record could not be loaded")
+            if audit_row["event_type"] != "escalation_resolved":
+                raise DatabaseError("Resolved approval audit event type is unexpected")
+            if audit_row["decision"] != row["decision"]:
+                raise DatabaseError("Resolved approval audit decision is inconsistent")
+            expected_actor_id = reviewed_by or "unknown"
+            if audit_row["actor_type"] != "human":
+                raise DatabaseError("Resolved approval audit actor type is inconsistent")
+            if audit_row["actor_id"] != expected_actor_id:
+                raise DatabaseError("Resolved approval audit actor is inconsistent")
+            if (
+                audit_row["decision_id"] != row["decision_id"]
+                or audit_row["action_id"] != row["action_id"]
+                or audit_row["escalation_id"] != approval_id
+            ):
+                raise DatabaseError("Resolved approval audit linkage is inconsistent")
+
+            try:
+                human_review = json.loads(audit_row["human_review_json"])
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise DatabaseError("Resolved approval audit data is invalid") from exc
+            if not isinstance(human_review, dict):
+                raise DatabaseError("Resolved approval audit data is invalid")
+            if human_review.get("decision") != outcome:
+                raise DatabaseError("Resolved approval audit outcome is inconsistent")
+            if human_review.get("feedback") != reason:
+                raise DatabaseError("Resolved approval audit reason is inconsistent")
+            if human_review.get("reviewer") != reviewed_by:
+                raise DatabaseError("Resolved approval audit reviewer is inconsistent")
+            if human_review.get("reviewer_identity_source") != "cli_self_asserted":
+                raise DatabaseError("Resolved approval audit provenance tag is inconsistent")
+
+            if audit_row["entry_hash"] is None or audit_row["previous_hash"] is None:
+                raise DatabaseError(
+                    "Resolved approval audit entry is missing its hash-chain fields"
+                )
+            expected_entry_hash = compute_entry_hash(
+                canonicalize_audit_row(dict(audit_row)), audit_row["previous_hash"]
+            )
+            if expected_entry_hash != audit_row["entry_hash"]:
+                raise DatabaseError("Resolved approval audit entry hash is inconsistent")
+
+            record = dict(row)
+            record["overall_risk"] = _overall_risk_from_json(record.pop("risk_scores_json"))
+            record["reason"] = human_review.get("feedback")
+            record["reviewed_by"] = human_review.get("reviewer")
+            record["review_outcome"] = human_review.get("decision")
+
+        return record
+
     # ------------------------------------------------------------------
     # Read methods
     # ------------------------------------------------------------------
@@ -391,6 +599,47 @@ class DatabaseService:
             """
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def list_pending_approvals(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Richer pending-approval listing for `voscus approvals list`.
+
+        Unlike get_pending_approvals(), each record includes the linked
+        decision/action context and a decoded overall_risk. Fails closed if
+        a pending escalation is linked to anything other than an ESCALATE
+        decision — that combination should never occur through normal
+        application writes and indicates database damage or tampering.
+        """
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= _MAX_APPROVALS_LIST_LIMIT
+        ):
+            raise ApprovalValidationError(
+                f"limit must be an integer between 1 and {_MAX_APPROVALS_LIST_LIMIT}, got {limit!r}"
+            )
+        rows = self._conn.execute(
+            """
+            SELECT e.escalation_id, e.decision_id, e.role, e.urgency,
+                   e.status, e.created_at, e.resolved_at,
+                   d.decision, d.policy_version, d.risk_scores_json,
+                   a.action_id, a.action_type, a.agent_id
+            FROM escalations e
+            JOIN decisions d ON e.decision_id = d.decision_id
+            JOIN actions a ON d.action_id = a.action_id
+            WHERE e.status = 'pending'
+            ORDER BY e.created_at ASC, e.escalation_id ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        results = []
+        for row in rows:
+            record = dict(row)
+            if record["decision"] != "ESCALATE":
+                raise DatabaseError("Pending approval is linked to an invalid decision")
+            record["overall_risk"] = _overall_risk_from_json(record.pop("risk_scores_json"))
+            results.append(record)
+        return results
 
     def get_audit_trail(self, filters: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         if filters is None:

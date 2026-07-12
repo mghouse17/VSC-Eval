@@ -12,10 +12,18 @@ import argparse
 import json
 import logging
 import os
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
 
+from voscus.db.errors import (
+    ApprovalDatabaseConfigurationError,
+    ApprovalError,
+    ApprovalValidationError,
+)
+from voscus.db.service import DatabaseService
+from voscus.db.store import DatabaseError, connect_db, is_schema_current
 from voscus.engine.action_schema import Action, ActionValidationError
 from voscus.engine.blast_radius import BlastRadiusError
 from voscus.engine.errors import ENGINE_EVALUATION_ERRORS
@@ -25,6 +33,7 @@ from voscus.engine.provenance import UNVERIFIED_INPUT
 from voscus.policy_provider import PolicyProvider
 
 _DEFAULT_POLICY_PATH = "policies/default.yaml"
+_DEFAULT_DB_PATH = "data/voscus.db"
 _log = logging.getLogger("voscus.cli.evaluate")
 
 EXIT_OK = 0
@@ -184,6 +193,143 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# ---------------------------------------------------------------------------
+# approvals
+# ---------------------------------------------------------------------------
+
+
+def _resolve_db_path(explicit: str | None) -> str:
+    return explicit or os.getenv("VOSCUS_DB_PATH", _DEFAULT_DB_PATH)
+
+
+def _open_db_service(db_path: str) -> DatabaseService:
+    """Open an existing, schema-current database for approvals commands.
+
+    Never creates a database: a missing path, unreadable file, or
+    incompatible schema is a fail-closed configuration error, not an
+    invitation to silently create an empty database at an operator-supplied
+    location. Closes the connection on any post-connect failure.
+    """
+    try:
+        conn = connect_db(db_path, existing_only=True)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        raise ApprovalDatabaseConfigurationError("database could not be opened") from exc
+    if not is_schema_current(conn):
+        conn.close()
+        raise ApprovalDatabaseConfigurationError(
+            "database schema is not compatible with this version of voscus"
+        )
+    return DatabaseService(conn)
+
+
+def _approval_to_cli_dict(record: dict[str, Any]) -> dict[str, Any]:
+    """Render a service-layer approval record with one stable JSON key set.
+
+    list_pending_approvals() records have no reason/reviewed_by/
+    review_outcome yet (nothing has been reviewed) — those keys are always
+    present but null in that case, so list/approve/reject share one shape.
+    """
+    return {
+        "id": record["escalation_id"],
+        "decision_id": record["decision_id"],
+        "action_id": record["action_id"],
+        "action_type": record["action_type"],
+        "agent_id": record["agent_id"],
+        "role": record["role"],
+        "urgency": record["urgency"],
+        "status": record["status"],
+        "created_at": record["created_at"],
+        "resolved_at": record["resolved_at"],
+        "decision": record["decision"],
+        "policy_version": record["policy_version"],
+        "overall_risk": record.get("overall_risk"),
+        "reason": record.get("reason"),
+        "reviewed_by": record.get("reviewed_by"),
+        "review_outcome": record.get("review_outcome"),
+    }
+
+
+def _cmd_approvals_list(args: argparse.Namespace) -> int:
+    try:
+        svc = _open_db_service(_resolve_db_path(args.db))
+    except ApprovalDatabaseConfigurationError:
+        print("error: database is not available", file=sys.stderr)
+        return EXIT_ENGINE_ERROR
+
+    try:
+        try:
+            records = svc.list_pending_approvals(limit=args.limit)
+        except ApprovalValidationError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_USAGE_ERROR
+        except (DatabaseError, sqlite3.Error):
+            print("error: database operation failed", file=sys.stderr)
+            return EXIT_ENGINE_ERROR
+        except Exception:  # pylint: disable=broad-except
+            print("error: internal error", file=sys.stderr)
+            return EXIT_ENGINE_ERROR
+    finally:
+        svc.close()
+
+    if args.json:
+        print(json.dumps(
+            [_approval_to_cli_dict(r) for r in records], indent=2, sort_keys=True
+        ))
+    elif not records:
+        print("No pending approvals.")
+    else:
+        print(f"{'ID':<36}  {'ROLE':<8}  {'URGENCY':<9}  {'CREATED_AT':<26}  ACTION_TYPE")
+        for r in records:
+            print(
+                f"{r['escalation_id']:<36}  {r['role']:<8}  {r['urgency']:<9}  "
+                f"{r['created_at']:<26}  {r['action_type']}"
+            )
+    return EXIT_OK
+
+
+def _resolve_approval_cli(args: argparse.Namespace, outcome: str) -> int:
+    try:
+        svc = _open_db_service(_resolve_db_path(args.db))
+    except ApprovalDatabaseConfigurationError:
+        print("error: database is not available", file=sys.stderr)
+        return EXIT_ENGINE_ERROR
+
+    try:
+        try:
+            record = svc.resolve_approval(
+                approval_id=args.approval_id,
+                outcome=outcome,
+                reason=args.reason,
+                reviewed_by=args.reviewed_by,
+            )
+        except ApprovalError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_USAGE_ERROR
+        except (DatabaseError, sqlite3.Error):
+            print("error: database operation failed", file=sys.stderr)
+            return EXIT_ENGINE_ERROR
+        except Exception:  # pylint: disable=broad-except
+            print("error: internal error", file=sys.stderr)
+            return EXIT_ENGINE_ERROR
+    finally:
+        svc.close()
+
+    if args.json:
+        print(json.dumps(_approval_to_cli_dict(record), indent=2, sort_keys=True))
+    else:
+        reviewer_note = f" by {record['reviewed_by']}" if record.get("reviewed_by") else ""
+        print(f"Escalation {record['escalation_id']} {record['status']}{reviewer_note}.")
+    return EXIT_OK
+
+
+def _cmd_approvals_approve(args: argparse.Namespace) -> int:
+    return _resolve_approval_cli(args, "approved")
+
+
+def _cmd_approvals_reject(args: argparse.Namespace) -> int:
+    return _resolve_approval_cli(args, "rejected")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="voscus", description="Voscus Core command-line tools")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -206,6 +352,49 @@ def build_parser() -> argparse.ArgumentParser:
         "--verbose", "-v", action="store_true", help="Emit metadata-only logs to stderr"
     )
     evaluate_parser.set_defaults(func=_cmd_evaluate)
+
+    approvals_parser = subparsers.add_parser(
+        "approvals", help="Review and resolve pending human approvals"
+    )
+    approvals_subparsers = approvals_parser.add_subparsers(
+        dest="approvals_command", required=True
+    )
+
+    list_parser = approvals_subparsers.add_parser("list", help="List pending approvals")
+    list_parser.add_argument(
+        "--db", metavar="PATH", default=None,
+        help="Database path (default: $VOSCUS_DB_PATH or data/voscus.db)",
+    )
+    list_parser.add_argument(
+        "--limit", type=int, default=100, help="Maximum number of approvals to list (1-1000)",
+    )
+    list_parser.add_argument(
+        "--json", action="store_true", help="Print results as JSON"
+    )
+    list_parser.set_defaults(func=_cmd_approvals_list)
+
+    resolve_commands = (("approve", _cmd_approvals_approve), ("reject", _cmd_approvals_reject))
+    for name, outcome_func in resolve_commands:
+        resolve_parser = approvals_subparsers.add_parser(
+            name, help=f"Mark a pending approval as {name}d"
+        )
+        resolve_parser.add_argument("approval_id", metavar="ID", help="Approval (escalation) ID")
+        resolve_parser.add_argument(
+            "--reason", required=True, help="Reason for this decision (required)",
+        )
+        resolve_parser.add_argument(
+            "--reviewed-by", dest="reviewed_by", default=None, metavar="NAME",
+            help="Self-asserted reviewer label; not an authenticated identity",
+        )
+        resolve_parser.add_argument(
+            "--db", metavar="PATH", default=None,
+            help="Database path (default: $VOSCUS_DB_PATH or data/voscus.db)",
+        )
+        resolve_parser.add_argument(
+            "--json", action="store_true", help="Print the result as JSON"
+        )
+        resolve_parser.set_defaults(func=outcome_func)
+
     return parser
 
 

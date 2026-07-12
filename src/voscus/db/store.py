@@ -6,6 +6,7 @@ entirely to the caller. Use ``with conn:`` to wrap multi-step atomic flows.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,9 +46,32 @@ class DatabaseError(ValueError):
     """
 
 
-def connect_db(path: str | Path) -> sqlite3.Connection:
-    """Open a SQLite connection and enable foreign key enforcement."""
-    conn = sqlite3.connect(str(path))
+class EscalationNotPendingError(DatabaseError):
+    """resolve_escalation()'s conditional UPDATE matched zero rows.
+
+    Raised only at that single site — never a catch-all for other DatabaseError
+    causes — so callers can distinguish "not currently pending" (not found, or
+    already resolved) from a genuine infrastructure failure.
+    """
+
+
+def connect_db(path: str | Path, *, existing_only: bool = False) -> sqlite3.Connection:
+    """Open a SQLite connection and enable foreign key enforcement.
+
+    existing_only=True opens the database file in SQLite URI mode=rw, which
+    fails with sqlite3.OperationalError if the file does not already exist —
+    closing the TOCTOU window between a separate existence check and connect(),
+    and never silently creating an empty database at an operator-supplied path.
+    The default (existing_only=False) is byte-for-byte the original behavior:
+    sqlite3.connect(str(path)), which creates the file if absent and accepts
+    ":memory:" — every existing call site (app.py, test fixtures) is untouched.
+    """
+    if existing_only:
+        resolved = Path(path).expanduser().resolve()
+        uri = f"{resolved.as_uri()}?mode=rw"
+        conn = sqlite3.connect(uri, uri=True)
+    else:
+        conn = sqlite3.connect(str(path))
     conn.execute("PRAGMA foreign_keys = ON")
     conn.row_factory = sqlite3.Row
     return conn
@@ -76,6 +100,115 @@ def initialize_db(conn: sqlite3.Connection) -> None:
         conn.executescript(sql)
     # executescript() can reset the FK pragma; restore it.
     conn.execute("PRAGMA foreign_keys = ON")
+
+
+_REQUIRED_APPROVAL_TABLES: frozenset[str] = frozenset(
+    {"actions", "decisions", "escalations", "audit_log"}
+)
+_REQUIRED_APPROVAL_COLUMNS: dict[str, frozenset[str]] = {
+    "actions": frozenset({"action_id", "action_type", "agent_id"}),
+    "decisions": frozenset({
+        "decision_id", "action_id", "decision", "policy_version", "risk_scores_json",
+    }),
+    "escalations": frozenset({
+        "escalation_id", "decision_id", "role", "urgency", "status",
+        "created_at", "resolved_at",
+    }),
+    "audit_log": frozenset({
+        "audit_id", "action_id", "decision_id", "escalation_id",
+        "event_type", "actor_type", "actor_id", "decision",
+        "triggered_rules_json", "risk_scores_json", "blast_radius_json",
+        "human_review_json", "metadata_json", "previous_hash",
+        "entry_hash", "created_at",
+    }),
+}
+
+
+def _normalize_trigger_sql(sql: str | None) -> str:
+    """Whitespace/case-fold a CREATE TRIGGER statement for tolerant comparison.
+
+    Strips "IF NOT EXISTS" and semicolons so reformatting the migration file
+    doesn't spuriously break the comparison in is_schema_current().
+    """
+    text = re.sub(r"(?i)\bIF NOT EXISTS\b", "", sql or "")
+    text = re.sub(r";", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text.upper()
+
+
+_REQUIRED_APPROVAL_TRIGGER_SQL: dict[str, str] = {
+    "prevent_audit_log_update": _normalize_trigger_sql(
+        "CREATE TRIGGER prevent_audit_log_update "
+        "BEFORE UPDATE ON audit_log "
+        "BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;"
+    ),
+    "prevent_audit_log_delete": _normalize_trigger_sql(
+        "CREATE TRIGGER prevent_audit_log_delete "
+        "BEFORE DELETE ON audit_log "
+        "BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;"
+    ),
+}
+
+
+def is_schema_current(conn: sqlite3.Connection) -> bool:  # pylint: disable=too-many-return-statements
+    """Fail-closed check that conn's schema exactly matches this code's expectations.
+
+    Used by the approvals CLI before trusting a caller-supplied database path.
+    Returns False (never raises for a merely-incompatible schema) if:
+      - the migration manifest on disk is empty
+      - conn's applied migrations don't exactly match this code's known set
+        (behind OR ahead — no forward-compatibility guarantee)
+      - a required table or column (read- or write-dependency) is missing
+      - a required audit-immutability trigger is missing, or its definition
+        doesn't match the expected normalized SQL (a same-named no-op trigger
+        must not pass a name-only check)
+
+    Scope, stated precisely: verifies migration/table/column compatibility
+    plus the two real audit-immutability triggers for this workflow's
+    read/write surface. It is not a claim that every audit-hash-chain or
+    performance-related object is intact — no index is required here since
+    every query this workflow issues is either a primary-key lookup or a full
+    scan that is correct with or without one, only slower; full historical
+    hash-chain integrity remains the job of voscus.db.audit_hash.verify_audit_chain().
+    """
+    expected = {p.stem for p in _MIGRATIONS_DIR.glob("*.sql")}
+    if not expected:
+        return False
+    try:
+        applied = {
+            row["version"]
+            for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
+        }
+        if applied != expected:
+            return False
+
+        existing_tables = {
+            row["name"]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        if not _REQUIRED_APPROVAL_TABLES.issubset(existing_tables):
+            return False
+        for table, required_columns in _REQUIRED_APPROVAL_COLUMNS.items():
+            existing_columns = {
+                row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if not required_columns.issubset(existing_columns):
+                return False
+
+        trigger_rows = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+        ).fetchall()
+        trigger_sql_by_name = {row["name"]: row["sql"] for row in trigger_rows}
+        for name, expected_sql in _REQUIRED_APPROVAL_TRIGGER_SQL.items():
+            actual_sql = trigger_sql_by_name.get(name)
+            if actual_sql is None or _normalize_trigger_sql(actual_sql) != expected_sql:
+                return False
+    except sqlite3.Error:
+        return False
+
+    return True
 
 
 def record_action(conn: sqlite3.Connection, action: Action) -> str:
@@ -208,16 +341,24 @@ def resolve_escalation(
     escalation_id: str,
     status: str,
     human_review: dict[str, Any] | None = None,
-) -> None:
+) -> str | None:
     """Update an escalation from pending to a resolved status.
 
-    Raises DatabaseError if the status is invalid, if the escalation is not found,
-    or if it has already been resolved (double-resolve protection).
+    Raises DatabaseError if the status is invalid. Raises
+    EscalationNotPendingError (a DatabaseError subclass) if the escalation is
+    not found, or if it has already been resolved (double-resolve protection)
+    — a narrower type than the generic DatabaseError so callers can tell an
+    approval-domain conflict apart from an infrastructure failure.
     Emits an escalation_resolved audit event when human_review is provided.
 
     Expected human_review shape (documented, not structurally enforced)::
 
         {"reviewer": "alice", "decision": "approved", "notes": "...", "timestamp": "..."}
+
+    Returns the generated audit_id when human_review is provided (never
+    silently None in that case — raises DatabaseError if the audit event
+    could not be recorded instead); returns None when human_review is
+    omitted, since no audit event was requested.
 
     Caller owns the transaction.
     """
@@ -227,7 +368,7 @@ def resolve_escalation(
         )
     lookup = conn.execute(
         """
-        SELECT e.decision_id, d.action_id
+        SELECT e.decision_id, d.action_id, d.decision
         FROM escalations e
         JOIN decisions d ON e.decision_id = d.decision_id
         WHERE e.escalation_id = ?
@@ -244,9 +385,10 @@ def resolve_escalation(
         (status, resolved_at, escalation_id),
     )
     if cur.rowcount == 0:
-        raise DatabaseError(
+        raise EscalationNotPendingError(
             f"escalation {escalation_id!r} not found or already resolved"
         )
+    audit_id: str | None = None
     if human_review is not None:
         try:
             human_review_json = dumps_json(human_review)
@@ -255,16 +397,22 @@ def resolve_escalation(
                 f"human_review is not JSON-serializable: {exc}"
             ) from exc
         if lookup is not None:
-            _insert_audit_event(
+            audit_id = _insert_audit_event(
                 conn,
                 action_id=lookup["action_id"],
                 decision_id=lookup["decision_id"],
                 escalation_id=escalation_id,
                 event_type="escalation_resolved",
                 actor_type="human",
-                actor_id=str(human_review.get("reviewer", "unknown")),
+                actor_id=str(human_review.get("reviewer") or "unknown"),
+                decision=lookup["decision"],
                 human_review_json=human_review_json,
             )
+        if audit_id is None:
+            raise DatabaseError(
+                f"escalation {escalation_id!r} resolved but its audit event could not be recorded"
+            )
+    return audit_id
 
 
 # pylint: disable=too-many-arguments,too-many-locals

@@ -1,8 +1,9 @@
 # CLI Reference
 
-Voscus Core ships one command-line tool: `evaluate`, a local preview
+Voscus Core ships two command-line tools: `evaluate`, a local preview
 evaluator that runs a caller-supplied `Action` through the exact same
-canonical engine path as `POST /evaluate`.
+canonical engine path as `POST /evaluate`; and `approvals`, for reviewing
+and resolving pending human approvals recorded by earlier evaluations.
 
 > **`voscus evaluate` performs local preview evaluation of caller-supplied
 > actions. It does not authenticate connector observations and always uses
@@ -205,3 +206,150 @@ is emitted to stderr:
 **Never logged, at any verbosity:** the full action JSON, the action
 payload, tokens, credentials, or raw exception text that might contain
 user-controlled values.
+
+---
+
+## `approvals`
+
+```bash
+python -m voscus approvals list
+python -m voscus approvals approve <ID> --reason "Checked code, looks good"
+python -m voscus approvals reject <ID> --reason "Unsafe production change"
+```
+
+Reviews and resolves pending human approvals — the escalations created when
+an evaluation's decision is `ESCALATE`. `<ID>` is the approval's escalation
+ID (a UUID). Uses the same `DatabaseService` and canonical decision
+vocabulary as the rest of Voscus Core; it does not introduce a second
+approval model.
+
+### Database
+
+| Flag | Default |
+|---|---|
+| `--db PATH` | `$VOSCUS_DB_PATH` or `data/voscus.db` |
+
+`approvals` commands **never create a database**. A missing path,
+unreadable file, or incompatible schema is a fail-closed configuration
+error (exit `1`) — never an invitation to silently create an empty
+database at an operator-supplied location, the way a bare
+`sqlite3.connect()` would.
+
+Before trusting a caller-supplied database, the CLI verifies, in order:
+
+1. **Exact migration-set match** — the database's applied
+   `schema_migrations` rows must exactly equal this code's known migration
+   set (enumerated from the checked-out `src/voscus/db/migrations/`
+   directory). Behind *or* ahead of what this code knows is treated as
+   incompatible; there is no forward-compatibility guarantee for databases
+   migrated by a newer version of Voscus Core.
+2. **Full column coverage** — every table the approval workflow reads or
+   writes (`actions`, `decisions`, `escalations`, `audit_log`) must have
+   every column that workflow depends on, including `audit_log`'s complete
+   write-dependency column set, not just the subset later read back.
+3. **Audit-immutability trigger definitions** — the two `BEFORE
+   UPDATE`/`BEFORE DELETE` triggers on `audit_log`
+   (`prevent_audit_log_update`, `prevent_audit_log_delete`) must exist
+   *and* their SQL must match the expected definition (whitespace/case
+   folded) — a same-named no-op trigger does not pass. There is no
+   separate "hash-chain enforcement" trigger to check:
+   `previous_hash`/`entry_hash` are plain nullable columns computed at the
+   application layer, not enforced by SQLite. Likewise, no index is
+   required here — every query this workflow issues is either a
+   primary-key lookup or a full scan that is correct with or without one,
+   only slower.
+
+This CLI is repository-local only (no packaging); migration files are read
+directly from the checked-out `src/voscus/db/migrations/` directory. If
+real Python packaging is added later, migration files must ship as package
+data and this check re-verified against that distribution mode.
+
+### `list`
+
+| Flag | Required | Default | Meaning |
+|---|---|---|---|
+| `--db PATH` | no | see above | Database to read |
+| `--limit N` | no | `100` | Maximum approvals to list (`1`-`1000`) |
+| `--json` | no | off | Print as JSON instead of a table |
+
+Lists escalations with `status = 'pending'`, ordered by `(created_at ASC,
+escalation_id ASC)`. Every pending approval must be linked to an
+`ESCALATE` decision — human review only ever resolves an `ESCALATE`; it
+never creates a review lifecycle for `ALLOW`, `WARN`, or `BLOCK`. If a
+pending escalation is linked to anything else, the database has been
+damaged or edited outside the application, and `list`/`approve`/`reject`
+all fail closed (exit `1`) rather than surface it as an ordinary approval.
+
+### `approve` / `reject`
+
+```bash
+python -m voscus approvals approve <ID> --reason "..." [--reviewed-by NAME] [--db PATH] [--json]
+python -m voscus approvals reject  <ID> --reason "..." [--reviewed-by NAME] [--db PATH] [--json]
+```
+
+| Flag | Required | Meaning |
+|---|---|---|
+| `<ID>` | yes | Approval (escalation) ID — canonicalized as a UUID |
+| `--reason` | yes | Why this decision was made |
+| `--reviewed-by` | no | Reviewer label (max 320 chars) — see below |
+
+**State transitions.** Only `pending → approved` and `pending → rejected`
+are valid. The conditional `UPDATE ... WHERE status = 'pending'` inside the
+store layer is the sole arbiter of a resolution race — there is no
+busy-timeout or retry logic. A losing concurrent caller receives an
+approval-domain result, not a raw database error: unknown ID and
+already-resolved ID both exit `2`, distinguished only by the printed
+message (`not found` vs. `already resolved`), never by exit code.
+
+**`--reviewed-by` is a self-asserted audit label. The approvals CLI does
+not authenticate the reviewer's identity.** There is no identity-
+verification mechanism in this CLI — the value is recorded as-is (or
+`"unknown"` if omitted) and stored audit rows carry
+`"reviewer_identity_source": "cli_self_asserted"` alongside it. Neither
+the CLI's human-readable output, its `--json` output, nor this
+documentation ever describes a reviewer as "verified" or "authenticated."
+
+**Audit integrity.** A resolution whose newly persisted audit event cannot
+be validated for content, actor, linkage, and entry-hash self-consistency
+is rolled back entirely. Full historical chain integrity remains the
+responsibility of `verify_audit_chain()`.
+
+> Approving or rejecting an escalation records human feedback. It does not
+> rewrite the original engine decision or risk assessment.
+
+The confirmation line omits the full reason (`Escalation <ID> approved by
+<reviewer>.`); `--json` returns the full, verified-persisted record.
+
+### JSON shape
+
+`list`, `approve`, and `reject` share one stable key set:
+
+```json
+{
+  "id": "...", "decision_id": "...", "action_id": "...",
+  "action_type": "...", "agent_id": "...",
+  "role": "...", "urgency": "...", "status": "...",
+  "created_at": "...", "resolved_at": "...",
+  "decision": "ESCALATE", "policy_version": "...", "overall_risk": 0.42,
+  "reason": null, "reviewed_by": null, "review_outcome": null
+}
+```
+
+`reason`/`reviewed_by`/`review_outcome` are always present but `null` for
+`list` records (nothing has been reviewed yet) — one shape across all
+three commands, never a key that appears only sometimes.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success — including an empty pending queue |
+| `1` | Database unavailable/incompatible schema, a database operation failed, or an unexpected internal error (sanitized) |
+| `2` | Approval-domain conflict: invalid input, unknown ID, already-resolved ID, or a missing positional `<ID>` |
+
+### No persistence side effects on `list`
+
+`approvals list` only reads. `approvals approve`/`reject` write exactly
+once, atomically, through `DatabaseService.resolve_approval()` — the
+status update and its audit event share one transaction with every
+verification check above; nothing partially commits.

@@ -62,7 +62,14 @@ a canonical `Action` through the same engine path as `POST /evaluate` — no
 connector observation, `facts_source=unverified_input`, nothing persisted. Run
 it from the repository root (the default `--policy` path is resolved relative
 to the current working directory) or pass `--policy path/to/policy.yaml`
-explicitly. See [docs/cli.md](docs/cli.md) for flags, exit codes, and examples.
+explicitly.
+
+`python -m voscus approvals list|approve|reject` reviews and resolves
+pending human approvals (`ESCALATE` decisions) against an existing,
+schema-current database — it never creates one. Resolution is atomic and
+fail-closed: a resolution whose own audit event can't be fully verified
+rolls back entirely. See [docs/cli.md](docs/cli.md) for flags, exit codes,
+and examples.
 
 ## Project Structure
 
