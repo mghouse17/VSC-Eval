@@ -1,0 +1,23 @@
+{
+  "agent_id": "agent-1",
+  "action_type": "code_write",
+  "execution_scope": "repository",
+  "target_system": "github",
+  "target_resource": "repo:org/project",
+  "context": {
+    "goal": "Update the README",
+    "plan": null,
+    "environment": "staging"
+  },
+  "permissions": {
+    "roles": ["engineer"],
+    "can_override": false,
+    "requires_approval": false
+  },
+  "reversibility": {
+    "is_reversible": true,
+    "difficulty": "easy",
+    "time_estimate": null
+  },
+  "payload": {}
+}

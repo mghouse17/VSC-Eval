@@ -504,6 +504,28 @@ def test_approvals_uninitialized_database_connection_is_closed(db_path, capsys, 
     assert proxy_holder["proxy"].closed is True
 
 
+def test_approvals_list_opens_read_only_connection(db_path, seed_svc, capsys, monkeypatch):
+    """`approvals list` performs no writes and must open a genuinely
+    read-only (SQLite mode=ro) connection, like `audit log` — making it
+    safe to run alongside the single writable API process."""
+    _seed_pending_approval(seed_svc)
+    real_connect_db = cli.connect_db
+    captured: dict = {}
+
+    def _fake_connect_db(path, *, existing_only=False, read_only=False):
+        captured["existing_only"] = existing_only
+        captured["read_only"] = read_only
+        return real_connect_db(path, existing_only=existing_only, read_only=read_only)
+
+    monkeypatch.setattr(cli, "connect_db", _fake_connect_db)
+
+    code, out, _ = _run(capsys, _approvals_argv("list", db=db_path))
+    assert code == 0
+    assert "pending" in out or "ID" in out  # listing still succeeds on mode=ro
+    assert captured["existing_only"] is True
+    assert captured["read_only"] is True
+
+
 def test_approvals_rejects_incomplete_voscus_schema(tmp_path, capsys):
     db_file = tmp_path / "incomplete.db"
     conn = sqlite3.connect(str(db_file))

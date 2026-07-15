@@ -31,10 +31,24 @@ environment:
 ### Docker
 
 ```powershell
-docker-compose up --build
+docker compose up --build
 ```
 
-Open `http://localhost:5000/health`.
+Open `http://localhost:5000/health`. The container runs gunicorn with a
+single worker as a non-root user; SQLite data persists in the
+`voscus_data` named volume and `./policies` is mounted read-only. The
+same image runs the CLI against the same database and policy:
+
+```powershell
+docker compose run --rm voscus python -m voscus approvals list
+```
+
+See [docs/deployment.md](docs/deployment.md) for configuration, volumes,
+backup, upgrade steps, CLI write-safety rules, and limitations.
+
+> Voscus currently requires single-worker deployment. Horizontal scaling
+> requires coordinated policy distribution and a database architecture
+> that supports multiple application processes.
 
 ## Policy Reload Semantics
 

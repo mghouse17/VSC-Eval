@@ -1,29 +1,49 @@
 services:
-  web:
-    build: .
-    container_name: voscus-core-web
-    env_file:
-      - .env.example
-    environment:
-      FLASK_APP: wsgi.py
-      FLASK_RUN_HOST: 0.0.0.0
-      FLASK_RUN_PORT: 5000
-      PYTHONPATH: /app
-      VOSCUS_DB_PATH: /data/voscus.db
-      VOSCUS_WORKERS: "1"
+  voscus:
+    build:
+      context: .
+      dockerfile: Dockerfile
     ports:
-      - "5000:5000"
+      # Loopback only — Docker's default 0.0.0.0 binding would expose the
+      # service to the local network while API keys default to empty.
+      - "127.0.0.1:${VOSCUS_HTTP_PORT:-5000}:5000"
+    environment:
+      VOSCUS_DB_PATH: /app/data/voscus.db
+      VOSCUS_POLICY_PATH: /app/policies/default.yaml
+      VOSCUS_WORKERS: "1"
+      VOSCUS_ENV: ${VOSCUS_ENV:-local}
+      # Secrets are never hardcoded here — supply real values via an
+      # operator-provided .env file or the shell environment. Empty means
+      # the corresponding feature is unavailable.
+      VOSCUS_ADMIN_KEY: ${VOSCUS_ADMIN_KEY:-}
+      VOSCUS_AGENT_KEYS: ${VOSCUS_AGENT_KEYS:-}
+      VOSCUS_GITHUB_WEBHOOK_SECRET: ${VOSCUS_GITHUB_WEBHOOK_SECRET:-}
     volumes:
-      - ./src:/app/src:ro
-      - ./wsgi.py:/app/wsgi.py:ro
-      - voscus_data:/data
+      - voscus_data:/app/data
+      # Long syntax + create_host_path: false — a missing ./policies fails
+      # immediately instead of being silently created as an empty dir that
+      # masks the image's baked-in policies.
+      - type: bind
+        source: ./policies
+        target: /app/policies
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=2)"]
+      # Readiness, not just liveness: /health returns HTTP 200 even when the
+      # policy failed to load — parse the body and require policy.loaded.
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import json, urllib.request; data = json.load(urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)); raise SystemExit(0 if data.get('status') == 'ok' and data.get('policy', {}).get('loaded') is True else 1)",
+        ]
       interval: 10s
-      timeout: 3s
+      timeout: 5s
       retries: 5
       start_period: 10s
+    restart: unless-stopped
 
 volumes:
   voscus_data:
-

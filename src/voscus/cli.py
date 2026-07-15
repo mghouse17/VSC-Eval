@@ -258,7 +258,10 @@ def _approval_to_cli_dict(record: dict[str, Any]) -> dict[str, Any]:
 
 def _cmd_approvals_list(args: argparse.Namespace) -> int:
     try:
-        svc = _open_db_service(_resolve_db_path(args.db))
+        # Listing performs no writes — open genuinely read-only (SQLite
+        # mode=ro), like `audit log`, so it is safe to run alongside the
+        # single writable API process.
+        svc = _open_db_service(_resolve_db_path(args.db), read_only=True)
     except DatabaseConfigurationError:
         print("error: database is not available", file=sys.stderr)
         return EXIT_ENGINE_ERROR
