@@ -1,4 +1,5 @@
 """Higher-level DatabaseService over the Voscus Core store primitives."""
+# pylint: disable=too-many-lines
 
 from __future__ import annotations
 
@@ -6,6 +7,7 @@ import json
 import logging
 import math
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
@@ -17,6 +19,7 @@ from voscus.db.errors import (
     ApprovalAlreadyResolvedError,
     ApprovalNotFoundError,
     ApprovalValidationError,
+    AuditValidationError,
 )
 from voscus.db.store import (
     DatabaseError,
@@ -31,7 +34,7 @@ from voscus.engine.action_schema import Action
 from voscus.engine.decision_engine import DecisionResult
 from voscus.engine.explanation_engine import Explanation
 from voscus.engine.orchestrator import EvaluationResult
-from voscus.engine.types import FinalDecision
+from voscus.engine.types import ALLOWED_ACTION_TYPES, FinalDecision
 
 _SCOPE_TO_URGENCY: dict[str, str] = {
     "critical": "critical",
@@ -62,21 +65,39 @@ _JOINED_APPROVAL_SELECT = """
     WHERE e.escalation_id = ?
 """
 
+_MAX_AGENT_ID_LENGTH = 320
+_MAX_AUDIT_LIST_LIMIT = 1000
+_VALID_AUDIT_DECISIONS: frozenset[str] = frozenset(d.value for d in FinalDecision)
 
-def _overall_risk_from_json(risk_scores_json: str) -> float | None:
-    """Fail-closed decode of the persisted overall_risk value.
+_AUDIT_LOG_SELECT = """
+    SELECT al.audit_id, al.event_type, al.actor_type, al.actor_id,
+           al.action_id, al.decision_id, al.escalation_id,
+           al.decision AS audit_decision,
+           al.risk_scores_json AS audit_risk_scores_json,
+           al.triggered_rules_json AS audit_triggered_rules_json,
+           al.human_review_json, al.created_at,
+           a.agent_id, a.action_type, a.action_id AS joined_action_id,
+           d.decision AS joined_decision, d.policy_version,
+           d.risk_scores_json AS joined_risk_scores_json,
+           d.triggered_rules_json AS joined_triggered_rules_json,
+           d.decision_id AS joined_decision_id, d.action_id AS decision_action_id
+    FROM audit_log al
+    LEFT JOIN actions a ON al.action_id = a.action_id
+    LEFT JOIN decisions d ON al.decision_id = d.decision_id
+"""
+
+
+def _overall_risk_from_decoded(decoded: dict[str, Any]) -> float | None:
+    """Validate+extract overall_risk from an ALREADY-DECODED risk-scores
+    dict. Split out from _overall_risk_from_json so callers that already
+    have a decoded dict (comparing audit-native vs joined risk snapshots)
+    don't need to re-parse JSON text.
 
     json.loads accepts NaN/Infinity/-Infinity by default (a non-standard
     extension), so a corrupted stored value could otherwise parse to a
     "valid" float undetected — math.isfinite() plus the canonical [0, 1]
     range check close that gap.
     """
-    try:
-        decoded = json.loads(risk_scores_json)
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise DatabaseError("Stored risk scores are invalid") from exc
-    if not isinstance(decoded, dict):
-        raise DatabaseError("Stored risk scores are invalid")
     value = decoded.get("overall_risk")
     if value is None:
         return None
@@ -86,6 +107,159 @@ def _overall_risk_from_json(risk_scores_json: str) -> float | None:
     if not math.isfinite(numeric_value) or not 0.0 <= numeric_value <= 1.0:
         raise DatabaseError("Stored overall risk is invalid")
     return numeric_value
+
+
+def _overall_risk_from_json(risk_scores_json: str) -> float | None:
+    """Fail-closed decode of the persisted overall_risk value."""
+    try:
+        decoded = json.loads(risk_scores_json)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise DatabaseError("Stored risk scores are invalid") from exc
+    if not isinstance(decoded, dict):
+        raise DatabaseError("Stored risk scores are invalid")
+    return _overall_risk_from_decoded(decoded)
+
+
+def _decode_stored_json_object(value: str | None, *, error_message: str) -> dict[str, Any] | None:
+    """Fail-closed decode of a stored JSON object column, or None if the
+    column itself is NULL. Used to compare audit-native vs joined risk
+    snapshots on DECODED content, not raw text — a historical/migrated row
+    with identical content but different whitespace or key order is not
+    corruption."""
+    if value is None:
+        return None
+    try:
+        decoded = json.loads(value)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise DatabaseError(error_message) from exc
+    if not isinstance(decoded, dict):
+        raise DatabaseError(error_message)
+    return decoded
+
+
+def _decode_rules_snapshot(triggered_rules_json: str | None) -> list[Any] | None:
+    """Fail-closed decode of a stored matched-rules JSON column into its
+    RAW list structure — no ID normalization. Used to compare COMPLETE
+    audit-native vs joined snapshots: two snapshots can normalize to the
+    same rule-ID list (via _rule_ids_for_display) while disagreeing on
+    other recorded fields (e.g. a rule's "effect"), and that disagreement
+    must still be caught — comparing post-normalization IDs would miss it.
+    """
+    if triggered_rules_json is None:
+        return None
+    try:
+        decoded = json.loads(triggered_rules_json)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise DatabaseError("Stored matched rules are invalid") from exc
+    if not isinstance(decoded, list):
+        raise DatabaseError("Stored matched rules are invalid")
+    return decoded
+
+
+def _rule_ids_for_display(decoded: list[Any]) -> list[str]:
+    """Normalize an ALREADY-DECODED rules snapshot to a stable list of
+    rule-id strings for table/JSON display."""
+    rules: list[str] = []
+    for item in decoded:
+        if isinstance(item, str):
+            rules.append(item)
+        elif isinstance(item, dict) and isinstance(item.get("id"), str):
+            rules.append(item["id"])
+        else:
+            raise DatabaseError("Stored matched rules are invalid")
+    return rules
+
+
+def _rules_from_json(triggered_rules_json: str | None) -> list[str]:
+    """Combined decode+normalize entry point for a single rules column
+    (used when there is no separate audit-native/joined snapshot to
+    compare)."""
+    decoded = _decode_rules_snapshot(triggered_rules_json)
+    return [] if decoded is None else _rule_ids_for_display(decoded)
+
+
+_VALID_REVIEW_OUTCOMES: frozenset[str] = frozenset({"approved", "rejected"})
+_SUPPORTED_STORED_IDENTITY_SOURCES: frozenset[str] = frozenset({"cli_self_asserted"})
+
+
+def _string_or_none(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise DatabaseError("Stored human review field is invalid")
+    return value
+
+
+def _human_review_from_json(human_review_json: str | None) -> dict[str, Any] | None:
+    """Fail-closed decode + structural normalization of human_review_json.
+
+    Accepts BOTH the legacy approve_action/reject_action shape
+    ({"human_id", "decision", "feedback"}) and the current
+    resolve_approval() shape ({"reviewer", "decision", "feedback",
+    "reviewer_identity_source"}). Returns one normalized shape:
+    {"outcome", "reviewed_by", "reviewer_identity_source", "reason"}.
+    """
+    if human_review_json is None:
+        return None
+    try:
+        decoded = json.loads(human_review_json)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise DatabaseError("Stored human review data is invalid") from exc
+    if not isinstance(decoded, dict):
+        raise DatabaseError("Stored human review data is invalid")
+
+    outcome = decoded.get("decision")
+    # isinstance() FIRST: `x not in frozenset` raises TypeError for an
+    # unhashable x (a list/dict), which would otherwise escape this
+    # function as the wrong exception type instead of a controlled
+    # DatabaseError.
+    if not isinstance(outcome, str) or outcome not in _VALID_REVIEW_OUTCOMES:
+        raise DatabaseError("Stored human review outcome is invalid")
+
+    # Only two shapes are ever actually written — legacy (human_id, no
+    # reviewer_identity_source) and current (reviewer AND
+    # reviewer_identity_source together, resolve_approval() sets both in
+    # one dict literal). Anything structurally between the two shapes is
+    # impossible through any verified write path; validate explicitly
+    # before extracting fields rather than leniently accepting a hybrid.
+    has_source = "reviewer_identity_source" in decoded
+    if has_source:
+        if "reviewer" not in decoded:  # key must exist; a None VALUE is fine
+            raise DatabaseError("Stored current human review is invalid")
+        if "human_id" in decoded:
+            raise DatabaseError("Stored human review shapes are mixed")
+    elif "reviewer" in decoded:
+        raise DatabaseError("Stored current human review is incomplete")
+
+    reviewed_by = (
+        _string_or_none(decoded.get("reviewer")) if has_source
+        else _string_or_none(decoded.get("human_id"))
+    )
+
+    reason = _string_or_none(decoded.get("feedback"))
+
+    if has_source:
+        identity_source = decoded["reviewer_identity_source"]
+        if (
+            not isinstance(identity_source, str)
+            or identity_source not in _SUPPORTED_STORED_IDENTITY_SOURCES
+        ):
+            raise DatabaseError("Stored reviewer identity source is invalid")
+        # NOTE: deliberately no "identity_source == cli_self_asserted implies
+        # reviewed_by is not None" check — resolve_approval() sets this
+        # literal value unconditionally, so reviewer: null + cli_self_asserted
+        # is real, valid data (a resolution made without --reviewed-by).
+    elif reviewed_by is not None:
+        identity_source = "legacy_unspecified"  # a reviewer WAS given; provenance wasn't
+    else:
+        identity_source = "not_provided"
+
+    return {
+        "outcome": outcome,
+        "reviewed_by": reviewed_by,
+        "reviewer_identity_source": identity_source,
+        "reason": reason,
+    }
 
 
 class DatabaseService:
@@ -125,6 +299,27 @@ class DatabaseService:
                 pass
             finally:
                 self._conn = None
+
+    @contextmanager
+    def read_snapshot(self):
+        """Wrap a block of read-only calls in one explicit transaction so
+        they observe the same database snapshot.
+
+        Plain autocommit SELECTs give no such guarantee across separate
+        calls — sqlite3's implicit transaction handling only wraps DML
+        (INSERT/UPDATE/DELETE/REPLACE), never bare SELECTs. This matters
+        for callers combining verify_audit_chain() with
+        list_audit_entries(): without an explicit shared transaction, a
+        concurrent writer could commit between the two calls.
+
+        Always rolls back (never commits) — this is for reads only;
+        rollback is what cleanly releases the read transaction's lock.
+        """
+        self._conn.execute("BEGIN")
+        try:
+            yield
+        finally:
+            self._conn.rollback()
 
     # ------------------------------------------------------------------
     # Write methods
@@ -673,3 +868,197 @@ class DatabaseService:
 
         rows = self._conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
+
+    def list_audit_entries(
+        # pylint: disable=too-many-branches,too-many-statements,too-many-arguments,too-many-locals
+        self,
+        *,
+        agent_id: str | None = None,
+        action_type: str | None = None,
+        decision: str | None = None,
+        since: datetime | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Richer, filtered audit-log listing for `voscus audit log`.
+
+        Read-only. Validates every filter (fail-closed); joins to actions/
+        decisions for display context; orders by the canonical chain
+        sequence (rowid), not the displayed/filterable created_at
+        timestamp or the random-UUID audit_id. Prefers the audit-native
+        (hash-covered) decision/risk/rules snapshot over the joined
+        decisions row when both exist, failing closed on disagreement —
+        see the inline comments below for why.
+        """
+        if agent_id is not None:
+            if not isinstance(agent_id, str) or not agent_id.strip():
+                raise AuditValidationError("agent_id must be a non-empty string")
+            agent_id = agent_id.strip()
+            if len(agent_id) > _MAX_AGENT_ID_LENGTH:
+                raise AuditValidationError(
+                    f"agent_id must not exceed {_MAX_AGENT_ID_LENGTH} characters"
+                )
+        if action_type is not None and (
+            not isinstance(action_type, str) or action_type not in ALLOWED_ACTION_TYPES
+        ):
+            raise AuditValidationError(
+                f"action_type must be one of {sorted(ALLOWED_ACTION_TYPES)!r}"
+            )
+        if decision is not None and (
+            not isinstance(decision, str) or decision not in _VALID_AUDIT_DECISIONS
+        ):
+            raise AuditValidationError(
+                f"decision must be one of {sorted(_VALID_AUDIT_DECISIONS)!r}"
+            )
+        if since is not None and (
+            not isinstance(since, datetime) or since.utcoffset() is None
+        ):
+            raise AuditValidationError("since must be a timezone-aware datetime")
+        if (
+            isinstance(limit, bool) or not isinstance(limit, int)
+            or not 1 <= limit <= _MAX_AUDIT_LIST_LIMIT
+        ):
+            raise AuditValidationError(
+                f"limit must be an integer between 1 and {_MAX_AUDIT_LIST_LIMIT}"
+            )
+
+        where: list[str] = []
+        params: list[Any] = []
+        if agent_id is not None:
+            where.append("a.agent_id = ?")
+            params.append(agent_id)
+        if action_type is not None:
+            where.append("a.action_type = ?")
+            params.append(action_type)
+        if decision is not None:
+            # COALESCE, not plain d.decision: filtering must prefer the same
+            # audit-native value the row-processing loop below prefers for
+            # display, or a tampered decisions.decision could silently
+            # EXCLUDE a row from filtered results instead of it being
+            # fetched and correctly flagged as corrupted.
+            where.append("COALESCE(al.decision, d.decision) = ?")
+            params.append(decision)
+        if since is not None:
+            where.append("al.created_at >= ?")
+            params.append(since.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+
+        sql = _AUDIT_LOG_SELECT
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        # rowid ALONE, not created_at: created_at is a displayed/filtered
+        # field, not the ordering authority — it can be non-monotonic
+        # (clock adjustments, imported/backdated data) without that being
+        # corruption. rowid is the exact sequence verify_audit_chain()
+        # already treats as canonical (ASC there; DESC here for
+        # newest-first display) — the only ordering that can't be skewed
+        # by a stored timestamp.
+        sql += " ORDER BY al.rowid DESC LIMIT ?"
+        params.append(limit)
+
+        rows = self._conn.execute(sql, params).fetchall()
+        results = []
+        for row in rows:
+            record = dict(row)
+            joined_action_id = record.pop("joined_action_id")
+            joined_decision_id = record.pop("joined_decision_id")
+            decision_action_id = record.pop("decision_action_id")
+
+            # The LEFT JOINs are required for legitimate sparse events
+            # (policy_reloaded has action_id IS NULL; action_recorded has
+            # decision_id IS NULL) — but a NON-null audit_log.action_id/
+            # decision_id whose join found nothing is a dangling reference,
+            # not a sparse event, and must not be silently rendered as
+            # "unknown" the same way.
+            if record["action_id"] is not None and joined_action_id is None:
+                raise DatabaseError("Audit record references a missing action")
+            if record["decision_id"] is not None and joined_decision_id is None:
+                raise DatabaseError("Audit record references a missing decision")
+            if (
+                record["action_id"] is not None
+                and decision_action_id is not None
+                and record["action_id"] != decision_action_id
+            ):
+                raise DatabaseError("Audit record action/decision linkage is inconsistent")
+
+            # Prefer the audit-native (hash-covered) snapshot over the
+            # joined decisions row when both exist; fail closed if they
+            # disagree — a decisions row edited directly (it has no
+            # immutability trigger, unlike audit_log) would otherwise be
+            # silently trusted over the value the hash chain protects.
+            # Plain string equality is fine for `decision` (not JSON), but
+            # the two JSON columns are compared as DECODED values, not raw
+            # text — text comparison would false-positive on a historical/
+            # migrated row with identical content but different whitespace
+            # or key order, which is not corruption.
+            audit_decision = record.pop("audit_decision")
+            joined_decision = record.pop("joined_decision")
+            if (
+                audit_decision is not None
+                and joined_decision is not None
+                and audit_decision != joined_decision
+            ):
+                raise DatabaseError("Audit record decision snapshot is inconsistent")
+            effective_decision = audit_decision if audit_decision is not None else joined_decision
+            if effective_decision is not None and (
+                not isinstance(effective_decision, str)
+                or effective_decision not in _VALID_AUDIT_DECISIONS
+            ):
+                # Catches both outright garbage and the legacy
+                # "REQUIRE_APPROVAL" string — the app only ever writes
+                # FinalDecision.value, which resolves the alias to
+                # "ESCALATE" before it's ever stored, so a literal
+                # "REQUIRE_APPROVAL" on disk can only be corruption.
+                raise DatabaseError("Stored audit decision is invalid")
+            record["decision"] = effective_decision
+
+            audit_risk_json = record.pop("audit_risk_scores_json")
+            joined_risk_json = record.pop("joined_risk_scores_json")
+            audit_risk_obj = _decode_stored_json_object(
+                audit_risk_json, error_message="Stored audit risk scores are invalid"
+            )
+            joined_risk_obj = _decode_stored_json_object(
+                joined_risk_json, error_message="Stored decision risk scores are invalid"
+            )
+            if (
+                audit_risk_obj is not None
+                and joined_risk_obj is not None
+                and audit_risk_obj != joined_risk_obj
+            ):
+                raise DatabaseError("Audit record risk-score snapshot is inconsistent")
+            effective_risk_obj = audit_risk_obj if audit_risk_obj is not None else joined_risk_obj
+            record["overall_risk"] = (
+                _overall_risk_from_decoded(effective_risk_obj)
+                if effective_risk_obj is not None else None
+            )
+
+            audit_rules_json = record.pop("audit_triggered_rules_json")
+            joined_rules_json = record.pop("joined_triggered_rules_json")
+            audit_rules_snapshot = _decode_rules_snapshot(audit_rules_json)
+            joined_rules_snapshot = _decode_rules_snapshot(joined_rules_json)
+            if (
+                audit_rules_snapshot is not None
+                and joined_rules_snapshot is not None
+                and audit_rules_snapshot != joined_rules_snapshot
+            ):
+                # Compares the COMPLETE decoded structure, not just the
+                # normalized display IDs below — two snapshots with the
+                # same rule IDs but a different recorded "effect" (or any
+                # other field) must still be caught here.
+                raise DatabaseError("Audit record matched-rules snapshot is inconsistent")
+            effective_rules_snapshot = (
+                audit_rules_snapshot if audit_rules_snapshot is not None else joined_rules_snapshot
+            )
+            record["rules"] = (
+                _rule_ids_for_display(effective_rules_snapshot)
+                if effective_rules_snapshot is not None else []
+            )
+
+            stored_action_type = record["action_type"]
+            if stored_action_type is not None and (
+                not isinstance(stored_action_type, str)
+                or stored_action_type not in ALLOWED_ACTION_TYPES
+            ):
+                raise DatabaseError("Stored action type is invalid")
+
+            record["human_review"] = _human_review_from_json(record.pop("human_review_json"))
+            results.append(record)
+        return results

@@ -68,7 +68,13 @@ explicitly.
 pending human approvals (`ESCALATE` decisions) against an existing,
 schema-current database — it never creates one. Resolution is atomic and
 fail-closed: a resolution whose own audit event can't be fully verified
-rolls back entirely. See [docs/cli.md](docs/cli.md) for flags, exit codes,
+rolls back entirely.
+
+`python -m voscus audit log` is a strictly read-only inspector for the
+audit trail, opened against a genuine SQLite `mode=ro` connection.
+Supports `--agent`/`--days`/`--action-type`/`--decision`/`--limit`
+filters (logical AND), `--json`, and `--verify` for full audit-chain hash
+verification. See [docs/cli.md](docs/cli.md) for flags, exit codes,
 and examples.
 
 ## Project Structure

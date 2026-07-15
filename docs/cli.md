@@ -1,9 +1,10 @@
 # CLI Reference
 
-Voscus Core ships two command-line tools: `evaluate`, a local preview
+Voscus Core ships three command-line tools: `evaluate`, a local preview
 evaluator that runs a caller-supplied `Action` through the exact same
-canonical engine path as `POST /evaluate`; and `approvals`, for reviewing
-and resolving pending human approvals recorded by earlier evaluations.
+canonical engine path as `POST /evaluate`; `approvals`, for reviewing and
+resolving pending human approvals recorded by earlier evaluations; and
+`audit`, a strictly read-only inspector for the audit trail.
 
 > **`voscus evaluate` performs local preview evaluation of caller-supplied
 > actions. It does not authenticate connector observations and always uses
@@ -353,3 +354,195 @@ three commands, never a key that appears only sometimes.
 once, atomically, through `DatabaseService.resolve_approval()` — the
 status update and its audit event share one transaction with every
 verification check above; nothing partially commits.
+
+---
+
+## `audit`
+
+```bash
+python -m voscus audit log
+python -m voscus audit log --agent claude-code
+python -m voscus audit log --days 7
+python -m voscus audit log --action-type code_write
+python -m voscus audit log --decision ESCALATE
+python -m voscus audit log --limit 100
+python -m voscus audit log --json
+python -m voscus audit log --verify
+```
+
+> `voscus audit log` is read-only. It does not create, migrate, repair, or
+> mutate the Voscus database.
+
+Lists rows from the audit trail (`audit_log`, enriched with linked
+`actions`/`decisions` context) through `DatabaseService.list_audit_entries()`.
+Filters combine with logical **AND**.
+
+### Database
+
+Same resolution as `approvals` — `--db PATH`, else `$VOSCUS_DB_PATH`, else
+`data/voscus.db`. `audit log` never creates a database, and opens its
+connection in genuine SQLite `mode=ro` (`connect_db(existing_only=True,
+read_only=True)`) — a real backstop enforced by SQLite itself, not just an
+application-level convention: any accidental write attempt is rejected by
+SQLite with `sqlite3.OperationalError`, not silently allowed.
+
+### Filters
+
+| Flag | Meaning |
+|---|---|
+| `--agent AGENT_ID` | `actions.agent_id` — **not** `audit_log.actor_id` (a different field; system/human review events use `actor_id` values like `"voscus"` or a reviewer label). Non-empty after trimming, max 320 characters. |
+| `--days N` | `audit_log.created_at >= (current UTC time − N days)`. `1 <= N <= 3650`. |
+| `--action-type TYPE` | `actions.action_type`, validated against the canonical `ActionType` vocabulary (`code_write`, `config_change`, `data_access`, `data_mutate`, `permission_grant`, `governance_decision`). |
+| `--decision DECISION` | One of `ALLOW`, `WARN`, `ESCALATE`, `BLOCK` — the legacy `REQUIRE_APPROVAL` name is never accepted. Filters on the audit-native decision snapshot when present, falling back to the linked decision only when the audit row itself has none — never the reverse, so a tampered `decisions` row can't hide a matching audit-native row from a filtered query. |
+| `--limit N` | `1 <= N <= 1000`, default `100`. |
+
+An invalid filter (including an invalid `--days`) prints a sanitized
+`error: ...` message to stderr and exits `2`. Filter values are never
+echoed back in error output.
+
+### Ordering
+
+```sql
+ORDER BY audit_log.rowid DESC
+```
+
+Newest first, using the same canonical insertion sequence
+`verify_audit_chain()` walks (in the opposite direction) — not
+`created_at` (displayed and filterable, but not guaranteed monotonic:
+clock adjustments and imported/backdated data can make it non-monotonic
+without that being corruption) and not `audit_id` (a random UUID with no
+ordering meaning).
+
+An empty result is not an error:
+
+```text
+No audit records found.
+```
+
+Exit code `0`.
+
+### Table columns
+
+```text
+ID          EVENT                AGENT         ACTION_TYPE   DECISION   RULES        RISK   REVIEW    TIMESTAMP
+```
+
+- **ID** — the full audit UUID (never truncated).
+- **RULES** — matched policy rule IDs, comma-joined, or `-` when none.
+- **RISK** — the decoded `overall_risk`, formatted `0.76`, or `unknown`
+  when the row has no linked decision (an `action_recorded`/
+  `policy_reloaded` event) — never displayed as `0`.
+- **REVIEW** — the human-review **outcome only** (`approved`/`rejected`/
+  `-`). The full reason is never shown in table mode — reasons may
+  contain sensitive operational context. Use `--json` for the full
+  record.
+
+Every string cell is passed through a control-character sanitizer before
+printing: a corrupted or adversarial stored value (a newline or an ANSI
+terminal-escape sequence in an `agent_id`, for example) is rendered as a
+`\xHH`-escaped literal, never as raw bytes that could manipulate the
+terminal or break the table's line structure. `--json` output does not
+apply this — JSON's own string escaping already neutralizes control
+characters safely.
+
+### JSON output
+
+```json
+{
+  "id": "audit-uuid",
+  "event_type": "decision_recorded",
+  "timestamp": "2026-07-12 02:30:00",
+  "agent_id": "claude-code",
+  "action_id": "action-uuid",
+  "action_type": "code_write",
+  "decision_id": "decision-uuid",
+  "escalation_id": null,
+  "decision": "ESCALATE",
+  "policy_version": "2026.07.12",
+  "rules": ["prod-write"],
+  "overall_risk": 0.76,
+  "human_review": {
+    "outcome": "approved",
+    "reviewed_by": "alice",
+    "reviewer_identity_source": "cli_self_asserted",
+    "reason": "Checked code, looks good"
+  }
+}
+```
+
+One stable key set for every record; `human_review` is `null` when the
+row has no recorded review. `event_type` uses the real, canonical values
+this codebase writes (`action_recorded`, `decision_recorded`,
+`escalation_created`, `escalation_resolved`, `policy_reloaded`,
+`human_review_recorded`). Hash fields (`previous_hash`/`entry_hash`) are
+never included — they aren't part of this query's data at all (see
+`--verify` below for hash verification).
+
+> `cli_self_asserted` identifies the CLI input channel; it does not prove
+> that a reviewer label was supplied or authenticated.
+
+Legacy rows written before Task 4.3 (via `approvals approve`/`reject`'s
+predecessor) are decoded too: `reviewer_identity_source` reads
+`"legacy_unspecified"` for those (a reviewer label *was* recorded, its
+provenance simply wasn't tracked yet) and `"not_provided"` only when no
+reviewer label exists at all.
+
+### `--verify`
+
+Runs a full audit-chain hash verification
+(`voscus.db.audit_hash.verify_audit_chain()`) **before** listing, inside
+the same explicit database transaction as the listing itself
+(`DatabaseService.read_snapshot()`) — both observe the identical snapshot,
+so a concurrent write between verification and display can't make the
+displayed rows disagree with what was verified.
+
+- **Valid**: prints `Audit chain: valid` (stdout in table mode; **stderr**
+  in `--json` mode, so `--json --verify` still produces nothing but a
+  valid JSON array on stdout — `--verify`'s status line never corrupts
+  machine-readable output), then the listing.
+- **Invalid**: prints a sanitized `error: audit chain verification failed`
+  and exits `1`. The listing is never queried — a chain that fails
+  verification is never displayed next to an implicit claim that it's
+  trustworthy.
+
+Without `--verify`, **no chain verification runs at all** — ordinary
+`voscus audit log` output never claims or implies the chain is valid.
+
+> `--verify` validates the `audit_log` hash chain. Fields enriched from
+> linked action or decision records are displayed as contextual joins and
+> are not independently authenticated by the audit hash chain unless a
+> matching audit-row snapshot exists and was compared.
+
+Concretely: `decision`, `overall_risk`, and `rules` are validated against
+the audit-native (hash-covered) snapshot when the specific event type
+carries one (`decision_recorded` always does; `escalation_resolved`
+carries `decision` but not risk/rules) — a linked `decisions` row edited
+directly (it has no immutability trigger, unlike `audit_log`) is detected
+and rejected as a fail-closed `DatabaseError` if it disagrees with the
+audit-native value. `agent_id`, `action_type`, and `policy_version` have
+**no** audit-native counterpart at all (`audit_log` has no
+`policy_version` column, and agent/action-type context always comes from
+the joined `actions` row) — they are always supplemental joined context,
+never independently hash-verified, with or without `--verify`.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success — including zero matching records |
+| `1` | Database unavailable/incompatible schema, a database read failed, `--verify` found an invalid chain, or an unexpected internal error (sanitized) |
+| `2` | Invalid filter (`--agent`, `--days`, `--action-type`, `--decision`, `--limit`) |
+
+A non-`ALLOW` decision or a rejected human review in the results never
+produces a non-zero exit code by itself.
+
+### Limitations
+
+- Local database access only — there is no remote audit API.
+- Human-review reasons are hidden in table mode; use `--json` to retrieve
+  them.
+- No automatic repair of an invalid audit chain — `--verify` reports, it
+  never fixes.
+- Ordinary listing output never claims chain validity; only an explicit
+  `--verify` run does, and only for the fields it actually covers (see
+  above).

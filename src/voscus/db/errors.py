@@ -25,9 +25,23 @@ class ApprovalValidationError(ApprovalError):
     """Caller-supplied input (approval_id, outcome, reason, reviewed_by, limit) is invalid."""
 
 
-class ApprovalDatabaseConfigurationError(Exception):
+class DatabaseConfigurationError(Exception):
     """The database could not be opened or is not on a compatible schema.
 
-    Deliberately NOT an ApprovalError — this is an infrastructure/operational
-    failure, not an approval-domain conflict, and maps to CLI exit code 1.
+    Deliberately NOT an ApprovalError/AuditValidationError — this is an
+    infrastructure/operational failure, not a domain-level conflict, and
+    maps to CLI exit code 1. Shared by both the approvals and audit CLIs.
+    """
+
+
+# Deprecated alias — kept for backward compatibility with any caller still
+# using the old, approval-specific name. Prefer DatabaseConfigurationError.
+ApprovalDatabaseConfigurationError = DatabaseConfigurationError
+
+
+class AuditValidationError(Exception):
+    """Caller-supplied audit filter input (agent_id, action_type, decision,
+    since, limit) is invalid. Maps to CLI exit code 2.
+
+    Deliberately NOT related to ApprovalError — a different domain.
     """

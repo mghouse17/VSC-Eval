@@ -14,13 +14,15 @@ import logging
 import os
 import sqlite3
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from voscus.db.errors import (
-    ApprovalDatabaseConfigurationError,
     ApprovalError,
     ApprovalValidationError,
+    AuditValidationError,
+    DatabaseConfigurationError,
 )
 from voscus.db.service import DatabaseService
 from voscus.db.store import DatabaseError, connect_db, is_schema_current
@@ -202,21 +204,26 @@ def _resolve_db_path(explicit: str | None) -> str:
     return explicit or os.getenv("VOSCUS_DB_PATH", _DEFAULT_DB_PATH)
 
 
-def _open_db_service(db_path: str) -> DatabaseService:
-    """Open an existing, schema-current database for approvals commands.
+def _open_db_service(db_path: str, *, read_only: bool = False) -> DatabaseService:
+    """Open an existing, schema-current database for approvals/audit commands.
 
     Never creates a database: a missing path, unreadable file, or
     incompatible schema is a fail-closed configuration error, not an
     invitation to silently create an empty database at an operator-supplied
     location. Closes the connection on any post-connect failure.
+
+    read_only=True opens the connection in genuine SQLite mode=ro (used by
+    `voscus audit`, which never writes) — a real backstop, not just an
+    application-level convention. `voscus approvals` calls this unchanged
+    (read_only=False, mode=rw), since it writes.
     """
     try:
-        conn = connect_db(db_path, existing_only=True)
+        conn = connect_db(db_path, existing_only=True, read_only=read_only)
     except (sqlite3.Error, OSError, ValueError) as exc:
-        raise ApprovalDatabaseConfigurationError("database could not be opened") from exc
+        raise DatabaseConfigurationError("database could not be opened") from exc
     if not is_schema_current(conn):
         conn.close()
-        raise ApprovalDatabaseConfigurationError(
+        raise DatabaseConfigurationError(
             "database schema is not compatible with this version of voscus"
         )
     return DatabaseService(conn)
@@ -252,7 +259,7 @@ def _approval_to_cli_dict(record: dict[str, Any]) -> dict[str, Any]:
 def _cmd_approvals_list(args: argparse.Namespace) -> int:
     try:
         svc = _open_db_service(_resolve_db_path(args.db))
-    except ApprovalDatabaseConfigurationError:
+    except DatabaseConfigurationError:
         print("error: database is not available", file=sys.stderr)
         return EXIT_ENGINE_ERROR
 
@@ -290,7 +297,7 @@ def _cmd_approvals_list(args: argparse.Namespace) -> int:
 def _resolve_approval_cli(args: argparse.Namespace, outcome: str) -> int:
     try:
         svc = _open_db_service(_resolve_db_path(args.db))
-    except ApprovalDatabaseConfigurationError:
+    except DatabaseConfigurationError:
         print("error: database is not available", file=sys.stderr)
         return EXIT_ENGINE_ERROR
 
@@ -328,6 +335,143 @@ def _cmd_approvals_approve(args: argparse.Namespace) -> int:
 
 def _cmd_approvals_reject(args: argparse.Namespace) -> int:
     return _resolve_approval_cli(args, "rejected")
+
+
+# ---------------------------------------------------------------------------
+# audit
+# ---------------------------------------------------------------------------
+
+_MAX_AUDIT_DAYS = 3650
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _sanitize_table_cell(value: str) -> str:
+    """Render a value safely for single-line table output.
+
+    Replaces any non-printable character (newlines, tabs, ANSI/terminal-
+    escape bytes) with a \\xHH escape. Stored agent_id/action_type/rule-id
+    values originate from caller-supplied Action/policy data with no
+    printability constraint — a corrupted or adversarial value could
+    otherwise inject terminal control sequences or break the table's line
+    structure. JSON mode does not apply this — JSON's own string escaping
+    already neutralizes control characters safely.
+    """
+    return "".join(c if c.isprintable() else f"\\x{ord(c):02x}" for c in value)
+
+
+def _audit_entry_to_cli_dict(record: dict[str, Any]) -> dict[str, Any]:
+    """Render a service-layer audit record with one stable JSON key set.
+
+    list_audit_entries() already returns a normalized human_review dict
+    (outcome/reviewed_by/reviewer_identity_source/reason, or None) — this
+    is a near-passthrough, no CLI-level shape logic duplicated. Hash
+    fields (previous_hash/entry_hash) are not part of list_audit_entries()'s
+    query at all and are never included here.
+    """
+    return {
+        "id": record["audit_id"],
+        "event_type": record["event_type"],
+        "timestamp": record["created_at"],
+        "agent_id": record["agent_id"],
+        "action_id": record["action_id"],
+        "action_type": record["action_type"],
+        "decision_id": record["decision_id"],
+        "escalation_id": record["escalation_id"],
+        "decision": record["decision"],
+        "policy_version": record["policy_version"],
+        "rules": record["rules"],
+        "overall_risk": record["overall_risk"],
+        "human_review": record["human_review"],
+    }
+
+
+def _cmd_audit_log(  # pylint: disable=too-many-locals,too-many-return-statements,too-many-branches
+    args: argparse.Namespace,
+) -> int:
+    since: datetime | None = None
+    if args.days is not None:
+        if not 1 <= args.days <= _MAX_AUDIT_DAYS:
+            print(
+                f"error: --days must be between 1 and {_MAX_AUDIT_DAYS}", file=sys.stderr
+            )
+            return EXIT_USAGE_ERROR
+        since = _utc_now() - timedelta(days=args.days)
+
+    try:
+        svc = _open_db_service(_resolve_db_path(args.db), read_only=True)
+    except DatabaseConfigurationError:
+        print("error: database is not available", file=sys.stderr)
+        return EXIT_ENGINE_ERROR
+
+    verified = False
+    try:
+        try:
+            # verify_audit_chain() (if requested) and list_audit_entries()
+            # share one explicit read transaction so both observe the
+            # identical snapshot — see DatabaseService.read_snapshot().
+            with svc.read_snapshot():
+                if args.verify:
+                    verification = svc.verify_audit_chain()
+                    if not verification.valid:
+                        print("error: audit chain verification failed", file=sys.stderr)
+                        return EXIT_ENGINE_ERROR
+                    verified = True
+                records = svc.list_audit_entries(
+                    agent_id=args.agent,
+                    action_type=args.action_type,
+                    decision=args.decision,
+                    since=since,
+                    limit=args.limit,
+                )
+        except AuditValidationError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_USAGE_ERROR
+        except (DatabaseError, sqlite3.Error):
+            print("error: unable to read audit records", file=sys.stderr)
+            return EXIT_ENGINE_ERROR
+        except Exception:  # pylint: disable=broad-except
+            print("error: internal error", file=sys.stderr)
+            return EXIT_ENGINE_ERROR
+    finally:
+        svc.close()
+
+    if args.json:
+        # Verification status goes to stderr in JSON mode — stdout must be
+        # nothing but the JSON array, valid on its own regardless of
+        # --verify or record count (including the empty-result "[]").
+        if verified:
+            print("Audit chain: valid", file=sys.stderr)
+        print(json.dumps(
+            [_audit_entry_to_cli_dict(r) for r in records], indent=2, sort_keys=True
+        ))
+    else:
+        if verified:
+            print("Audit chain: valid")
+        if not records:
+            print("No audit records found.")
+        else:
+            print(
+                f"{'ID':<36}  {'EVENT':<22}  {'AGENT':<14}  {'ACTION_TYPE':<16}  "
+                f"{'DECISION':<10}  {'RULES':<24}  {'RISK':<7}  {'REVIEW':<9}  TIMESTAMP"
+            )
+            for r in records:
+                audit_id = _sanitize_table_cell(r["audit_id"])
+                event = _sanitize_table_cell(r["event_type"])
+                agent = _sanitize_table_cell(r["agent_id"] or "-")
+                action_type = _sanitize_table_cell(r["action_type"] or "-")
+                decision = _sanitize_table_cell(r["decision"] or "-")
+                rules = _sanitize_table_cell(",".join(r["rules"]) if r["rules"] else "-")
+                risk = "unknown" if r["overall_risk"] is None else f"{r['overall_risk']:.2f}"
+                review = r["human_review"]["outcome"] if r["human_review"] else "-"
+                timestamp = _sanitize_table_cell(r["created_at"])
+                print(
+                    f"{audit_id:<36}  {event:<22}  {agent:<14}  {action_type:<16}  "
+                    f"{decision:<10}  {rules:<24}  {risk:<7}  {review:<9}  {timestamp}"
+                )
+    return EXIT_OK
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -394,6 +538,42 @@ def build_parser() -> argparse.ArgumentParser:
             "--json", action="store_true", help="Print the result as JSON"
         )
         resolve_parser.set_defaults(func=outcome_func)
+
+    audit_parser = subparsers.add_parser(
+        "audit", help="Inspect the read-only audit trail"
+    )
+    audit_subparsers = audit_parser.add_subparsers(dest="audit_command", required=True)
+
+    log_parser = audit_subparsers.add_parser("log", help="List audit log entries")
+    log_parser.add_argument(
+        "--agent", default=None, metavar="AGENT_ID", help="Filter by actions.agent_id",
+    )
+    log_parser.add_argument(
+        "--days", type=int, default=None, metavar="N",
+        help=f"Only entries from the last N days (1-{_MAX_AUDIT_DAYS}), UTC cutoff",
+    )
+    log_parser.add_argument(
+        "--action-type", dest="action_type", default=None, metavar="TYPE",
+        help="Filter by canonical action type",
+    )
+    log_parser.add_argument(
+        "--decision", default=None, metavar="DECISION",
+        help="Filter by canonical decision (ALLOW/WARN/ESCALATE/BLOCK)",
+    )
+    log_parser.add_argument(
+        "--limit", type=int, default=100, metavar="N", help="Maximum entries to list (1-1000)",
+    )
+    log_parser.add_argument(
+        "--json", action="store_true", help="Print results as JSON"
+    )
+    log_parser.add_argument(
+        "--verify", action="store_true", help="Run full audit-chain verification before listing",
+    )
+    log_parser.add_argument(
+        "--db", metavar="PATH", default=None,
+        help="Database path (default: $VOSCUS_DB_PATH or data/voscus.db)",
+    )
+    log_parser.set_defaults(func=_cmd_audit_log)
 
     return parser
 

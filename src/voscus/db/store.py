@@ -55,20 +55,31 @@ class EscalationNotPendingError(DatabaseError):
     """
 
 
-def connect_db(path: str | Path, *, existing_only: bool = False) -> sqlite3.Connection:
+def connect_db(
+    path: str | Path, *, existing_only: bool = False, read_only: bool = False,
+) -> sqlite3.Connection:
     """Open a SQLite connection and enable foreign key enforcement.
 
-    existing_only=True opens the database file in SQLite URI mode=rw, which
-    fails with sqlite3.OperationalError if the file does not already exist —
-    closing the TOCTOU window between a separate existence check and connect(),
-    and never silently creating an empty database at an operator-supplied path.
-    The default (existing_only=False) is byte-for-byte the original behavior:
+    existing_only=True opens the database file in SQLite URI mode=rw (or
+    mode=ro when read_only=True), which fails with sqlite3.OperationalError
+    if the file does not already exist — closing the TOCTOU window between a
+    separate existence check and connect(), and never silently creating an
+    empty database at an operator-supplied path. The default
+    (existing_only=False) is byte-for-byte the original behavior:
     sqlite3.connect(str(path)), which creates the file if absent and accepts
     ":memory:" — every existing call site (app.py, test fixtures) is untouched.
+
+    read_only=True requires existing_only=True (a genuine SQLite-level write
+    rejection only makes sense against a database that must already exist)
+    and opens mode=ro instead of mode=rw — real write rejection at the
+    SQLite layer, not just an application-level convention.
     """
+    if read_only and not existing_only:
+        raise ValueError("read_only=True requires existing_only=True")
     if existing_only:
         resolved = Path(path).expanduser().resolve()
-        uri = f"{resolved.as_uri()}?mode=rw"
+        mode = "ro" if read_only else "rw"
+        uri = f"{resolved.as_uri()}?mode={mode}"
         conn = sqlite3.connect(uri, uri=True)
     else:
         conn = sqlite3.connect(str(path))
@@ -108,7 +119,8 @@ _REQUIRED_APPROVAL_TABLES: frozenset[str] = frozenset(
 _REQUIRED_APPROVAL_COLUMNS: dict[str, frozenset[str]] = {
     "actions": frozenset({"action_id", "action_type", "agent_id"}),
     "decisions": frozenset({
-        "decision_id", "action_id", "decision", "policy_version", "risk_scores_json",
+        "decision_id", "action_id", "decision", "policy_version",
+        "risk_scores_json", "triggered_rules_json",
     }),
     "escalations": frozenset({
         "escalation_id", "decision_id", "role", "urgency", "status",

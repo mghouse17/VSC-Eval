@@ -7,6 +7,8 @@ from voscus.db.errors import (
     ApprovalError,
     ApprovalNotFoundError,
     ApprovalValidationError,
+    AuditValidationError,
+    DatabaseConfigurationError,
 )
 from voscus.db.service import DatabaseService
 from voscus.db.store import (
@@ -30,6 +32,8 @@ __all__ = [
     "ApprovalError",
     "ApprovalNotFoundError",
     "ApprovalValidationError",
+    "AuditValidationError",
+    "DatabaseConfigurationError",
     "DatabaseError",
     "DatabaseService",
     "EscalationNotPendingError",

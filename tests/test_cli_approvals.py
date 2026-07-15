@@ -490,8 +490,8 @@ def test_approvals_uninitialized_database_connection_is_closed(db_path, capsys, 
     real_connect_db = cli.connect_db
     proxy_holder: dict = {}
 
-    def _fake_connect_db(path, *, existing_only=False):
-        conn = real_connect_db(path, existing_only=existing_only)
+    def _fake_connect_db(path, *, existing_only=False, read_only=False):
+        conn = real_connect_db(path, existing_only=existing_only, read_only=read_only)
         proxy = _CloseTrackingConnProxy(conn)
         proxy_holder["proxy"] = proxy
         return proxy

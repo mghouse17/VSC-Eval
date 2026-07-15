@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timezone
 from uuid import uuid4
 
 import pytest
@@ -15,8 +16,14 @@ from voscus.db.errors import (
     ApprovalAlreadyResolvedError,
     ApprovalNotFoundError,
     ApprovalValidationError,
+    AuditValidationError,
 )
-from voscus.db.service import DatabaseService, _overall_risk_from_json
+from voscus.db.service import (
+    DatabaseService,
+    _human_review_from_json,
+    _overall_risk_from_json,
+    _rules_from_json,
+)
 from voscus.db.store import (
     DatabaseError,
     connect_db,
@@ -114,6 +121,18 @@ def approval_escalation(conn, svc, saved_action):
     decision_id = svc.log_decision(action_id, _make_require_approval_result())
     escalation_id = svc.log_escalation(decision_id, role="admin", urgency="high")
     return escalation_id, decision_id, action_id
+
+
+@pytest.fixture()
+def escalate_decision(conn, svc, saved_action):
+    """Return (decision_id, action_id) for an ESCALATE decision with one
+    triggered rule ("test-rule") and a decoded overall_risk — no
+    escalation row, just action_recorded + decision_recorded audit events.
+    The audit-listing tests' basic building block.
+    """
+    action_id, _ = saved_action
+    decision_id = svc.log_decision(action_id, _make_require_approval_result())
+    return decision_id, action_id
 
 
 # ---------------------------------------------------------------------------
@@ -1414,3 +1433,557 @@ def test_connect_db_default_mode_can_create_database(tmp_path):
     c.execute("CREATE TABLE t (a TEXT)")
     c.close()
     assert path.exists()
+
+
+# ---------------------------------------------------------------------------
+# Section 16 — list_audit_entries() (Task 4.4)
+# ---------------------------------------------------------------------------
+
+# --- Basic listing / joined context -----------------------------------------
+
+
+def test_list_audit_entries_returns_joined_context(svc, escalate_decision):
+    entries = svc.list_audit_entries()
+    decision_recorded = next(e for e in entries if e["event_type"] == "decision_recorded")
+    assert decision_recorded["agent_id"] == "test-agent"
+    assert decision_recorded["action_type"] == "code_write"
+    assert decision_recorded["decision"] == "ESCALATE"
+    assert decision_recorded["policy_version"] == "2026.06.09"
+    assert decision_recorded["overall_risk"] is not None
+    assert decision_recorded["rules"] == ["test-rule"]
+
+
+def test_list_audit_entries_no_filters_returns_all(svc, escalate_decision):
+    event_types = {e["event_type"] for e in svc.list_audit_entries()}
+    assert "action_recorded" in event_types
+    assert "decision_recorded" in event_types
+
+
+def test_list_audit_entries_empty_database_returns_empty_list(svc):
+    assert svc.list_audit_entries() == []
+
+
+# --- Filters ------------------------------------------------------------------
+
+
+def test_list_audit_entries_filters_by_agent_id(svc, escalate_decision):
+    entries = svc.list_audit_entries(agent_id="test-agent")
+    assert len(entries) >= 1
+    assert all(e["agent_id"] == "test-agent" for e in entries)
+
+
+def test_list_audit_entries_agent_filter_excludes_other_agents(svc, escalate_decision):
+    assert svc.list_audit_entries(agent_id="someone-else") == []
+
+
+def test_list_audit_entries_filters_by_action_type(svc, escalate_decision):
+    entries = svc.list_audit_entries(action_type="code_write")
+    assert len(entries) >= 1
+    assert all(e["action_type"] == "code_write" for e in entries)
+
+
+def test_list_audit_entries_filters_by_decision(svc, escalate_decision):
+    entries = svc.list_audit_entries(decision="ESCALATE")
+    assert len(entries) >= 1
+    assert all(e["decision"] == "ESCALATE" for e in entries)
+
+
+def test_list_audit_entries_filters_by_since(conn, svc, escalate_decision):
+    old_audit_id = str(uuid4())
+    conn.execute(
+        "INSERT INTO audit_log (audit_id, event_type, actor_type, actor_id, created_at)"
+        " VALUES (?, 'policy_reloaded', 'admin', 'admin', '2000-01-01 00:00:00')",
+        (old_audit_id,),
+    )
+    conn.commit()
+    since = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    filtered_ids = [e["audit_id"] for e in svc.list_audit_entries(since=since)]
+    assert old_audit_id not in filtered_ids
+    all_ids = [e["audit_id"] for e in svc.list_audit_entries()]
+    assert old_audit_id in all_ids
+
+
+def test_list_audit_entries_combines_filters_with_and(svc, escalate_decision):
+    matches = svc.list_audit_entries(
+        agent_id="test-agent", action_type="code_write", decision="ESCALATE"
+    )
+    assert len(matches) >= 1
+    no_matches = svc.list_audit_entries(
+        agent_id="test-agent", action_type="code_write", decision="ALLOW"
+    )
+    assert no_matches == []
+
+
+# --- Filter validation ---------------------------------------------------------
+
+
+def test_list_audit_entries_rejects_empty_agent_id(svc):
+    with pytest.raises(AuditValidationError):
+        svc.list_audit_entries(agent_id="   ")
+
+
+def test_list_audit_entries_rejects_oversized_agent_id(svc):
+    with pytest.raises(AuditValidationError):
+        svc.list_audit_entries(agent_id="x" * 321)
+
+
+def test_list_audit_entries_rejects_invalid_action_type(svc):
+    with pytest.raises(AuditValidationError):
+        svc.list_audit_entries(action_type="not_a_real_type")
+
+
+def test_list_audit_entries_rejects_invalid_decision(svc):
+    with pytest.raises(AuditValidationError):
+        svc.list_audit_entries(decision="MAYBE")
+
+
+def test_list_audit_entries_rejects_legacy_decision_filter_value(svc):
+    with pytest.raises(AuditValidationError):
+        svc.list_audit_entries(decision="REQUIRE_APPROVAL")
+
+
+def test_list_audit_entries_rejects_naive_since(svc):
+    with pytest.raises(AuditValidationError, match="timezone-aware"):
+        svc.list_audit_entries(since=datetime(2026, 1, 1))
+
+
+def test_list_audit_entries_rejects_invalid_limit(svc):
+    with pytest.raises(AuditValidationError):
+        svc.list_audit_entries(limit=0)
+
+
+def test_list_audit_entries_rejects_oversized_limit(svc):
+    with pytest.raises(AuditValidationError):
+        svc.list_audit_entries(limit=1001)
+
+
+def test_list_audit_entries_rejects_bool_limit(svc):
+    with pytest.raises(AuditValidationError):
+        svc.list_audit_entries(limit=True)
+
+
+def test_list_audit_entries_limit_message_does_not_echo_value(svc):
+    marker = "918273645"
+    with pytest.raises(AuditValidationError) as exc_info:
+        svc.list_audit_entries(limit=int(marker))
+    assert marker not in str(exc_info.value)
+
+
+# --- Sparse events vs dangling references --------------------------------------
+
+
+def test_list_audit_entries_no_linked_decision_yields_unknown_risk_and_empty_rules(svc, saved_action):
+    action_recorded = next(
+        e for e in svc.list_audit_entries() if e["event_type"] == "action_recorded"
+    )
+    assert action_recorded["overall_risk"] is None
+    assert action_recorded["rules"] == []
+    assert action_recorded["decision"] is None
+
+
+def test_list_audit_entries_accepts_legitimate_null_references(svc):
+    svc.log_policy_reloaded("policy-a", "1.0", "1.1")
+    matches = [e for e in svc.list_audit_entries() if e["event_type"] == "policy_reloaded"]
+    assert len(matches) == 1
+    assert matches[0]["agent_id"] is None
+    assert matches[0]["action_type"] is None
+    assert matches[0]["decision"] is None
+    assert matches[0]["overall_risk"] is None
+    assert matches[0]["rules"] == []
+
+
+def test_list_audit_entries_rejects_missing_joined_action(conn, svc):
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute(
+        "INSERT INTO audit_log (audit_id, action_id, event_type, actor_type, actor_id, created_at)"
+        " VALUES (?, ?, 'action_recorded', 'agent', 'test-agent', ?)",
+        (str(uuid4()), "nonexistent-action-id", "2026-01-01 00:00:00"),
+    )
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.commit()
+    with pytest.raises(DatabaseError, match="missing action"):
+        svc.list_audit_entries()
+
+
+def test_list_audit_entries_rejects_missing_joined_decision(conn, svc):
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute(
+        "INSERT INTO audit_log (audit_id, decision_id, event_type, actor_type, actor_id, created_at)"
+        " VALUES (?, ?, 'decision_recorded', 'system', 'voscus', ?)",
+        (str(uuid4()), "nonexistent-decision-id", "2026-01-01 00:00:00"),
+    )
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.commit()
+    with pytest.raises(DatabaseError, match="missing decision"):
+        svc.list_audit_entries()
+
+
+# --- Ordering -------------------------------------------------------------------
+
+
+def test_list_audit_entries_uses_reverse_chain_order(conn, svc, saved_action):
+    # Insert a second row directly with a deliberately ANCIENT created_at
+    # but the highest rowid (inserted last) — simulates clock skew or
+    # backdated imported data. audit_log has no INSERT-blocking trigger
+    # (only UPDATE/DELETE), so a raw INSERT is legitimate here.
+    conn.execute(
+        "INSERT INTO audit_log (audit_id, event_type, actor_type, actor_id, created_at)"
+        " VALUES (?, 'policy_reloaded', 'admin', 'admin', '2000-01-01 00:00:00')",
+        (str(uuid4()),),
+    )
+    conn.commit()
+    expected_order = [
+        row["audit_id"]
+        for row in conn.execute("SELECT audit_id FROM audit_log ORDER BY rowid DESC").fetchall()
+    ]
+    actual_order = [e["audit_id"] for e in svc.list_audit_entries(limit=1000)]
+    assert actual_order == expected_order
+
+
+# --- Schema compatibility --------------------------------------------------------
+
+
+def test_is_schema_current_false_when_triggered_rules_column_is_missing():
+    c = connect_db(":memory:")
+    initialize_db(c)
+    c.execute("ALTER TABLE decisions DROP COLUMN triggered_rules_json")
+    assert is_schema_current(c) is False
+    c.close()
+
+
+# --- Corrupted linked JSON --------------------------------------------------------
+
+
+def test_list_audit_entries_rejects_corrupted_linked_risk_scores_json(conn, svc, escalate_decision):
+    decision_id, _ = escalate_decision
+    conn.execute(
+        "UPDATE decisions SET risk_scores_json = ? WHERE decision_id = ?", ("{not valid", decision_id)
+    )
+    conn.commit()
+    with pytest.raises(DatabaseError, match="Stored decision risk scores are invalid"):
+        svc.list_audit_entries()
+
+
+def test_list_audit_entries_rejects_corrupted_linked_triggered_rules_json(conn, svc, escalate_decision):
+    decision_id, _ = escalate_decision
+    conn.execute(
+        "UPDATE decisions SET triggered_rules_json = ? WHERE decision_id = ?",
+        ("{not valid", decision_id),
+    )
+    conn.commit()
+    with pytest.raises(DatabaseError, match="Stored matched rules are invalid"):
+        svc.list_audit_entries()
+
+
+# --- Audit-native vs joined snapshot preference (fail closed on disagreement) --
+
+
+def test_audit_log_prefers_hash_covered_decision_snapshot(conn, svc, approval_escalation):
+    escalation_id, _, _ = approval_escalation
+    svc.resolve_approval(approval_id=escalation_id, outcome="approved", reason="ok")
+    resolved = svc.list_audit_entries(limit=1)[0]  # newest = escalation_resolved
+    assert resolved["event_type"] == "escalation_resolved"
+    audit_native_decision = conn.execute(
+        "SELECT decision FROM audit_log WHERE audit_id = ?", (resolved["audit_id"],)
+    ).fetchone()["decision"]
+    assert audit_native_decision is not None
+    assert resolved["decision"] == audit_native_decision == "ESCALATE"
+    # risk/rules are NOT natively set on escalation_resolved rows — must
+    # come from the joined decision fallback instead.
+    assert resolved["overall_risk"] is not None
+    assert resolved["rules"] == ["test-rule"]
+
+
+def test_audit_log_rejects_audit_and_joined_decision_mismatch(conn, svc, escalate_decision):
+    decision_id, _ = escalate_decision
+    conn.execute("UPDATE decisions SET decision = 'ALLOW' WHERE decision_id = ?", (decision_id,))
+    conn.commit()
+    with pytest.raises(DatabaseError, match="decision snapshot is inconsistent"):
+        svc.list_audit_entries()
+
+
+def test_audit_log_rejects_audit_and_joined_risk_mismatch(conn, svc, escalate_decision):
+    decision_id, _ = escalate_decision
+    tampered = json.dumps({"overall_risk": 0.99})
+    conn.execute(
+        "UPDATE decisions SET risk_scores_json = ? WHERE decision_id = ?", (tampered, decision_id)
+    )
+    conn.commit()
+    with pytest.raises(DatabaseError, match="risk-score snapshot is inconsistent"):
+        svc.list_audit_entries()
+
+
+def test_audit_log_decision_filter_uses_audit_snapshot(conn, svc, escalate_decision):
+    decision_id, _ = escalate_decision
+    conn.execute("UPDATE decisions SET decision = 'ALLOW' WHERE decision_id = ?", (decision_id,))
+    conn.commit()
+    # audit_log.decision is still the real 'ESCALATE' — filtering for it
+    # must still MATCH and fetch the row (proving the WHERE clause used
+    # COALESCE(al.decision, d.decision), not d.decision alone), which then
+    # correctly raises via the mismatch check rather than silently
+    # returning nothing (which is what filtering on the stale joined
+    # value alone would do — hiding the corruption instead of surfacing it).
+    with pytest.raises(DatabaseError, match="decision snapshot is inconsistent"):
+        svc.list_audit_entries(decision="ESCALATE")
+
+
+def test_audit_log_decision_filter_does_not_follow_tampered_joined_decision(conn, svc, escalate_decision):
+    decision_id, _ = escalate_decision
+    conn.execute("UPDATE decisions SET decision = 'ALLOW' WHERE decision_id = ?", (decision_id,))
+    conn.commit()
+    # Filtering by the fabricated/stale joined value must not match — the
+    # audit-native value ("ESCALATE") governs filtering.
+    assert svc.list_audit_entries(decision="ALLOW") == []
+
+
+def test_list_audit_entries_accepts_reformatted_but_equal_risk_snapshot(conn, svc, escalate_decision):
+    decision_id, _ = escalate_decision
+    row = conn.execute(
+        "SELECT risk_scores_json FROM decisions WHERE decision_id = ?", (decision_id,)
+    ).fetchone()
+    reformatted = json.dumps(json.loads(row["risk_scores_json"]), indent=2, sort_keys=False)
+    conn.execute(
+        "UPDATE decisions SET risk_scores_json = ? WHERE decision_id = ?", (reformatted, decision_id)
+    )
+    conn.commit()
+    decision_recorded = next(
+        e for e in svc.list_audit_entries() if e["event_type"] == "decision_recorded"
+    )
+    assert decision_recorded["overall_risk"] is not None
+
+
+def test_list_audit_entries_accepts_reformatted_equal_rule_snapshot(conn, svc, escalate_decision):
+    decision_id, _ = escalate_decision
+    row = conn.execute(
+        "SELECT triggered_rules_json FROM decisions WHERE decision_id = ?", (decision_id,)
+    ).fetchone()
+    reformatted = json.dumps(json.loads(row["triggered_rules_json"]), indent=2)
+    conn.execute(
+        "UPDATE decisions SET triggered_rules_json = ? WHERE decision_id = ?",
+        (reformatted, decision_id),
+    )
+    conn.commit()
+    decision_recorded = next(
+        e for e in svc.list_audit_entries() if e["event_type"] == "decision_recorded"
+    )
+    assert decision_recorded["rules"] == ["test-rule"]
+
+
+def test_list_audit_entries_rejects_rule_metadata_mismatch(conn, svc, escalate_decision):
+    decision_id, _ = escalate_decision
+    # Same rule ID as the audit-native snapshot ("test-rule"), but carrying
+    # extra metadata the audit-native plain-string snapshot doesn't have —
+    # normalizes to the SAME display ID list while the raw structures
+    # genuinely differ, proving the comparison is on the complete decoded
+    # structure, not just the post-normalization IDs.
+    tampered = json.dumps([{"id": "test-rule", "effect": "WARN"}])
+    conn.execute(
+        "UPDATE decisions SET triggered_rules_json = ? WHERE decision_id = ?",
+        (tampered, decision_id),
+    )
+    conn.commit()
+    with pytest.raises(DatabaseError, match="matched-rules snapshot is inconsistent"):
+        svc.list_audit_entries()
+
+
+# --- Stored canonical value validation --------------------------------------------
+
+
+def test_list_audit_entries_rejects_invalid_stored_decision(conn, svc, approval_escalation):
+    _, decision_id, _ = approval_escalation
+    conn.execute("UPDATE decisions SET decision = 'GARBAGE' WHERE decision_id = ?", (decision_id,))
+    conn.commit()
+    # limit=1 isolates the newest row (escalation_created), which has no
+    # audit-native decision to compare against — reaching the later
+    # stored-value validation check rather than the mismatch check.
+    with pytest.raises(DatabaseError, match="Stored audit decision is invalid"):
+        svc.list_audit_entries(limit=1)
+
+
+def test_list_audit_entries_rejects_legacy_decision_vocabulary(conn, svc, approval_escalation):
+    _, decision_id, _ = approval_escalation
+    conn.execute(
+        "UPDATE decisions SET decision = 'REQUIRE_APPROVAL' WHERE decision_id = ?", (decision_id,)
+    )
+    conn.commit()
+    with pytest.raises(DatabaseError, match="Stored audit decision is invalid"):
+        svc.list_audit_entries(limit=1)
+
+
+def test_list_audit_entries_rejects_invalid_stored_action_type(conn, svc, saved_action):
+    action_id, _ = saved_action
+    conn.execute("UPDATE actions SET action_type = 'not_a_real_type' WHERE action_id = ?", (action_id,))
+    conn.commit()
+    with pytest.raises(DatabaseError, match="Stored action type is invalid"):
+        svc.list_audit_entries()
+
+
+# --- connect_db(read_only=...) ----------------------------------------------------
+
+
+def test_connect_db_read_only_rejects_write(tmp_path):
+    db_file = tmp_path / "voscus.db"
+    setup_conn = connect_db(str(db_file))
+    initialize_db(setup_conn)
+    setup_conn.close()
+
+    ro_conn = connect_db(str(db_file), existing_only=True, read_only=True)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            ro_conn.execute(
+                "INSERT INTO actions (action_id, timestamp, agent_id, action_type,"
+                " target_system, target_resource, payload_json)"
+                " VALUES ('x', 'x', 'x', 'code_write', 'x', 'x', '{}')"
+            )
+    finally:
+        ro_conn.close()
+
+
+def test_connect_db_read_only_requires_existing_only():
+    with pytest.raises(ValueError, match="existing_only"):
+        connect_db(":memory:", read_only=True)
+
+
+# --- _rules_from_json --------------------------------------------------------------
+
+
+def test_rules_from_json_accepts_list_of_strings():
+    assert _rules_from_json(json.dumps(["a", "b"])) == ["a", "b"]
+
+
+def test_rules_from_json_accepts_list_of_objects_with_id():
+    assert _rules_from_json(json.dumps([{"id": "a", "effect": "BLOCK"}])) == ["a"]
+
+
+def test_rules_from_json_rejects_malformed():
+    with pytest.raises(DatabaseError):
+        _rules_from_json("{not valid")
+
+
+def test_rules_from_json_rejects_non_list():
+    with pytest.raises(DatabaseError):
+        _rules_from_json(json.dumps({"a": 1}))
+
+
+def test_rules_from_json_none_returns_empty_list():
+    assert _rules_from_json(None) == []
+
+
+# --- _human_review_from_json --------------------------------------------------------
+
+
+def test_human_review_from_json_normalizes_legacy_shape():
+    raw = json.dumps({"human_id": "alice", "decision": "approved", "feedback": "ok"})
+    assert _human_review_from_json(raw) == {
+        "outcome": "approved",
+        "reviewed_by": "alice",
+        "reviewer_identity_source": "legacy_unspecified",
+        "reason": "ok",
+    }
+
+
+def test_human_review_from_json_normalizes_current_shape():
+    raw = json.dumps({
+        "reviewer": "bob", "decision": "rejected", "feedback": "no",
+        "reviewer_identity_source": "cli_self_asserted",
+    })
+    assert _human_review_from_json(raw) == {
+        "outcome": "rejected",
+        "reviewed_by": "bob",
+        "reviewer_identity_source": "cli_self_asserted",
+        "reason": "no",
+    }
+
+
+def test_audit_log_accepts_cli_self_asserted_with_no_reviewer():
+    """A real resolve_approval() call made WITHOUT --reviewed-by persists
+    exactly this shape (reviewer: null, reviewer_identity_source still
+    "cli_self_asserted") — must decode successfully, not raise."""
+    raw = json.dumps({
+        "reviewer": None, "decision": "approved", "feedback": "ok",
+        "reviewer_identity_source": "cli_self_asserted",
+    })
+    result = _human_review_from_json(raw)
+    assert result["reviewed_by"] is None
+    assert result["reviewer_identity_source"] == "cli_self_asserted"
+
+
+def test_audit_log_legacy_reviewer_source_is_unspecified():
+    raw = json.dumps({"human_id": "carol", "decision": "approved", "feedback": None})
+    assert _human_review_from_json(raw)["reviewer_identity_source"] == "legacy_unspecified"
+
+
+def test_human_review_from_json_not_provided_when_no_reviewer():
+    raw = json.dumps({"decision": "approved", "feedback": None})
+    result = _human_review_from_json(raw)
+    assert result["reviewer_identity_source"] == "not_provided"
+    assert result["reviewed_by"] is None
+
+
+def test_human_review_from_json_none_returns_none():
+    assert _human_review_from_json(None) is None
+
+
+def test_human_review_from_json_rejects_malformed_json():
+    with pytest.raises(DatabaseError):
+        _human_review_from_json("{not valid")
+
+
+def test_human_review_from_json_rejects_non_dict():
+    with pytest.raises(DatabaseError):
+        _human_review_from_json(json.dumps([1, 2, 3]))
+
+
+def test_human_review_from_json_rejects_non_string_feedback():
+    raw = json.dumps({
+        "reviewer": "alice", "decision": "approved", "feedback": 123,
+        "reviewer_identity_source": "cli_self_asserted",
+    })
+    with pytest.raises(DatabaseError):
+        _human_review_from_json(raw)
+
+
+def test_audit_log_rejects_mixed_review_shapes():
+    raw = json.dumps({
+        "reviewer": "alice", "human_id": "alice",
+        "reviewer_identity_source": "cli_self_asserted", "decision": "approved",
+    })
+    with pytest.raises(DatabaseError, match="shapes are mixed"):
+        _human_review_from_json(raw)
+
+
+def test_audit_log_rejects_current_reviewer_without_identity_source():
+    raw = json.dumps({"reviewer": "alice", "decision": "approved"})
+    with pytest.raises(DatabaseError, match="is incomplete"):
+        _human_review_from_json(raw)
+
+
+def test_audit_log_rejects_identity_source_without_reviewer_field():
+    raw = json.dumps({"reviewer_identity_source": "cli_self_asserted", "decision": "approved"})
+    with pytest.raises(DatabaseError, match="Stored current human review is invalid"):
+        _human_review_from_json(raw)
+
+
+@pytest.mark.parametrize("bad_outcome", ["cancelled", [], {}, True, 123])
+def test_audit_log_rejects_invalid_review_outcome(bad_outcome):
+    with pytest.raises(DatabaseError, match="outcome is invalid"):
+        _human_review_from_json(json.dumps({"decision": bad_outcome}))
+
+
+@pytest.mark.parametrize("bad_value", [[], {}, True, 123])
+def test_audit_log_rejects_invalid_reviewer_type(bad_value):
+    raw = json.dumps({
+        "reviewer": bad_value, "decision": "approved",
+        "reviewer_identity_source": "cli_self_asserted",
+    })
+    with pytest.raises(DatabaseError):
+        _human_review_from_json(raw)
+
+
+@pytest.mark.parametrize("bad_source", ["unknown_source", [], {}, True, 123])
+def test_audit_log_rejects_invalid_identity_source(bad_source):
+    raw = json.dumps({
+        "reviewer": "alice", "decision": "approved", "reviewer_identity_source": bad_source,
+    })
+    with pytest.raises(DatabaseError, match="identity source is invalid"):
+        _human_review_from_json(raw)
