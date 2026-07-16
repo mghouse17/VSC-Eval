@@ -1,0 +1,26 @@
+schema_version: "0.2.0"
+policy_version: "integration-github-2026.07"
+name: "integration-github-policy"
+source: "voscus-tests"
+
+# Tier-B golden policy for the cross-system integration suite
+# (tests/test_integration_*.py). Changing a rule here changes golden
+# integration outcomes — update the tests and docs/testing.md in the
+# same change (see "Updating a golden expectation" in docs/testing.md).
+
+hard_blocks:
+  - id: "never_expose_secrets"
+    description: >-
+      Block events whose payload metadata (for GitHub pushes: changed-file
+      paths, branch names, refs) contains a credential-like pattern.
+    conditions:
+      payload_contains_regex: "password=[A-Za-z0-9-]+"
+    reason: "Payload metadata matching credential patterns must never be processed."
+
+require_approval:
+  - id: "auth_code_requires_review"
+    description: "Escalate code writes whose changed paths touch the authentication module."
+    conditions:
+      action_type: "code_write"
+      payload_contains_regex: "src/auth/"
+    reason: "Changes under src/auth/ require human review before merging."

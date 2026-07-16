@@ -4,6 +4,7 @@ addopts = "--strict-markers --strict-config -p no:cacheprovider"
 pythonpath = ["src"]
 markers = [
   "docker: integration tests requiring a reachable local Docker daemon",
+  "integration: cross-system integration tests (webhook bytes -> policy -> persistence -> escalation -> audit -> CLI); in-process, no Docker or network",
 ]
 
 [tool.coverage.run]

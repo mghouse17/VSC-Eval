@@ -28,6 +28,11 @@ environment:
 .\scripts\test.cmd
 ```
 
+See [docs/testing.md](docs/testing.md) for the full testing guide: markers,
+the cross-system integration suite (`pytest -m integration`), the golden
+decision cases and the policies they pin, and how to update a golden
+expectation intentionally.
+
 ### Docker
 
 ```powershell
