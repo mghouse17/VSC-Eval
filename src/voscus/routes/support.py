@@ -33,7 +33,15 @@ __all__ = [
     "require_admin_principal",
     "require_agent_for_action",
     "load_json_object_request",
+    "reject_unknown_top_level_fields",
+    "ALLOWED_TOP_LEVEL_REQUEST_FIELDS",
 ]
+
+# Shared top-level request-body allowlist for the authenticated evaluation
+# endpoints (POST /decisions and POST /evaluate). Both routes reject any other
+# top-level field through reject_unknown_top_level_fields() so their request
+# contracts cannot drift apart. Defined once here — the single source of truth.
+ALLOWED_TOP_LEVEL_REQUEST_FIELDS = frozenset({"action", "request_id"})
 
 # Printable ASCII only (0x20 space through 0x7E tilde). Rejects control
 # characters (newlines, carriage returns, null bytes, etc.) before they can
@@ -250,3 +258,21 @@ def load_json_object_request(*, required_fields: tuple[str, ...]) -> RequestData
         return RequestDataResult(error=error_response(400, "invalid_request", message))
 
     return RequestDataResult(data=data)
+
+
+def reject_unknown_top_level_fields(
+    data: dict[str, Any], request_id: str
+) -> Response | None:
+    """Reject any top-level field outside ALLOWED_TOP_LEVEL_REQUEST_FIELDS.
+
+    Returns a request-id-stamped 400 ``invalid_request`` response when ``data``
+    contains any unsupported top-level field, or None when the body is clean.
+    The message is generic and never echoes the attacker-controlled field name.
+    Shared by POST /decisions and POST /evaluate so the two authenticated
+    evaluation endpoints enforce one identical request-body contract.
+    """
+    if set(data) - ALLOWED_TOP_LEVEL_REQUEST_FIELDS:
+        return request_id_error(
+            400, "invalid_request", "Request contains unsupported fields", request_id
+        )
+    return None

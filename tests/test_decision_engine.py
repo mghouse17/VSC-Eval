@@ -992,3 +992,180 @@ def test_decision_result_rejects_invalid_field(field, value):
     kwargs[field] = value
     with pytest.raises(DecisionEngineError):
         DecisionResult(**kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Chunk 2 (F-02): verified security-signal ESCALATE floor + floor framework
+# ---------------------------------------------------------------------------
+
+from voscus.engine.connector_observation import ConnectorObservation  # noqa: E402
+from voscus.engine.decision_engine import (  # noqa: E402
+    ENGINE_ESCALATE_SIGNALS,
+    DecisionReason,
+    FloorResult,
+    _apply_floors,
+)
+
+
+def _obs(**signals) -> ConnectorObservation:
+    return ConnectorObservation(source="test", **signals)
+
+
+@pytest.mark.parametrize("signal", ["secrets_detected", "ssl_disabled", "permission_escalation"])
+def test_security_signal_escalates_allow(signal):
+    """Any verified security signal alone upgrades ALLOW -> ESCALATE."""
+    result = make_decision(
+        _make_action(),
+        _make_policy_result(PolicyDecision.ALLOW),
+        _make_risk_score(0.1),
+        _make_blast_radius(),
+        _obs(**{signal: True}),
+    )
+    assert result.decision == FinalDecision.ESCALATE
+    assert result.risk_threshold_triggered is None
+    assert any("verified security signal" in r for r in result.reasons)
+
+
+@pytest.mark.parametrize("value", [None, False])
+def test_security_signal_none_or_false_does_not_escalate(value):
+    """None (unknown) and False never fire the security floor."""
+    result = make_decision(
+        _make_action(),
+        _make_policy_result(PolicyDecision.ALLOW),
+        _make_risk_score(0.1),
+        _make_blast_radius(),
+        _obs(secrets_detected=value, ssl_disabled=value, permission_escalation=value),
+    )
+    assert result.decision == FinalDecision.ALLOW
+
+
+def test_security_signal_no_observation_does_not_escalate():
+    """Without an observation there is no security floor."""
+    result = make_decision(
+        _make_action(),
+        _make_policy_result(PolicyDecision.ALLOW),
+        _make_risk_score(0.1),
+        _make_blast_radius(),
+    )
+    assert result.decision == FinalDecision.ALLOW
+
+
+def test_security_signal_upgrades_warn_and_clears_threshold():
+    """A medium-risk WARN is upgraded to ESCALATE with the risk threshold cleared."""
+    result = make_decision(
+        _make_action(),
+        _make_policy_result(PolicyDecision.ALLOW),
+        _make_risk_score(0.6),  # medium_risk WARN
+        _make_blast_radius(),
+        _obs(secrets_detected=True),
+    )
+    assert result.decision == FinalDecision.ESCALATE
+    assert result.risk_threshold_triggered is None
+
+
+def test_security_signal_does_not_downgrade_policy_block():
+    """The security floor never lowers an existing BLOCK."""
+    result = make_decision(
+        _make_action(),
+        _make_policy_result(PolicyDecision.BLOCK, ["hard-rule"]),
+        _make_risk_score(0.1),
+        _make_blast_radius(),
+        _obs(secrets_detected=True, ssl_disabled=True),
+    )
+    assert result.decision == FinalDecision.BLOCK
+
+
+def test_security_floor_reason_lists_exactly_fired_signals():
+    """The structured DecisionReason names the source, invariant, and fired fields."""
+    _, _, reasons = _apply_floors(
+        _make_action(),
+        _obs(secrets_detected=True, permission_escalation=True),  # ssl_disabled left None
+        FinalDecision.ALLOW,
+        None,
+    )
+    assert len(reasons) == 1
+    reason = reasons[0]
+    assert isinstance(reason, DecisionReason)
+    assert reason.source == "security_signal_floor"
+    assert reason.invariant == "verified_security_signal_escalate"
+    assert reason.observation_fields == ("secrets_detected", "permission_escalation")
+
+
+def test_engine_escalate_signals_is_the_sole_definition():
+    """ENGINE_ESCALATE_SIGNALS is the single source of the escalate-signal set."""
+    assert ENGINE_ESCALATE_SIGNALS == (
+        "secrets_detected",
+        "ssl_disabled",
+        "permission_escalation",
+    )
+    # Every listed signal, on its own, drives an ESCALATE floor.
+    for signal in ENGINE_ESCALATE_SIGNALS:
+        floor_decision, _, reasons = _apply_floors(
+            _make_action(), _obs(**{signal: True}), FinalDecision.ALLOW, None
+        )
+        assert floor_decision == FinalDecision.ESCALATE
+        assert reasons[0].observation_fields == (signal,)
+
+
+def test_floor_pipeline_is_monotonic_max_severity():
+    """The final decision is the max severity of base and every applicable floor."""
+    # data_mutate (ESCALATE floor) + secrets (ESCALATE floor), base ALLOW -> ESCALATE.
+    action = _make_action_of_type("data_mutate", "tenant")
+    decision, _, _ = _apply_floors(action, _obs(secrets_detected=True), FinalDecision.ALLOW, None)
+    assert decision == FinalDecision.ESCALATE
+    # Irreversible production data_mutate (BLOCK floor) outranks the security ESCALATE floor.
+    block_action = _make_data_mutate_action("production", "production")
+    decision2, _, _ = _apply_floors(
+        block_action, _obs(secrets_detected=True), FinalDecision.ALLOW, None
+    )
+    assert decision2 == FinalDecision.BLOCK
+
+
+def test_security_floor_explanation_names_invariant_not_empty_policy():
+    """A security-floor ESCALATE explains itself instead of empty 'due to policy:'."""
+    result = make_decision(
+        _make_action(),
+        _make_policy_result(PolicyDecision.ALLOW),
+        _make_risk_score(0.1),
+        _make_blast_radius(),
+        _obs(ssl_disabled=True),
+    )
+    assert result.explanation.startswith("Requires approval: engine invariant")
+    assert "due to policy" not in result.explanation
+
+
+def test_action_type_floor_explanation_names_invariant():
+    """A pure action-type floor ESCALATE now renders from the invariant record."""
+    result = make_decision(
+        _make_action_of_type("permission_grant", "local"),
+        _make_policy_result(PolicyDecision.ALLOW),
+        _make_risk_score(0.1),
+        _make_blast_radius(),
+    )
+    assert result.decision == FinalDecision.ESCALATE
+    assert result.explanation == (
+        "Requires approval: engine invariant: permission_grant requires minimum ESCALATE"
+    )
+
+
+def test_irreversible_production_data_mutate_block_explanation_from_record():
+    """The floor-driven BLOCK explains itself instead of empty 'Blocked by policy:'."""
+    result = make_decision(
+        _make_data_mutate_action("production", "production"),
+        _make_policy_result(PolicyDecision.ALLOW),
+        _make_risk_score(0.1),
+        _make_blast_radius(),
+    )
+    assert result.decision == FinalDecision.BLOCK
+    assert result.explanation == (
+        "Blocked: engine invariant: irreversible production data_mutate requires BLOCK"
+    )
+
+
+def test_floor_result_and_reason_are_frozen():
+    """FloorResult/DecisionReason are immutable value records."""
+    from dataclasses import FrozenInstanceError as _FrozenInstanceError
+
+    fr = FloorResult(decision=FinalDecision.ESCALATE, reasons=())
+    with pytest.raises(_FrozenInstanceError):
+        fr.decision = FinalDecision.BLOCK  # type: ignore[misc]

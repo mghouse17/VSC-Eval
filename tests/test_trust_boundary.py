@@ -696,3 +696,33 @@ def test_evaluate_action_with_observation_is_deterministic():
     )
 
     assert result1.to_dict() == result2.to_dict()
+
+
+# ---------------------------------------------------------------------------
+# Section 12 — Verified security signals gate the decision (F-02 regression)
+# ---------------------------------------------------------------------------
+
+
+def test_verified_security_signal_escalates_end_to_end():
+    """F-02: a connector-verified secret leak escalates even when risk is low.
+
+    Before Chunk 2 this exact scenario resolved to ALLOW (security weight 0.15).
+    """
+    action = make_action(
+        action_type="code_write",
+        execution_scope="repository",
+        context={"goal": "g", "plan": None, "environment": "staging"},
+        reversibility={"is_reversible": True, "difficulty": "easy"},
+    )
+    obs = ConnectorObservation(source="github", secrets_detected=True)
+    result = evaluate_action(
+        action=action,
+        policy_set=make_policy_set(),
+        observation=obs,
+        facts_source=CONNECTOR_OBSERVED,
+    )
+    assert result.decision_result.decision == FinalDecision.ESCALATE
+    assert any(
+        "verified security signal" in reason
+        for reason in result.decision_result.reasons
+    )

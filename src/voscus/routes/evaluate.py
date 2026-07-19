@@ -31,6 +31,7 @@ from voscus.routes.support import (
     error_response,
     inject_request_id,
     load_json_object_request,
+    reject_unknown_top_level_fields,
     request_id_error,
     require_agent_for_action,
     resolve_header_request_id,
@@ -40,11 +41,11 @@ _log = logging.getLogger(__name__)
 
 evaluate_blueprint = Blueprint("evaluate", __name__)
 
-# Strict top-level request schema — an ALLOWLIST, not a denylist. Everything
-# else (facts_source, observation, decision, risk_scores, blast_radius,
-# policy_set, policy_version, escalation, ...) is rejected with a generic
-# message that never echoes the attacker-controlled field name.
-_ALLOWED_REQUEST_FIELDS = frozenset({"action", "request_id"})
+# The strict top-level request allowlist ({action, request_id}) lives in
+# routes/support.reject_unknown_top_level_fields — shared with POST /decisions so
+# both authenticated evaluation endpoints enforce one identical contract. Any
+# other top-level field (facts_source, observation, decision, risk_scores, ...)
+# is rejected with a generic message that never echoes the field name.
 
 _GENERIC_INVALID_ACTION_MESSAGE = "The action payload is invalid"
 _GENERIC_ENGINE_FAILURE_MESSAGE = "The action could not be evaluated"
@@ -120,12 +121,10 @@ def evaluate_preview():  # pylint: disable=too-many-return-statements,too-many-l
             return _finish_error(body_rid_error, None)
         g.voscus_request_id = request_id
 
-    # --- Strict top-level schema: allowlist, not denylist ---
-    unknown_fields = set(data) - _ALLOWED_REQUEST_FIELDS
-    if unknown_fields:
-        return _reject(
-            400, "invalid_request", "Request contains unsupported fields", request_id
-        )
+    # --- Strict top-level schema: allowlist shared with /decisions ---
+    unknown_error = reject_unknown_top_level_fields(data, request_id)
+    if unknown_error is not None:
+        return _finish_error(unknown_error, None)
 
     # --- Construct the canonical Action FIRST ---
     # Parsing precedes authorization so a malformed action is always 400,

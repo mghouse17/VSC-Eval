@@ -20,6 +20,7 @@ from voscus.routes.support import (
     error_response,
     inject_request_id,
     load_json_object_request,
+    reject_unknown_top_level_fields,
     request_id_error,
     require_agent_for_action,
     resolve_header_request_id,
@@ -68,6 +69,11 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
         request_id, body_rid_error = apply_body_request_id(data, request_id)
         if body_rid_error is not None:
             return body_rid_error
+
+    # --- Strict top-level schema: allowlist shared with /evaluate ---
+    unknown_error = reject_unknown_top_level_fields(data, request_id)
+    if unknown_error is not None:
+        return unknown_error
 
     # --- Agent authorization ---
     action_data = data["action"]

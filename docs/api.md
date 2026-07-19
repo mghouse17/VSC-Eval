@@ -234,20 +234,17 @@ failure); the same exception type raised *during evaluation* (a runtime
 engine failure) is now classified as the sanitized `500 engine_error`, like
 every other engine-domain exception. No prior test pinned the old mapping.
 
-### `/decisions` does not apply `/evaluate`'s strict top-level allowlist
+### `/decisions` and `/evaluate` share one strict top-level allowlist
 
-Unlike `/evaluate` (which rejects any top-level field other than `action` and
-`request_id` with `400 invalid_request`), `POST /decisions` currently **ignores
-unknown top-level body fields** rather than rejecting them. Provenance is never
-caller-controlled either way: a body `facts_source` (or `observation`) is not
-read — `/decisions` always evaluates with `facts_source="unverified_input"`,
-and the persisted audit record records that same value. This is the current,
-tested behavior (`test_current_decisions_route_ignores_unknown_fields_without_trusting_them`).
-
-> **Follow-up:** consider making `POST /decisions` apply the same strict
-> unknown-field rejection as `/evaluate`, so the two authenticated evaluation
-> endpoints share one request-body contract. Tracked as a hardening candidate,
-> not a bug — no caller-supplied field can influence the decision today.
+Both authenticated evaluation endpoints accept **exactly** the top-level fields
+`action` and `request_id`. Any other top-level body field is rejected with
+`400 invalid_request` and a generic message that never echoes the field name.
+The check is a single shared validator (`reject_unknown_top_level_fields` in
+`voscus.routes.support`, backed by `ALLOWED_TOP_LEVEL_REQUEST_FIELDS`), so the
+two endpoints cannot drift apart. Provenance is never caller-controlled: a body
+`facts_source` or `observation` is not read — it is now rejected outright, and
+`/decisions` always evaluates with `facts_source="unverified_input"`, recording
+that same value in the audit log.
 
 ---
 

@@ -217,6 +217,8 @@ score = calculate_risk_score(action, observation=obs)
 
 **Only `True` (boolean) triggers each observation signal.** `None` means "not observed" and does not fire. Without a `ConnectorObservation`, only the `action.action_type == PERMISSION_GRANT` structural signal fires.
 
+> **Security signals also impose a decision floor.** Because the security dimension is weighted only 0.15, these signals cannot cross the risk thresholds on their own. The decision engine therefore applies a **security-signal ESCALATE floor**: if a connector observation reports any field in `ENGINE_ESCALATE_SIGNALS` (`secrets_detected` / `ssl_disabled` / `permission_escalation`) is `True`, the final decision is at least `ESCALATE`, regardless of the numeric `overall_risk`. So a verified security signal is never silently allowed. See [decision_engine.md](decision_engine.md#decision-floors). Configurable policy-level matching on observation fields is a Phase 1 follow-up.
+
 ### Operational Risk Signals
 
 `calculate_operational_risk(action, services_affected=0, users_affected=0, observation=None)` — additive, capped at 1.0.

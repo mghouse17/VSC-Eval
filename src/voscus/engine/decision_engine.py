@@ -8,7 +8,7 @@ calculate blast radius — those are the responsibility of their respective engi
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from voscus.domain.environment import production_signals
 from voscus.engine.action_schema import Action
@@ -111,52 +111,58 @@ class DecisionResult(JsonSerializable):
         }
 
 
-def _build_explanation(
-    final: FinalDecision,
-    triggered_rules: list[str],
-    overall_risk: float,
-    threshold: str | None,
-) -> str:
-    """Build a deterministic human-readable explanation for the decision."""
-    ids = ", ".join(triggered_rules)
-    if final == FinalDecision.BLOCK:
-        return f"Blocked by policy: {ids}"
-    if final == FinalDecision.ESCALATE:
-        if threshold == "high_risk":
-            return (
-                f"Requires approval because overall risk {overall_risk:.3f} "
-                f"exceeds {_RISK_THRESHOLD_HIGH:.2f}"
-            )
-        return f"Requires approval due to policy: {ids}"
-    if final == FinalDecision.WARN:
-        if threshold == "medium_risk":
-            return (
-                f"Warning because overall risk {overall_risk:.3f} "
-                f"exceeds {_RISK_THRESHOLD_MEDIUM:.2f}"
-            )
-        return f"Warning due to policy: {ids}"
-    return "Allowed because no blocking policy matched and overall risk is within threshold"
+# Verified connector-observation signals that force a minimum ESCALATE. This is
+# the single place these signals are defined — new verified escalate-signals are
+# added here, not by editing the floor logic below.
+ENGINE_ESCALATE_SIGNALS: tuple[str, ...] = (
+    "secrets_detected",
+    "ssl_disabled",
+    "permission_escalation",
+)
+
+# Decision severity ordering. Floors are monotonic: a floor may only preserve or
+# increase severity, and the final decision is the maximum of the base decision
+# and every applicable floor.
+_DECISION_SEVERITY: dict[FinalDecision, int] = {
+    FinalDecision.ALLOW: 0,
+    FinalDecision.WARN: 1,
+    FinalDecision.ESCALATE: 2,
+    FinalDecision.BLOCK: 3,
+}
 
 
-def _apply_action_type_floor(
-    action: Action,
-    final: FinalDecision,
-    threshold: str | None,
-    observation: ConnectorObservation | None = None,
-) -> tuple[FinalDecision, str | None, str | None]:
-    floor_reason: str | None = None
+@dataclass(frozen=True)
+class DecisionReason:
+    """Structured record of why an engine floor activated.
 
-    if action.action_type in _ACTION_TYPE_ESCALATE_FLOOR:
-        if final in (FinalDecision.ALLOW, FinalDecision.WARN):
-            final = FinalDecision.ESCALATE
-            threshold = None
-            floor_reason = f"engine invariant: {action.action_type} requires minimum ESCALATE"
+    source is the floor that raised the decision; invariant is a stable
+    identifier; explanation is the human-readable text (rendered into the
+    DecisionResult explanation and the string reasons tuple); observation_fields
+    lists the connector-observation fields that triggered the floor, if any.
+    """
 
-    # Production is derived only through the canonical shared resolver
-    # (voscus.domain.environment) — the same monotonic-OR determination the risk
-    # engine uses, so the floor and risk scoring can never disagree on
-    # "production". execution_scope, the connector-observed environment, and the
-    # agent-claimed context environment each independently indicate production.
+    source: str
+    invariant: str
+    explanation: str
+    observation_fields: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class FloorResult:
+    """The minimum decision severity a floor requires, plus its structured reasons."""
+
+    decision: FinalDecision
+    reasons: tuple[DecisionReason, ...]
+
+
+def _action_type_floor(action: Action, observation: ConnectorObservation | None) -> FloorResult:
+    """Engine invariants keyed on the action type.
+
+    Irreversible production data_mutate requires BLOCK; permission_grant and
+    data_mutate otherwise require a minimum of ESCALATE. Production is derived
+    only through the canonical shared resolver (voscus.domain.environment), so
+    this floor and risk scoring can never disagree on "production".
+    """
     is_production = production_signals(
         execution_scope=action.execution_scope,
         observed_environment=observation.environment if observation is not None else None,
@@ -166,13 +172,135 @@ def _apply_action_type_floor(
         action.action_type == "data_mutate"
         and is_production
         and not action.reversibility.is_reversible
-        and final != FinalDecision.BLOCK
     ):
-        final = FinalDecision.BLOCK
-        threshold = None
-        floor_reason = "engine invariant: irreversible production data_mutate requires BLOCK"
+        return FloorResult(
+            decision=FinalDecision.BLOCK,
+            reasons=(
+                DecisionReason(
+                    source="action_type_floor",
+                    invariant="irreversible_production_data_mutate_block",
+                    explanation="engine invariant: irreversible production data_mutate requires BLOCK",
+                ),
+            ),
+        )
+    if action.action_type in _ACTION_TYPE_ESCALATE_FLOOR:
+        return FloorResult(
+            decision=FinalDecision.ESCALATE,
+            reasons=(
+                DecisionReason(
+                    source="action_type_floor",
+                    invariant=f"{action.action_type}_minimum_escalate",
+                    explanation=(
+                        f"engine invariant: {action.action_type} requires minimum ESCALATE"
+                    ),
+                ),
+            ),
+        )
+    return FloorResult(decision=FinalDecision.ALLOW, reasons=())
 
-    return final, threshold, floor_reason
+
+def _security_signal_floor(
+    action: Action,  # pylint: disable=unused-argument
+    observation: ConnectorObservation | None,
+) -> FloorResult:
+    """Any connector-verified security signal forces a minimum of ESCALATE.
+
+    Only boolean True fires each signal (None/unknown and False do not), matching
+    calculate_security_risk. Signals come exclusively from the trusted
+    ConnectorObservation, never from agent-supplied payload.
+    """
+    if observation is None:
+        return FloorResult(decision=FinalDecision.ALLOW, reasons=())
+    fired = tuple(
+        field for field in ENGINE_ESCALATE_SIGNALS if getattr(observation, field) is True
+    )
+    if not fired:
+        return FloorResult(decision=FinalDecision.ALLOW, reasons=())
+    return FloorResult(
+        decision=FinalDecision.ESCALATE,
+        reasons=(
+            DecisionReason(
+                source="security_signal_floor",
+                invariant="verified_security_signal_escalate",
+                explanation=(
+                    "engine invariant: verified security signal(s) require minimum ESCALATE: "
+                    + ", ".join(fired)
+                ),
+                observation_fields=fired,
+            ),
+        ),
+    )
+
+
+# Registered engine floors, evaluated in order. Each may only preserve or raise
+# the decision severity. New engine invariants are added here.
+_FLOORS: tuple[Callable[[Action, ConnectorObservation | None], FloorResult], ...] = (
+    _action_type_floor,
+    _security_signal_floor,
+)
+
+
+def _apply_floors(
+    action: Action,
+    observation: ConnectorObservation | None,
+    base_decision: FinalDecision,
+    base_threshold: str | None,
+) -> tuple[FinalDecision, str | None, tuple[DecisionReason, ...]]:
+    """Fold the monotonic floor pipeline over the base decision.
+
+    A floor contributes its reasons only when it strictly raises the running
+    decision (so a floor that merely restates an already-higher severity adds
+    nothing). When any floor raises the decision, the risk threshold is cleared —
+    the outcome is floor-driven, not risk-threshold-driven.
+    """
+    final = base_decision
+    threshold = base_threshold
+    collected: list[DecisionReason] = []
+    for floor in _FLOORS:
+        result = floor(action, observation)
+        if _DECISION_SEVERITY[result.decision] > _DECISION_SEVERITY[final]:
+            final = result.decision
+            threshold = None
+            collected.extend(result.reasons)
+    return final, threshold, tuple(collected)
+
+
+def _build_explanation(  # pylint: disable=too-many-return-statements
+    final: FinalDecision,
+    triggered_rules: tuple[str, ...],
+    overall_risk: float,
+    threshold: str | None,
+    floor_reasons: tuple[DecisionReason, ...] = (),
+) -> str:
+    """Build a deterministic human-readable explanation, rendered from records.
+
+    Policy-driven and risk-threshold explanations are unchanged. A floor-driven
+    decision with no matching policy rule renders from the floor reasons rather
+    than emitting an empty "due to policy:" string.
+    """
+    ids = ", ".join(triggered_rules)
+    floor_text = "; ".join(reason.explanation for reason in floor_reasons)
+    if final == FinalDecision.BLOCK:
+        if not triggered_rules and floor_reasons:
+            return f"Blocked: {floor_text}"
+        return f"Blocked by policy: {ids}"
+    if final == FinalDecision.ESCALATE:
+        if threshold == "high_risk":
+            return (
+                f"Requires approval because overall risk {overall_risk:.3f} "
+                f"exceeds {_RISK_THRESHOLD_HIGH:.2f}"
+            )
+        if not triggered_rules and floor_reasons:
+            return f"Requires approval: {floor_text}"
+        return f"Requires approval due to policy: {ids}"
+    if final == FinalDecision.WARN:
+        if threshold == "medium_risk":
+            return (
+                f"Warning because overall risk {overall_risk:.3f} "
+                f"exceeds {_RISK_THRESHOLD_MEDIUM:.2f}"
+            )
+        return f"Warning due to policy: {ids}"
+    return "Allowed because no blocking policy matched and overall risk is within threshold"
 
 
 def make_decision(
@@ -239,12 +367,11 @@ def make_decision(
         final = FinalDecision.WARN if is_policy_warn else FinalDecision.ALLOW
         threshold = None
 
-    final, threshold, floor_reason = _apply_action_type_floor(
-        action, final, threshold, observation
+    final, threshold, floor_reasons = _apply_floors(action, observation, final, threshold)
+    explanation = _build_explanation(
+        final, triggered_rules, overall_risk, threshold, floor_reasons
     )
-    explanation = _build_explanation(final, triggered_rules, overall_risk, threshold)
-    floor_reasons: tuple[str, ...] = (floor_reason,) if floor_reason is not None else ()
-    all_reasons = tuple(policy_result.reasons) + floor_reasons
+    all_reasons = tuple(policy_result.reasons) + tuple(r.explanation for r in floor_reasons)
 
     return DecisionResult(
         decision=final,

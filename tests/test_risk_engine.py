@@ -434,3 +434,10 @@ def test_none_users_affected_is_accepted_and_adds_no_bonus():
 
     with pytest.raises(RiskEngineError):
         calculate_operational_risk(action, users_affected=True)  # bool rejected
+
+
+def test_security_risk_math_unchanged_by_decision_floor():
+    """Chunk 2 is decision-layer only: security_risk math and weights are untouched."""
+    obs = ConnectorObservation(source="test", secrets_detected=True)
+    assert calculate_security_risk(_make_action(), obs) == pytest.approx(0.95)
+    assert RISK_ENGINE_WEIGHTS.security == pytest.approx(0.15)

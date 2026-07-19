@@ -309,40 +309,43 @@ def test_invalid_action_response_does_not_leak_raw_exception_text():
 # ---------------------------------------------------------------------------
 
 
-def test_current_decisions_route_ignores_unknown_fields_without_trusting_them():
-    """Pin CURRENT behavior: /decisions has no strict top-level allowlist.
+def test_decisions_route_rejects_unknown_top_level_fields():
+    """/decisions shares /evaluate's strict top-level allowlist (F-08).
 
-    Unlike POST /evaluate (which rejects unknown top-level fields), /decisions
-    silently ignores them today. The SECURITY-relevant assertion is that a
-    caller-supplied ``facts_source`` cannot influence provenance: the response
-    and the persisted audit record both stay ``unverified_input``.
-
-    Follow-up: consider making POST /decisions apply the same strict
-    unknown-field rejection as /evaluate. This test pins today's behavior so a
-    future hardening change reads as intentional, not a regression.
+    Unknown top-level fields (previously silently ignored) are now rejected with
+    400 invalid_request. The generic message never echoes the attacker-controlled
+    field name, so a caller-supplied observation/facts_source cannot be probed or
+    influence provenance.
     """
-    import json
-
     app = create_app(DecisionTestConfig)
     client = app.test_client()
-    conn = app.config["VOSCUS_DB_SERVICE"].connection
 
     payload = _valid_payload(
-        facts_source="connector_observed",  # unknown top-level field, must be ignored
-        observation={"secrets_detected": True},  # unknown top-level field, must be ignored
+        facts_source="connector_observed",
+        observation={"secrets_detected": True},
         totally_bogus_field=12345,
     )
     response = client.post("/decisions", json=payload, headers=_headers())
 
-    assert response.status_code == 200
+    assert response.status_code == 400
     body = response.get_json()
-    # Supplied provenance did not take effect — the engine derived it.
-    assert body["facts_source"] == "unverified_input"
+    assert body["error"]["code"] == "invalid_request"
+    assert body["error"]["message"] == "Request contains unsupported fields"
+    for name in ("facts_source", "observation", "totally_bogus_field"):
+        assert name not in body["error"]["message"]
+    assert "request_id" in body
 
-    meta_row = conn.execute(
-        "SELECT metadata_json FROM audit_log WHERE event_type = 'decision_recorded'"
-    ).fetchone()
-    assert json.loads(meta_row["metadata_json"])["facts_source"] == "unverified_input"
+
+def test_decisions_route_allows_top_level_request_id():
+    """request_id is on the shared allowlist and does not trigger rejection."""
+    app = create_app(DecisionTestConfig)
+    client = app.test_client()
+
+    payload = _valid_payload(request_id="caller-rid-1")
+    response = client.post("/decisions", json=payload, headers=_headers())
+
+    assert response.status_code == 200
+    assert response.get_json()["request_id"] == "caller-rid-1"
 
 
 def test_decisions_returns_503_when_policy_provider_missing():

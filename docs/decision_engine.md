@@ -33,6 +33,50 @@ Key invariants:
 
 ---
 
+## Decision Floors
+
+After the base decision is computed from policy + risk, the engine applies a
+pipeline of **decision floors**. Each floor encodes an engine invariant and is
+**monotonic**: it may only preserve or *increase* decision severity
+(`ALLOW < WARN < ESCALATE < BLOCK`). The final decision is the maximum severity of
+the base decision and every applicable floor. When a floor raises the decision,
+`risk_threshold_triggered` is cleared to `None` (the outcome is floor-driven, not
+risk-threshold-driven). Floors never lower a decision.
+
+Registered floors (evaluated in order):
+
+| Floor | Invariant | Result |
+|---|---|---|
+| `action_type_floor` | Irreversible production `data_mutate` | `BLOCK` |
+| `action_type_floor` | `permission_grant` or `data_mutate` (otherwise) | minimum `ESCALATE` |
+| `security_signal_floor` | Any connector-verified security signal in `ENGINE_ESCALATE_SIGNALS` is `True` | minimum `ESCALATE` |
+
+**Production** is determined solely by the canonical resolver
+`voscus.domain.environment` (a monotonic OR over `execution_scope`, the
+connector-observed environment, and the agent-claimed context environment), so the
+floor and risk scoring never disagree on "production".
+
+**Verified security signals.** `ENGINE_ESCALATE_SIGNALS = ("secrets_detected",
+"ssl_disabled", "permission_escalation")` is the single definition of the
+observation fields that force human review; new signals are added there, not by
+editing floor logic. Only boolean `True` fires a signal (`None`/unknown and `False`
+do not), matching `calculate_security_risk`. These signals come exclusively from a
+trusted `ConnectorObservation` — never from agent-supplied payload — so the floor is
+only reachable when a connector supplies an observation (the verified-webhook
+ingress is a later phase). This is the engine-level fix for a verified security
+signal being under-weighted in the risk score (security weight is 0.15): the floor
+guarantees at least `ESCALATE` regardless of the numeric score. Configurable
+policy-level matching on observation fields is a Phase 1 follow-up.
+
+Each floor emits structured `DecisionReason` records (`source`, `invariant`,
+`explanation`, `observation_fields`) that drive both the `reasons` and the
+human-readable `explanation`. A floor-driven `ESCALATE`/`BLOCK` explains the
+invariant that fired (e.g. `"Requires approval: engine invariant: verified security
+signal(s) require minimum ESCALATE: secrets_detected"`) rather than referencing a
+policy rule that did not match.
+
+---
+
 ## `FinalDecision` Enum
 
 `FinalDecision` is the engine's output. It is **distinct from `PolicyDecision`** — policy decisions are inputs to `make_decision`; final decisions are outputs.
