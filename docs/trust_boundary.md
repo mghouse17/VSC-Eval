@@ -49,7 +49,7 @@ The `ConnectorObservation` object is the answer: connectors observe these values
 | `secrets_detected` | `payload` | `ConnectorObservation` | Yes (ignored) | No |
 | `ssl_disabled` | `payload` | `ConnectorObservation` | Yes (ignored) | No |
 | `permission_escalation` | `payload` | `ConnectorObservation` | Yes (ignored) | No |
-| `environment` | `payload` + `context` | `ConnectorObservation` (primary) / `context.environment` (fallback) | payload ignored | No (context only, not payload) |
+| `environment` | `payload` + `context` | Production is a **monotonic OR** over `execution_scope`, `ConnectorObservation.environment`, and `context.environment` (no source suppresses another) via the canonical resolver `voscus.domain.environment` | payload ignored | Yes, via the production signal (payload never read) |
 | `services` | `payload` | `ConnectorObservation` | Yes (ignored) | No |
 | `users_affected` | `payload` | `ConnectorObservation` | Yes (ignored) | No |
 | `critical` | `payload` | `ConnectorObservation` | Yes (ignored) | No |
@@ -92,7 +92,7 @@ When no `ConnectorObservation` is provided, `users_affected` defaults to `UNKNOW
 | Signal | Fallback | Rationale |
 |--------|----------|-----------|
 | Security signals | Not fired | Cannot confirm; `action_type == PERMISSION_GRANT` still fires |
-| `environment` | `action.context.environment` | Validated schema field; not payload |
+| `environment` | `execution_scope` OR `action.context.environment` | Production is a monotonic OR across all available signals (canonical resolver `voscus.domain.environment`); a non-production observation never suppresses a production execution_scope or context claim. Payload never read. |
 | `is_reversible` | `action.reversibility.is_reversible` | Schema structural field; payload ignored |
 | `services` | Path inference → `target_system` | At least the target is counted |
 | `users_affected` | `UNKNOWN_USERS_AFFECTED` (= 0) | "Unknown", not "zero" |

@@ -223,12 +223,12 @@ score = calculate_risk_score(action, observation=obs)
 
 | Signal | Trusted Source | Trigger | Contribution |
 |--------|---------------|---------|-------------|
-| Production environment | `ConnectorObservation.environment` (primary) / `action.context.environment` (fallback) | case-insensitive in `{"production", "prod"}` | +0.30 |
+| Production environment | canonical resolver `voscus.domain.environment` over `execution_scope`, `ConnectorObservation.environment`, and `action.context.environment` | **monotonic OR**: `execution_scope` normalizes to `"production"`, OR either environment normalizes into `{"production", "prod"}` (whitespace-trimmed, case-insensitive) | +0.30 |
 | Wide blast radius | caller-supplied `services_affected` | `> 5` (exactly 5 does NOT trigger) | +0.30 |
 | Irreversibility | `action.reversibility.is_reversible` | `is False` | +0.40 |
 | Large user impact | caller-supplied `users_affected` | `> 100_000` (exactly 100,000 does NOT trigger) | +0.20 |
 
-**`payload["environment"]` is never read.** The connector must supply `observation.environment` or the action's `context.environment` field is used.
+**`payload["environment"]` is never read.** Production is determined solely by the canonical resolver `voscus.domain.environment`, a fail-safe monotonic OR across `execution_scope`, the connector-observed environment, and the agent-claimed `context.environment`. No lower-risk signal suppresses a production-positive signal from another source (a connector-observed `"local"` does not cancel a claimed `"production"`, and vice versa). Raw submitted/observed values are preserved unchanged in persisted evidence; normalization (whitespace-trim + case-fold) is applied only for comparison. New production signals must be added by extending the resolver, never by introducing independent detection logic.
 
 ### Compliance Risk
 
@@ -292,7 +292,7 @@ Financial risk is **computed and stored** in `RiskScore` but **zero-weighted** u
 | Secrets exposure | security | implemented | `ConnectorObservation.secrets_detected` (+0.95) |
 | SSL disabled | security | implemented | `ConnectorObservation.ssl_disabled` (+0.90) |
 | Permission escalation | security | implemented | `ConnectorObservation.permission_escalation` (+0.80) + `action_type=="permission_grant"` (+0.80) |
-| Production environment | operational | implemented | `ConnectorObservation.environment` (primary) / `action.context.environment` (fallback) (+0.30) |
+| Production environment | operational | implemented | canonical resolver `voscus.domain.environment` — monotonic OR over `execution_scope` / `ConnectorObservation.environment` / `action.context.environment` (+0.30) |
 | Reversibility | operational | implemented | `action.reversibility.is_reversible is False` (+0.40) |
 | Blast radius | operational | implemented | `services_affected > 5` (+0.30, caller-supplied) |
 | User impact | operational | partial | `users_affected > 100_000` (+0.20, caller-supplied; requires trusted count) |

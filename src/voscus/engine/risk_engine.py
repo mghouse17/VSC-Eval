@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from voscus.domain.environment import production_signals
 from voscus.engine.action_schema import Action
 from voscus.engine.connector_observation import ConnectorObservation
 from voscus.engine.risk_score import RiskScore, RiskWeights
@@ -24,7 +25,6 @@ class RiskEngineError(ValueError):
     """Raised when the risk engine receives invalid or incompatible inputs."""
 
 
-_PRODUCTION_ENVS: frozenset[str] = frozenset({"production", "prod"})
 _FINANCIAL_SCALE: float = 500_000.0
 
 # Security signals sourced ONLY from ConnectorObservation — never from action.payload.
@@ -56,15 +56,21 @@ def _is_production(
 ) -> bool:
     """Return True if the action targets a production environment.
 
-    Trust priority:
-      1. observation.environment (connector-verified) — authoritative when present.
-      2. action.context.environment (agent-declared structured field).
+    Thin adapter over the canonical shared resolver (voscus.domain.environment),
+    the sole implementation of production determination. It only extracts the
+    primitive signals — it contains no detection or normalization logic of its
+    own. Production is a monotonic OR across three independent signals:
+    execution_scope, the connector-observed environment, and the agent-claimed
+    context environment. No signal suppresses another (a non-production
+    observation never cancels a production claim).
 
     action.payload["environment"] is never read — it is untrusted agent self-report.
     """
-    if observation is not None and observation.environment is not None:
-        return observation.environment.lower() in _PRODUCTION_ENVS
-    return action.context.environment.lower() in _PRODUCTION_ENVS
+    return production_signals(
+        execution_scope=action.execution_scope,
+        observed_environment=observation.environment if observation is not None else None,
+        claimed_environment=action.context.environment,
+    ).is_production
 
 
 def calculate_security_risk(

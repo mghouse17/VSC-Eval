@@ -10,8 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from voscus.domain.environment import production_signals
 from voscus.engine.action_schema import Action
 from voscus.engine.blast_radius import SoftwareBlastRadius
+from voscus.engine.connector_observation import ConnectorObservation
 from voscus.engine.policy_engine import PolicyEvaluationResult
 from voscus.engine.risk_score import RiskScore
 from voscus.engine.serialization import JsonSerializable
@@ -140,6 +142,7 @@ def _apply_action_type_floor(
     action: Action,
     final: FinalDecision,
     threshold: str | None,
+    observation: ConnectorObservation | None = None,
 ) -> tuple[FinalDecision, str | None, str | None]:
     floor_reason: str | None = None
 
@@ -149,9 +152,19 @@ def _apply_action_type_floor(
             threshold = None
             floor_reason = f"engine invariant: {action.action_type} requires minimum ESCALATE"
 
+    # Production is derived only through the canonical shared resolver
+    # (voscus.domain.environment) — the same monotonic-OR determination the risk
+    # engine uses, so the floor and risk scoring can never disagree on
+    # "production". execution_scope, the connector-observed environment, and the
+    # agent-claimed context environment each independently indicate production.
+    is_production = production_signals(
+        execution_scope=action.execution_scope,
+        observed_environment=observation.environment if observation is not None else None,
+        claimed_environment=action.context.environment,
+    ).is_production
     if (
         action.action_type == "data_mutate"
-        and action.execution_scope == "production"
+        and is_production
         and not action.reversibility.is_reversible
         and final != FinalDecision.BLOCK
     ):
@@ -167,6 +180,7 @@ def make_decision(
     policy_result: PolicyEvaluationResult,
     risk_score: RiskScore,
     blast_radius: SoftwareBlastRadius,
+    observation: ConnectorObservation | None = None,
 ) -> DecisionResult:
     """Combine a policy evaluation result, risk score, and blast radius into a final decision.
 
@@ -176,6 +190,11 @@ def make_decision(
       3. overall_risk > 0.79   → FinalDecision.ESCALATE
       4. overall_risk > 0.50   → FinalDecision.WARN
       5. overall_risk <= 0.50  → FinalDecision.ALLOW (or WARN if policy was WARN)
+
+    The action-type floors run last. The irreversible production data_mutate BLOCK
+    floor derives "production" through the canonical shared resolver, so it honours
+    the connector observation when one is supplied (defaults to None — the same
+    production signals available to the risk engine).
 
     Raises DecisionEngineError if any argument is not of the expected type.
     Does not evaluate policies, calculate risk scores, or calculate blast radius.
@@ -220,7 +239,9 @@ def make_decision(
         final = FinalDecision.WARN if is_policy_warn else FinalDecision.ALLOW
         threshold = None
 
-    final, threshold, floor_reason = _apply_action_type_floor(action, final, threshold)
+    final, threshold, floor_reason = _apply_action_type_floor(
+        action, final, threshold, observation
+    )
     explanation = _build_explanation(final, triggered_rules, overall_risk, threshold)
     floor_reasons: tuple[str, ...] = (floor_reason,) if floor_reason is not None else ()
     all_reasons = tuple(policy_result.reasons) + floor_reasons

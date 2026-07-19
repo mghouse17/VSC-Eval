@@ -327,6 +327,20 @@ def test_payload_environment_no_longer_elevates_risk_without_observation():
     assert calculate_operational_risk(action) == pytest.approx(0.0)
 
 
+def test_non_production_observation_does_not_suppress_claimed_production_environment():
+    """Monotonic OR: a connector-observed 'staging' must not erase a claimed 'production'.
+
+    This is the deliberate replacement of the old observation-overrides-context
+    precedence — production is fail-safe: no lower-risk signal cancels a
+    production-positive one from another source.
+    """
+    obs = ConnectorObservation(source="test", environment="staging")
+    action = make_action(
+        context={"goal": "Test", "plan": None, "environment": "production"},
+    )
+    assert calculate_operational_risk(action, observation=obs) >= 0.30
+
+
 # ---------------------------------------------------------------------------
 # Section 8 — Blast-radius field ignoring
 # ---------------------------------------------------------------------------

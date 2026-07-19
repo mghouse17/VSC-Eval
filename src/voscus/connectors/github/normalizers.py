@@ -11,6 +11,8 @@ Trust rules:
   never read risk-relevant values from it.
 - No production inference: execution_scope is always "repository" and
   context.environment is always "unknown"; a webhook cannot prove deployment tier.
+  The connector emits no production signal — production classification is left
+  entirely to the canonical resolver (voscus.domain.environment) at evaluation time.
 - roles=() — a webhook proves sender identity, not repository role.
 """
 

@@ -156,6 +156,31 @@ def test_operational_risk_production_context_case_insensitive():
     assert calculate_operational_risk(action) == pytest.approx(0.30)
 
 
+@pytest.mark.parametrize("env", [" production ", "\tproduction", "production\n", "  PROD  "])
+def test_operational_risk_production_context_whitespace_normalized(env):
+    """F-03: surrounding whitespace/case must not let an agent evade production."""
+    action = _make_action(context=ActionContext(goal="Test", plan=None, environment=env))
+    assert calculate_operational_risk(action) == pytest.approx(0.30)
+
+
+def test_operational_risk_execution_scope_production_fires_without_env():
+    """F-04: execution_scope=production is itself a production signal for risk."""
+    action = _make_action(
+        execution_scope="production",
+        context=ActionContext(goal="Test", plan=None, environment="staging"),
+    )
+    assert calculate_operational_risk(action) == pytest.approx(0.30)
+
+
+def test_operational_risk_execution_scope_production_not_suppressed_by_local_env():
+    """F-04: a non-production environment must not cancel a production execution_scope."""
+    action = _make_action(
+        execution_scope="production",
+        context=ActionContext(goal="Test", plan=None, environment="local"),
+    )
+    assert calculate_operational_risk(action) == pytest.approx(0.30)
+
+
 def test_operational_risk_production_payload():
     # TRUST BOUNDARY: payload["environment"] is no longer read; context.environment="staging"
     # so production detection does not fire even though payload claims "production"

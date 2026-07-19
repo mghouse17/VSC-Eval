@@ -811,6 +811,65 @@ def test_reversible_production_data_mutate_escalates_not_blocks():
     assert result.decision == FinalDecision.ESCALATE
 
 
+def _make_data_mutate_action(execution_scope: str, environment: str) -> Action:
+    """Irreversible data_mutate with a caller-chosen scope and claimed environment."""
+    return Action(
+        agent_id="test-agent",
+        action_type="data_mutate",
+        execution_scope=execution_scope,
+        target_system="test-system",
+        target_resource="test-resource",
+        context=ActionContext(goal="Test action", plan=None, environment=environment),
+        permissions=ActionPermissions(
+            roles=["engineer"], can_override=False, requires_approval=False
+        ),
+        reversibility=ActionReversibility(
+            is_reversible=False, difficulty="irreversible", time_estimate=None
+        ),
+        payload={},
+    )
+
+
+def test_irreversible_data_mutate_blocks_from_claimed_production_environment():
+    """F-04: production derived from context.environment (not just execution_scope) blocks."""
+    action = _make_data_mutate_action(execution_scope="repository", environment="production")
+    result = make_decision(
+        action,
+        _make_policy_result(PolicyDecision.ALLOW),
+        _make_risk_score(0.1),
+        _make_blast_radius(),
+    )
+    assert result.decision == FinalDecision.BLOCK
+
+
+def test_irreversible_data_mutate_blocks_from_observed_production_environment():
+    """The floor derives production through the shared resolver, honouring the observation."""
+    from voscus.engine.connector_observation import ConnectorObservation
+
+    action = _make_data_mutate_action(execution_scope="repository", environment="staging")
+    observation = ConnectorObservation(source="test", environment="production")
+    result = make_decision(
+        action,
+        _make_policy_result(PolicyDecision.ALLOW),
+        _make_risk_score(0.1),
+        _make_blast_radius(),
+        observation,
+    )
+    assert result.decision == FinalDecision.BLOCK
+
+
+def test_irreversible_data_mutate_non_production_escalates_not_blocks():
+    """No production signal from any source → data_mutate floor escalates, does not block."""
+    action = _make_data_mutate_action(execution_scope="repository", environment="staging")
+    result = make_decision(
+        action,
+        _make_policy_result(PolicyDecision.ALLOW),
+        _make_risk_score(0.1),
+        _make_blast_radius(),
+    )
+    assert result.decision == FinalDecision.ESCALATE
+
+
 def test_engine_floor_does_not_downgrade_existing_block():
     """A policy-level BLOCK is never downgraded by the floor."""
     action = _make_action_of_type("data_mutate", "local")

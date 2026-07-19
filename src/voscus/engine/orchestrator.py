@@ -155,7 +155,9 @@ def evaluate_action(
         observation=observation,
     )
 
-    decision_result = make_decision(normalized_action, policy_result, risk_score, sbr)
+    decision_result = make_decision(
+        normalized_action, policy_result, risk_score, sbr, observation
+    )
     explanation = build_explanation(normalized_action, decision_result, sbr)
 
     return EvaluationResult(
