@@ -51,8 +51,11 @@ docker compose run --rm voscus python -m voscus approvals list
 See [docs/deployment.md](docs/deployment.md) for configuration, volumes,
 backup, upgrade steps, CLI write-safety rules, and limitations.
 
-> Voscus currently requires single-worker deployment. Horizontal scaling
-> requires coordinated policy distribution and a database architecture
+> Voscus currently requires single-worker deployment, enforced at startup:
+> `gunicorn.conf.py` pins `workers = 1` and its `on_starting` hook aborts the
+> boot if the effective worker count is anything other than 1, so a
+> `--workers N` override fails fast rather than silently running. Horizontal
+> scaling requires coordinated policy distribution and a database architecture
 > that supports multiple application processes.
 
 ## Policy Reload Semantics

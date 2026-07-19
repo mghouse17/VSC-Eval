@@ -9,6 +9,7 @@ Two tiers:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
@@ -17,6 +18,7 @@ import subprocess
 import time
 import urllib.request
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -31,6 +33,7 @@ _DOCKERIGNORE = _REPO_ROOT / ".dockerignore"
 _DEPLOYMENT_DOC = _REPO_ROOT / "docs" / "deployment.md"
 _README = _REPO_ROOT / "README.md"
 _EXAMPLE_ACTION = _REPO_ROOT / "examples" / "action.json"
+_GUNICORN_CONF = _REPO_ROOT / "gunicorn.conf.py"
 
 # Compose-control variables that could redirect test invocations to a
 # different project or file entirely — always scrubbed from the subprocess
@@ -163,6 +166,46 @@ def test_dockerfile_uses_single_gunicorn_worker():
     assert tokens[0] == "gunicorn"
     workers_index = tokens.index("--workers")
     assert tokens[workers_index + 1] == "1"
+
+
+def _load_gunicorn_conf() -> ModuleType:
+    """Load gunicorn.conf.py by path (its filename is not a valid module name)."""
+    spec = importlib.util.spec_from_file_location("voscus_gunicorn_conf", _GUNICORN_CONF)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_gunicorn_conf_pins_single_worker():
+    assert _load_gunicorn_conf().workers == 1
+
+
+def test_gunicorn_conf_on_starting_rejects_multiple_workers():
+    """The authoritative enforcement: gunicorn refuses to boot with != 1 worker."""
+    on_starting = _load_gunicorn_conf().on_starting
+    for bad in (0, 2, 4):
+        server = SimpleNamespace(cfg=SimpleNamespace(workers=bad))
+        with pytest.raises(RuntimeError, match="requires exactly 1 gunicorn worker"):
+            on_starting(server)
+
+
+def test_gunicorn_conf_on_starting_allows_single_worker():
+    on_starting = _load_gunicorn_conf().on_starting
+    on_starting(SimpleNamespace(cfg=SimpleNamespace(workers=1)))  # must not raise
+
+
+def test_dockerfile_copies_gunicorn_conf():
+    copies = [args.split() for inst, args in _dockerfile_instructions() if inst == "COPY"]
+    assert ["gunicorn.conf.py", "."] in copies
+
+
+def test_dockerfile_cmd_loads_gunicorn_conf():
+    """The CMD must load the config file so on_starting runs at gunicorn startup."""
+    tokens = _dockerfile_cmd_tokens()
+    assert "-c" in tokens or "--config" in tokens
+    flag = "-c" if "-c" in tokens else "--config"
+    assert tokens[tokens.index(flag) + 1] == "gunicorn.conf.py"
 
 
 def test_dockerfile_does_not_use_flask_development_server():

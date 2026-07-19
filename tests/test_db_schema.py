@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import sqlite3
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
@@ -702,3 +703,26 @@ def test_audit_log_action_id_is_nullable(conn):
         if r["name"] == "action_id"
     )
     assert col["notnull"] == 0, "action_id must be nullable after migration 005"
+
+
+# ---------------------------------------------------------------------------
+# Canonical-schema drift guard (F-06)
+# ---------------------------------------------------------------------------
+
+
+def test_no_canonical_schema_sql_outside_migrations():
+    """The runnable schema lives ONLY in src/voscus/db/migrations/*.sql.
+
+    A stale hand-maintained src/voscus/db/schema.sql previously drifted from the
+    migrations (missing policy_version and the audit hash-chain columns). It was
+    removed: the migrations are the single runnable source of truth and
+    docs/database.md is the human-readable reference. This guard fails if any
+    non-migration .sql file is re-added directly under src/voscus/db/, so that
+    third representation cannot silently come back.
+    """
+    db_dir = Path(store_module.__file__).parent
+    stray = sorted(p.name for p in db_dir.glob("*.sql"))
+    assert stray == [], (
+        "Canonical schema belongs in migrations/ (runnable) and docs/database.md "
+        f"(reference). Remove stray SQL under src/voscus/db/: {stray}"
+    )

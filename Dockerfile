@@ -16,6 +16,7 @@ COPY src ./src
 COPY policies ./policies
 COPY examples ./examples
 COPY wsgi.py .
+COPY gunicorn.conf.py .
 
 # /app/data must exist in the image, owned by the runtime user, BEFORE the
 # named volume is first mounted there — a fresh named volume inherits the
@@ -26,5 +27,5 @@ USER app
 
 EXPOSE 5000
 
-CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "1", \
+CMD ["gunicorn", "-c", "gunicorn.conf.py", "--bind", "0.0.0.0:5000", "--workers", "1", \
      "--access-logfile", "-", "--error-logfile", "-", "wsgi:app"]

@@ -64,7 +64,7 @@ inside it uses a 3s timeout), 5 retries, and a 10s start period.
 ## Runtime command
 
 ```text
-gunicorn --bind 0.0.0.0:5000 --workers 1 --access-logfile - --error-logfile - wsgi:app
+gunicorn -c gunicorn.conf.py --bind 0.0.0.0:5000 --workers 1 --access-logfile - --error-logfile - wsgi:app
 ```
 
 Exec-form `CMD`, so gunicorn receives `SIGTERM` directly for graceful
@@ -75,18 +75,26 @@ exception messages in logs).
 
 ### Single-worker enforcement
 
-Three layers keep the deployment single-worker — none of them makes an
-arbitrary operator command override technically impossible; overrides are
-**unsupported**:
+Policy reloads and in-memory database/policy state are process-local, so more
+than one worker would produce split-brain decisions after a reload. Four
+cooperating layers keep the deployment single-worker:
 
-1. The image `CMD` starts gunicorn with `--workers 1` (safe default).
-2. `VOSCUS_WORKERS=1` is set in the image and in Compose (declares the
+1. **`gunicorn.conf.py` (authoritative).** The `CMD` loads it with
+   `-c gunicorn.conf.py`. It pins `workers = 1` (which also overrides any
+   `WEB_CONCURRENCY` default) and its `on_starting` hook aborts master startup
+   if the *effective* worker count is anything other than 1. This runs before
+   any worker forks.
+2. The image `CMD` also passes an explicit `--workers 1` (self-documenting).
+3. `VOSCUS_WORKERS=1` is set in the image and in Compose (declares the
    supported worker count).
-3. `create_app()` refuses to start with any declared `VOSCUS_WORKERS`
+4. `create_app()` refuses to start with any declared `VOSCUS_WORKERS`
    value other than exactly `1` (rejects both `< 1` and `> 1`).
 
-An operator who overrides the container command with `--workers 4` while
-leaving `VOSCUS_WORKERS=1` bypasses all three. Do not do that.
+An operator who overrides the container command with `--workers 4` no longer
+silently bypasses the constraint: the `on_starting` hook sees the effective
+count (`4`) and **fails fast at startup** with a clear error, so a multi-worker
+deployment cannot run. Horizontal scaling still requires coordinated policy
+distribution and a multi-process database architecture (a later phase).
 
 ## Configuration
 
