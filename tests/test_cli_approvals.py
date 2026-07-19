@@ -600,3 +600,53 @@ def test_approvals_internal_error_does_not_leak_exception_message(db_path, capsy
     assert code == 1
     assert marker not in out
     assert marker not in err
+
+
+# ---------------------------------------------------------------------------
+# Edge cases (Task 4.7)
+# ---------------------------------------------------------------------------
+
+
+def test_approvals_list_invalid_limit_returns_exit_2(db_path, capsys):
+    """A --limit outside the accepted range is a usage error (exit 2)."""
+    code, _, err = _run(capsys, _approvals_argv("list", "--limit", "0", db=db_path))
+    assert code == 2
+    assert "error:" in err
+
+
+def test_approvals_approve_missing_database_returns_exit_1(tmp_path, capsys):
+    """approve against a nonexistent DB fails closed (exit 1), never creating it."""
+    missing = tmp_path / "does-not-exist.db"
+    code, _, err = _run(
+        capsys, _approvals_argv("approve", str(uuid4()), "--reason", "ok", db=missing)
+    )
+    assert code == 1
+    assert "error:" in err
+    assert not missing.exists()
+
+
+def test_approvals_approve_database_failure_returns_exit_1(db_path, capsys, monkeypatch):
+    def _boom(self, **kwargs):  # noqa: ARG001
+        raise DatabaseError("simulated resolve failure")
+
+    monkeypatch.setattr(DatabaseService, "resolve_approval", _boom)
+    code, _, err = _run(
+        capsys, _approvals_argv("approve", str(uuid4()), "--reason", "ok", db=db_path)
+    )
+    assert code == 1
+    assert "error:" in err
+
+
+def test_approvals_approve_internal_error_does_not_leak_message(db_path, capsys, monkeypatch):
+    marker = "resolve-internal-secret"
+
+    def _boom(self, **kwargs):  # noqa: ARG001
+        raise RuntimeError(marker)
+
+    monkeypatch.setattr(DatabaseService, "resolve_approval", _boom)
+    code, out, err = _run(
+        capsys, _approvals_argv("approve", str(uuid4()), "--reason", "ok", db=db_path)
+    )
+    assert code == 1
+    assert marker not in out
+    assert marker not in err

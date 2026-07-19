@@ -261,6 +261,20 @@ def test_audit_log_rejects_invalid_action_type(db_path, capsys):
     assert "error:" in err
 
 
+def test_audit_log_rejects_invalid_decision_filter(db_path, capsys):
+    """A --decision value outside the canonical vocabulary is a usage error."""
+    code, _, err = _run(capsys, _audit_argv("log", "--decision", "BOGUS", db=db_path))
+    assert code == 2
+    assert "error:" in err
+
+
+def test_cli_utc_now_returns_timezone_aware_utc():
+    """_utc_now (real, un-monkeypatched) must return an aware UTC datetime."""
+    now = cli._utc_now()
+    assert now.tzinfo is not None
+    assert now.utcoffset() == timedelta(0)
+
+
 # ---------------------------------------------------------------------------
 # Combined filters (1)
 # ---------------------------------------------------------------------------

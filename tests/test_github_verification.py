@@ -188,3 +188,63 @@ def test_body_fingerprint_is_independent_of_delivery_id(verifier):
     event_b = _verify(verifier, body, delivery_id="delivery-b")
     assert event_a.body_fingerprint == event_b.body_fingerprint
     assert event_a.body_fingerprint == f"github:sha256:{hashlib.sha256(body).hexdigest()}"
+
+
+# ---------------------------------------------------------------------------
+# VerifiedGitHubEvent immutability, repr, and metadata validation (Task 4.7)
+# ---------------------------------------------------------------------------
+
+
+def test_verified_event_is_immutable(verifier):
+    event = _verify(verifier, b"{}")
+    with pytest.raises(AttributeError, match="immutable"):
+        event.event_type = "pull_request"  # type: ignore[misc]
+    with pytest.raises(AttributeError, match="immutable"):
+        del event.delivery_id  # type: ignore[misc]
+
+
+def test_verified_event_repr_hides_body_and_exposes_metadata(verifier):
+    body = json.dumps({"secret_marker": "do-not-leak"}).encode()
+    event = _verify(verifier, body, delivery_id="delivery-xyz")
+    text = repr(event)
+    assert "delivery-xyz" in text
+    assert "push" in text
+    assert event.body_sha256 in text
+    # The raw body content must never appear in the repr.
+    assert "do-not-leak" not in text
+    assert "secret_marker" not in text
+
+
+def test_verify_rejects_non_bytes_body(verifier):
+    with pytest.raises(InvalidGitHubEventError, match="raw_body must be bytes"):
+        verifier.verify(
+            raw_body="{}",  # type: ignore[arg-type]
+            signature_header=_sign(b"{}"),
+            event_type="push",
+            delivery_id="delivery-1",
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("event_type", "", "event_type"),
+        ("event_type", 123, "event_type"),
+        ("delivery_id", "", "delivery_id"),
+        ("delivery_id", "   ", "delivery_id"),
+        ("delivery_id", 123, "delivery_id"),
+        ("delivery_id", "x" * 257, "256 characters"),
+    ],
+)
+def test_verify_rejects_invalid_event_metadata(verifier, field, value, match):
+    """Metadata is validated AFTER a valid signature, so a real signature is used."""
+    body = b"{}"
+    kwargs = {
+        "raw_body": body,
+        "signature_header": _sign(body),
+        "event_type": "push",
+        "delivery_id": "delivery-1",
+    }
+    kwargs[field] = value
+    with pytest.raises(InvalidGitHubEventError, match=match):
+        verifier.verify(**kwargs)

@@ -22,6 +22,7 @@ from voscus.connectors.github.types import (
     GitHubSignatureVerificationError,
     GitHubWebhookConfigurationError,
     InvalidGitHubEventError,
+    validate_delivery_id,
 )
 
 # Module-private: only GitHubWebhookVerifier.verify() may construct events.
@@ -29,7 +30,6 @@ _CONSTRUCTION_TOKEN = object()
 
 _SIGNATURE_PREFIX = "sha256="
 _DIGEST_HEX_LENGTH = 64
-_MAX_DELIVERY_ID_LENGTH = 256
 
 # Voscus defense-in-depth webhook body limit. The configurable ingress limit
 # (MAX_CONTENT_LENGTH) remains the authoritative application boundary.
@@ -61,6 +61,14 @@ class VerifiedGitHubEvent:
     """
 
     __slots__ = ("event_type", "delivery_id", "raw_body", "body_sha256")
+
+    # Annotations only (no values): they document the slot types and let static
+    # analysis resolve the attributes, which are assigned via object.__setattr__
+    # because __setattr__ is overridden to enforce immutability.
+    event_type: str
+    delivery_id: str
+    raw_body: bytes
+    body_sha256: str
 
     def __init__(
         self,
@@ -162,15 +170,7 @@ class GitHubWebhookVerifier:
 
         if not isinstance(event_type, str) or not event_type.strip():
             raise InvalidGitHubEventError("event_type must be a non-empty string")
-        if not isinstance(delivery_id, str):
-            raise InvalidGitHubEventError("delivery_id must be a non-empty string")
-        delivery_id = delivery_id.strip()
-        if not delivery_id:
-            raise InvalidGitHubEventError("delivery_id must be a non-empty string")
-        if len(delivery_id) > _MAX_DELIVERY_ID_LENGTH:
-            raise InvalidGitHubEventError(
-                f"delivery_id must be <= {_MAX_DELIVERY_ID_LENGTH} characters"
-            )
+        delivery_id = validate_delivery_id(delivery_id, required=True)
 
         # Normalize malformed-JSON, invalid byte-encoding, and excessive-nesting
         # failures without leaking the body. MemoryError is deliberately NOT caught.

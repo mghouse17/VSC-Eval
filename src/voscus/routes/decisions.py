@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 
 from flask import Blueprint, current_app, jsonify
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from voscus.db import DatabaseService
 from voscus.engine.action_schema import Action, ActionValidationError
@@ -23,7 +24,6 @@ from voscus.routes.support import (
     require_agent_for_action,
     resolve_header_request_id,
 )
-from werkzeug.exceptions import RequestEntityTooLarge
 
 _log = logging.getLogger(__name__)
 
@@ -41,7 +41,9 @@ def handle_request_entity_too_large(_: RequestEntityTooLarge):
 
 
 @decisions_blueprint.post("/decisions")
-def create_decision():  # pylint: disable=too-many-return-statements
+# Sequential HTTP validation ladder; extracting helpers would split the
+# request_id/auth invariants documented inline.
+def create_decision():  # pylint: disable=too-many-return-statements,too-many-locals
     # --- Step 1: Extract/validate request_id from header BEFORE auth ---
     # This ensures every response — including auth failures — carries a stable request_id.
     request_id, header_present, rid_error = resolve_header_request_id()
@@ -115,7 +117,9 @@ def create_decision():  # pylint: disable=too-many-return-statements
     # --- Persistence ---
     svc: DatabaseService | None = current_app.config.get("VOSCUS_DB_SERVICE")
     if svc is None:
-        return _make_rid_error(503, "db_not_configured", "Database service is not available", request_id)
+        return _make_rid_error(
+            503, "db_not_configured", "Database service is not available", request_id
+        )
     try:
         # The complete EvaluationResult carries its own facts_source — the audit
         # record and the API response are derived from the same object.
@@ -124,7 +128,8 @@ def create_decision():  # pylint: disable=too-many-return-statements
             evaluation=result,
             request_id=request_id,
         )
-    except Exception as exc:
+    # Fail closed on ANY persistence failure: a 200 must guarantee durability.
+    except Exception as exc:  # pylint: disable=broad-except
         _log.error(
             "voscus.decisions.persistence_error",
             extra={
@@ -133,7 +138,9 @@ def create_decision():  # pylint: disable=too-many-return-statements
                 "exception_type": type(exc).__name__,
             },
         )
-        return _make_rid_error(500, "persistence_error", "Failed to persist decision record", request_id)
+        return _make_rid_error(
+            500, "persistence_error", "Failed to persist decision record", request_id
+        )
 
     response_body = result.to_dict()
     response_body["request_id"] = request_id

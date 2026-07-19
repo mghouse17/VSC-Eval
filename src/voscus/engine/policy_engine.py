@@ -249,7 +249,9 @@ def evaluate_policy(
                 policy_version=policy_set.policy_version,
                 matched_count=len(matched),
                 evaluated_at=evaluated_at,
-                payload_scan_stop_reason=stats.payload_scan_stop_reason if stats is not None else None,
+                payload_scan_stop_reason=(
+                    stats.payload_scan_stop_reason if stats is not None else None
+                ),
             )
     return PolicyEvaluationResult(
         decision=PolicyDecision.ALLOW,

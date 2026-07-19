@@ -53,6 +53,32 @@ SUPPORTED_EVENT_TYPES: frozenset[str] = frozenset(
     {"push", "pull_request", "create", "delete"}
 )
 
+# Upper bound on the X-GitHub-Delivery header value accepted anywhere in the
+# connector — one constant shared by normalization and webhook verification.
+MAX_DELIVERY_ID_LENGTH = 256
+
+
+def validate_delivery_id(delivery_id: object, *, required: bool) -> str | None:
+    """Validate and normalize a GitHub delivery id (X-GitHub-Delivery).
+
+    required=False accepts None (offline normalization derives a canonical
+    event-hash id instead); required=True is the webhook-verification
+    contract. Whitespace is stripped so " x " and "x" derive the same
+    Action id. Raises InvalidGitHubEventError for any other invalid value.
+    """
+    if delivery_id is None and not required:
+        return None
+    if not isinstance(delivery_id, str):
+        raise InvalidGitHubEventError("delivery_id must be a non-empty string")
+    delivery_id = delivery_id.strip()
+    if not delivery_id:
+        raise InvalidGitHubEventError("delivery_id must be a non-empty string")
+    if len(delivery_id) > MAX_DELIVERY_ID_LENGTH:
+        raise InvalidGitHubEventError(
+            f"delivery_id must be <= {MAX_DELIVERY_ID_LENGTH} characters"
+        )
+    return delivery_id
+
 # Pull-request actions that represent code being written or updated.
 # Anything not listed here and not "closed" raises UnsupportedGitHubEventError —
 # unknown PR actions are never silently mapped to a default action type.

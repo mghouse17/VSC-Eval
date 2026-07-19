@@ -214,7 +214,9 @@ class SoftwareBlastRadius(JsonSerializable):
         )
 
 
-def _infer_affected_systems(
+# First-match path-inference loop; extraction would obscure the
+# expand-never-narrow completeness rule documented below.
+def _infer_affected_systems(  # pylint: disable=too-many-nested-blocks
     action: Action,
     observation: ConnectorObservation | None = None,
 ) -> list[str]:

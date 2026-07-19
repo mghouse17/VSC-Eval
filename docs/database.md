@@ -23,10 +23,13 @@ initialize_db(conn)
 enforcement is connection-level in SQLite and is lost on reconnect; always use
 `connect_db` rather than calling `sqlite3.connect` directly.
 
-`initialize_db` runs all migration files in `src/voscus/db/migrations/` in
-lexicographic order (`001_`, `002_`, `003_`, …). Each migration is idempotent
-(`IF NOT EXISTS` / `INSERT OR IGNORE`), so calling `initialize_db` multiple
-times on the same database is safe.
+`initialize_db` runs the migration files in `src/voscus/db/migrations/` in
+lexicographic order (`001_`, `002_`, `003_`, …). Each migration whose version
+already appears in the `schema_migrations` table is **skipped** (a per-version
+check), and the SQL bodies additionally use `IF NOT EXISTS` / `INSERT OR
+IGNORE` as defense in depth. So `initialize_db` is safe to call on any database
+state — fresh, partially migrated, or fully up to date — and re-running it never
+duplicates migration records.
 
 ### Transaction ownership
 

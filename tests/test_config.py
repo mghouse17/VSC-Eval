@@ -53,3 +53,36 @@ def test_default_worker_count_is_one():
 def test_worker_count_env_parses_int(monkeypatch):
     monkeypatch.setenv("VOSCUS_WORKERS", "3")
     assert _int_from_env("VOSCUS_WORKERS", 1) == 3
+
+
+# ---------------------------------------------------------------------------
+# Edge cases (Task 4.7)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("var", ["VOSCUS_WORKERS", "VOSCUS_MAX_CONTENT_LENGTH"])
+def test_invalid_int_env_fails_cleanly_at_import(var):
+    """A non-integer int-typed env var must fail loudly when Config is imported.
+
+    Config evaluates these at class-definition (import) time, so the failure
+    surfaces as a ValueError during ``import voscus.config``. Uses a subprocess
+    (never an in-process importlib.reload) so the process-wide Config singleton
+    other tests rely on is never rebound underneath them.
+    """
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = "src"
+    env[var] = "not-an-int"
+
+    result = subprocess.run(
+        [sys.executable, "-c", "import voscus.config"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "ValueError" in result.stderr

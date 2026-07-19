@@ -1,10 +1,14 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "--strict-markers --strict-config -p no:cacheprovider"
+# -m "not performance": timing-budget tests are release-gate/local checks and
+# are excluded from the default run; an explicit -m on the command line
+# overrides this (last -m wins), so `pytest -m performance` still selects them.
+addopts = "--strict-markers --strict-config -p no:cacheprovider -m \"not performance\""
 pythonpath = ["src"]
 markers = [
   "docker: integration tests requiring a reachable local Docker daemon",
   "integration: cross-system integration tests (webhook bytes -> policy -> persistence -> escalation -> audit -> CLI); in-process, no Docker or network",
+  "performance: performance-budget tests (perf_counter timing; release-gate/local checks, excluded from the default run)",
 ]
 
 [tool.coverage.run]
@@ -29,6 +33,12 @@ disable = [
   "missing-function-docstring",
   "too-few-public-methods",
   "trailing-newlines",
+  # R0801: the remaining similar-lines hits are deliberate per-boundary
+  # boilerplate (CLI vs HTTP routes; request-id ladder shared by design).
+  # R0801 cannot be inline-disabled per block, so it is disabled globally;
+  # genuine duplication (engine-error tuple, delivery-id validation) was
+  # deduplicated in code instead.
+  "duplicate-code",
 ]
 
 [tool.pylint.format]

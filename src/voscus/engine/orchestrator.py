@@ -114,7 +114,8 @@ def evaluate_action(
         )
     if observation is not None and not isinstance(observation, ConnectorObservation):
         raise EvaluationError(
-            f"observation must be a ConnectorObservation instance, got {type(observation).__name__!r}"
+            f"observation must be a ConnectorObservation instance, "
+            f"got {type(observation).__name__!r}"
         )
     if facts_source is not None and facts_source not in VALID_FACTS_SOURCES:
         allowed = ", ".join(sorted(VALID_FACTS_SOURCES))

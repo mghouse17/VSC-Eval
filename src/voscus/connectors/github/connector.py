@@ -16,35 +16,21 @@ from voscus.connectors.github.types import (
     GitHubEvaluationError,
     InvalidGitHubEventError,
     UnsupportedGitHubEventError,
+    validate_delivery_id,
 )
 from voscus.connectors.github.verification import VerifiedGitHubEvent
 from voscus.engine.action_schema import Action, ActionValidationError
-from voscus.engine.blast_radius import BlastRadiusError
-from voscus.engine.connector_observation import (
-    ConnectorObservation,
-    ConnectorObservationError,
-)
-from voscus.engine.decision_engine import DecisionEngineError
-from voscus.engine.explanation_engine import ExplanationError
-from voscus.engine.orchestrator import EvaluationError, EvaluationResult, evaluate_action
-from voscus.engine.policy_engine import PolicySet, PolicyValidationError
+from voscus.engine.connector_observation import ConnectorObservation
+from voscus.engine.errors import ENGINE_EVALUATION_ERRORS
+from voscus.engine.orchestrator import EvaluationResult, evaluate_action
+from voscus.engine.policy_engine import PolicySet
 from voscus.engine.provenance import CONNECTOR_OBSERVED, UNVERIFIED_INPUT
-from voscus.engine.risk_engine import RiskEngineError
-from voscus.engine.risk_score import RiskScoreValidationError
 
-_MAX_DELIVERY_ID_LENGTH = 256
-
-# Known engine failure types. No shared engine base class exists; an explicit
-# tuple keeps unexpected ValueErrors (programming errors) propagating unwrapped.
+# Known engine failure types: the canonical shared classification plus
+# ActionValidationError, which normalization itself can raise here. Unexpected
+# ValueErrors (programming errors) still propagate unwrapped.
 _ENGINE_ERRORS: tuple[type[Exception], ...] = (
-    EvaluationError,
-    DecisionEngineError,
-    BlastRadiusError,
-    RiskEngineError,
-    PolicyValidationError,
-    ConnectorObservationError,
-    ExplanationError,
-    RiskScoreValidationError,
+    *ENGINE_EVALUATION_ERRORS,
     ActionValidationError,
 )
 
@@ -125,16 +111,7 @@ class GitHubConnector:
         """
         if not isinstance(payload, Mapping):
             raise InvalidGitHubEventError("payload must be a mapping")
-        if delivery_id is not None:
-            if not isinstance(delivery_id, str):
-                raise InvalidGitHubEventError("delivery_id must be a non-empty string")
-            delivery_id = delivery_id.strip()  # " x " and "x" must derive the same Action.id
-            if not delivery_id:
-                raise InvalidGitHubEventError("delivery_id must be a non-empty string")
-            if len(delivery_id) > _MAX_DELIVERY_ID_LENGTH:
-                raise InvalidGitHubEventError(
-                    f"delivery_id must be <= {_MAX_DELIVERY_ID_LENGTH} characters"
-                )
+        delivery_id = validate_delivery_id(delivery_id, required=False)
         if event_type not in SUPPORTED_EVENT_TYPES:
             raise UnsupportedGitHubEventError(
                 f"Unsupported GitHub event type: {event_type!r}. "

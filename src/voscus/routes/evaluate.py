@@ -92,7 +92,8 @@ def handle_request_entity_too_large(_: RequestEntityTooLarge):
 
 
 @evaluate_blueprint.post("/evaluate")
-def evaluate_preview():  # pylint: disable=too-many-return-statements
+# Sequential HTTP validation ladder mirroring /decisions.
+def evaluate_preview():  # pylint: disable=too-many-return-statements,too-many-locals
     # --- Step 1: request_id (before auth — every response carries one) ---
     request_id, header_present, rid_error = resolve_header_request_id()
     if rid_error is not None:

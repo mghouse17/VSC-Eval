@@ -894,3 +894,42 @@ def test_decision_result_serializes_software_blast_radius_shape():
         assert key in d, f"canonical field {key!r} missing from serialized blast_radius"
     assert "reversible" not in d          # legacy field name must not appear
     assert "affected_resources" not in d  # legacy-only field must not appear
+
+
+# ---------------------------------------------------------------------------
+# DecisionResult.__post_init__ validation (Task 4.7)
+# ---------------------------------------------------------------------------
+
+
+def _valid_decision_result_kwargs() -> dict:
+    return {
+        "decision": FinalDecision.ALLOW,
+        "triggered_rules": (),
+        "risk_scores": _make_risk_score(),
+        "blast_radius": _make_blast_radius(),
+        "explanation": "ok",
+        "policy_decision": PolicyDecision.ALLOW,
+        "risk_threshold_triggered": None,
+        "policy_version": "2026.06.09",
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("decision", "ALLOW"),                       # not a FinalDecision
+        ("triggered_rules", "not-a-list"),           # not a list/tuple
+        ("triggered_rules", (123,)),                 # item not a string
+        ("risk_scores", "not-a-risk-score"),         # not a RiskScore
+        ("blast_radius", "not-a-blast-radius"),      # not a SoftwareBlastRadius
+        ("explanation", "   "),                      # empty/whitespace
+        ("policy_decision", "ALLOW"),                # not a PolicyDecision
+        ("risk_threshold_triggered", "bogus"),       # not in the allowed set
+        ("payload_scan_stop_reason", "bogus"),       # not in the allowed set
+    ],
+)
+def test_decision_result_rejects_invalid_field(field, value):
+    kwargs = _valid_decision_result_kwargs()
+    kwargs[field] = value
+    with pytest.raises(DecisionEngineError):
+        DecisionResult(**kwargs)

@@ -236,3 +236,26 @@ def test_unverified_evaluation_rejects_authoritative_observation():
             observation=obs,
             facts_source=UNVERIFIED_INPUT,
         )
+
+
+# ---------------------------------------------------------------------------
+# EvaluationResult / evaluate_action input validation (Task 4.7)
+# ---------------------------------------------------------------------------
+
+
+def test_evaluation_result_rejects_invalid_facts_source():
+    """EvaluationResult.__post_init__ guards the provenance vocabulary directly."""
+    import dataclasses
+
+    result = evaluate_action(action=make_action(), policy_set=make_policy_set())
+    with pytest.raises(EvaluationError, match="facts_source"):
+        dataclasses.replace(result, facts_source="totally-bogus")
+
+
+def test_evaluate_action_rejects_wrong_context_type():
+    with pytest.raises(EvaluationError, match="EvaluationContext"):
+        evaluate_action(
+            action=make_action(),
+            policy_set=make_policy_set(),
+            context="not-a-context",  # type: ignore[arg-type]
+        )

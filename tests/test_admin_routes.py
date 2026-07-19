@@ -140,3 +140,39 @@ def test_admin_reload_failure_does_not_leak_policy_path():
     assert r"C:\secret" not in response_text
     assert "policy.yaml" not in response_text
     assert "Policy reload failed" in body["error"]["message"]
+
+
+# ---------------------------------------------------------------------------
+# Edge cases (Task 4.7)
+# ---------------------------------------------------------------------------
+
+
+def test_admin_reload_returns_503_when_provider_missing():
+    app = create_app(AdminTestConfig)
+    app.config["VOSCUS_POLICY_PROVIDER"] = None
+    response = app.test_client().post("/admin/reload-policy", headers=_admin_headers())
+    assert response.status_code == 503
+    assert response.get_json()["error"]["code"] == "policy_not_loaded"
+
+
+def test_admin_reload_succeeds_when_db_service_absent():
+    """Reload must succeed even with no database configured (audit is optional)."""
+    app = create_app(AdminTestConfig)
+    app.config["VOSCUS_DB_SERVICE"] = None
+    response = app.test_client().post("/admin/reload-policy", headers=_admin_headers())
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "ok"
+
+
+def test_admin_reload_succeeds_when_audit_write_fails():
+    """An audit-log write failure must never fail the reload itself."""
+    app = create_app(AdminTestConfig)
+    client = app.test_client()
+    with patch.object(
+        app.config["VOSCUS_DB_SERVICE"],
+        "log_policy_reloaded",
+        side_effect=RuntimeError("audit write blew up"),
+    ):
+        response = client.post("/admin/reload-policy", headers=_admin_headers())
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "ok"

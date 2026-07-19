@@ -15,7 +15,7 @@ single-object model when mixed-trust observations are needed.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -69,7 +69,8 @@ class ConnectorObservationError(ValueError):
 
 
 @dataclass(frozen=True, kw_only=True)
-class ConnectorObservation:
+# A trust-boundary data record: the fields ARE the observation schema.
+class ConnectorObservation:  # pylint: disable=too-many-instance-attributes
     """Independently derived risk-relevant observations from a connector.
 
     Connectors (GitHub, cloud, banking, CI) populate this object from external
@@ -122,7 +123,8 @@ class ConnectorObservation:
     target_files: tuple[str, ...] | None = None
     files_changed_complete: bool | None = None
 
-    def __post_init__(self) -> None:
+    # Flat per-field validation ladder; splitting would reduce auditability.
+    def __post_init__(self) -> None:  # pylint: disable=too-many-branches
         validate_non_empty_string("source", self.source, ConnectorObservationError)
 
         if self.observed_at is not None and not isinstance(self.observed_at, datetime):
@@ -150,7 +152,9 @@ class ConnectorObservation:
                     )
 
         if self.users_affected is not None:
-            validate_non_negative_int("users_affected", self.users_affected, ConnectorObservationError)
+            validate_non_negative_int(
+                "users_affected", self.users_affected, ConnectorObservationError
+            )
 
         if self.recovery_time_minutes is not None:
             validate_non_negative_int(

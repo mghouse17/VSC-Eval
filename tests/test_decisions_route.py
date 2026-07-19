@@ -302,3 +302,64 @@ def test_invalid_action_response_does_not_leak_raw_exception_text():
     for forbidden in ("Traceback", "KeyError", "at 0x", "__init__"):
         assert forbidden not in response_text, f"{forbidden!r} found in response"
     assert body["error"]["message"]
+
+
+# ---------------------------------------------------------------------------
+# Section L — Edge cases (Task 4.7)
+# ---------------------------------------------------------------------------
+
+
+def test_current_decisions_route_ignores_unknown_fields_without_trusting_them():
+    """Pin CURRENT behavior: /decisions has no strict top-level allowlist.
+
+    Unlike POST /evaluate (which rejects unknown top-level fields), /decisions
+    silently ignores them today. The SECURITY-relevant assertion is that a
+    caller-supplied ``facts_source`` cannot influence provenance: the response
+    and the persisted audit record both stay ``unverified_input``.
+
+    Follow-up: consider making POST /decisions apply the same strict
+    unknown-field rejection as /evaluate. This test pins today's behavior so a
+    future hardening change reads as intentional, not a regression.
+    """
+    import json
+
+    app = create_app(DecisionTestConfig)
+    client = app.test_client()
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+
+    payload = _valid_payload(
+        facts_source="connector_observed",  # unknown top-level field, must be ignored
+        observation={"secrets_detected": True},  # unknown top-level field, must be ignored
+        totally_bogus_field=12345,
+    )
+    response = client.post("/decisions", json=payload, headers=_headers())
+
+    assert response.status_code == 200
+    body = response.get_json()
+    # Supplied provenance did not take effect — the engine derived it.
+    assert body["facts_source"] == "unverified_input"
+
+    meta_row = conn.execute(
+        "SELECT metadata_json FROM audit_log WHERE event_type = 'decision_recorded'"
+    ).fetchone()
+    assert json.loads(meta_row["metadata_json"])["facts_source"] == "unverified_input"
+
+
+def test_decisions_returns_503_when_policy_provider_missing():
+    app = create_app(DecisionTestConfig)
+    app.config["VOSCUS_POLICY_PROVIDER"] = None
+    response = app.test_client().post(
+        "/decisions", json=_valid_payload(), headers=_headers()
+    )
+    assert response.status_code == 503
+    assert response.get_json()["error"]["code"] == "policy_not_loaded"
+
+
+def test_decisions_returns_503_when_db_service_missing():
+    app = create_app(DecisionTestConfig)
+    app.config["VOSCUS_DB_SERVICE"] = None
+    response = app.test_client().post(
+        "/decisions", json=_valid_payload(), headers=_headers()
+    )
+    assert response.status_code == 503
+    assert response.get_json()["error"]["code"] == "db_not_configured"

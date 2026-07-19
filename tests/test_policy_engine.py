@@ -121,6 +121,18 @@ def test_invalid_yaml_syntax_raises():
         load_policy_yaml("key: [unclosed")
 
 
+def test_empty_policy_yaml_rejected():
+    """An empty file parses to None and must fail with a clear mapping error."""
+    with pytest.raises(PolicyValidationError, match="Policy must be a YAML mapping"):
+        load_policy_yaml("")
+
+
+def test_top_level_list_policy_rejected():
+    """A well-formed YAML list (not a mapping) at the top level is rejected."""
+    with pytest.raises(PolicyValidationError, match="Policy must be a YAML mapping"):
+        load_policy_yaml("- rule-a\n- rule-b\n")
+
+
 # ---------------------------------------------------------------------------
 # Loading — missing required top-level fields
 # ---------------------------------------------------------------------------

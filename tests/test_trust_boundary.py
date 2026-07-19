@@ -19,6 +19,7 @@ Sections:
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -583,6 +584,53 @@ def test_connector_observation_target_files_round_trip():
     assert restored == obs
     assert restored.target_files == ("infra/terraform/network.tf",)
     assert restored.files_changed_complete is False
+
+
+# ConnectorObservation.observed_at + JSON serialization edge cases (Task 4.7)
+
+
+def test_connector_observation_rejects_non_datetime_observed_at():
+    with pytest.raises(ConnectorObservationError, match="observed_at"):
+        ConnectorObservation(source="github", observed_at=1234567890)  # type: ignore[arg-type]
+
+
+def test_connector_observation_json_round_trip_with_observed_at():
+    obs = ConnectorObservation(
+        source="github",
+        observed_at=datetime(2026, 7, 1, 12, 30, tzinfo=UTC),
+        secrets_detected=True,
+    )
+    restored = ConnectorObservation.from_json(obs.to_json())
+    assert restored == obs
+    assert restored.observed_at == datetime(2026, 7, 1, 12, 30, tzinfo=UTC)
+
+
+def test_connector_observation_from_dict_coerces_naive_observed_at_to_utc():
+    obs = ConnectorObservation.from_dict(
+        {"source": "github", "observed_at": "2026-07-01T12:30:00"}  # no timezone
+    )
+    assert obs.observed_at == datetime(2026, 7, 1, 12, 30, tzinfo=UTC)
+
+
+def test_connector_observation_from_dict_accepts_datetime_observed_at():
+    when = datetime(2026, 7, 1, 12, 30, tzinfo=UTC)
+    obs = ConnectorObservation.from_dict({"source": "github", "observed_at": when})
+    assert obs.observed_at == when
+
+
+def test_connector_observation_from_dict_rejects_bad_observed_at_string():
+    with pytest.raises(ConnectorObservationError, match="observed_at"):
+        ConnectorObservation.from_dict({"source": "github", "observed_at": "not-a-date"})
+
+
+def test_connector_observation_from_dict_rejects_non_datetime_observed_at():
+    with pytest.raises(ConnectorObservationError, match="observed_at"):
+        ConnectorObservation.from_dict({"source": "github", "observed_at": 42})
+
+
+def test_connector_observation_from_dict_rejects_non_list_files_changed():
+    with pytest.raises(ConnectorObservationError, match="files_changed"):
+        ConnectorObservation.from_dict({"source": "github", "files_changed": "not-a-list"})
 
 
 def test_empty_file_data_in_observation_does_not_mean_zero_impact():

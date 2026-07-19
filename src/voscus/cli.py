@@ -46,6 +46,8 @@ _INVALID_ACTION_MESSAGE = "error: invalid action JSON"
 
 
 def _load_action_data(path: str) -> dict[str, Any] | None:
+    # pylint: disable=too-many-return-statements
+    # Sequential input-validation ladder: one early return per failure mode.
     """Read and parse the file, extracting the Action dict (bare or wrapped).
 
     Returns None (after printing a sanitized error to stderr) on any input

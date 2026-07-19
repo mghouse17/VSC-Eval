@@ -1,6 +1,10 @@
 """Voscus Core SQLite persistence layer."""
 
-from voscus.db.audit_hash import AuditChainVerificationResult, HASH_PROTOCOL_VERSION, verify_audit_chain
+from voscus.db.audit_hash import (
+    AuditChainVerificationResult,
+    HASH_PROTOCOL_VERSION,
+    verify_audit_chain,
+)
 from voscus.db.errors import (
     ApprovalAlreadyResolvedError,
     ApprovalDatabaseConfigurationError,

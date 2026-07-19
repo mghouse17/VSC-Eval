@@ -369,3 +369,69 @@ def test_normalizer_output_does_not_assign_facts_source():
     assert "facts_source" not in action.payload
     assert "facts_source" not in observation.to_dict()
     assert not hasattr(observation, "facts_source")
+
+
+# ---------------------------------------------------------------------------
+# from_env and delivery_id / normalizer robustness edges (Task 4.7)
+# ---------------------------------------------------------------------------
+
+
+def test_from_env_reads_github_token(monkeypatch):
+    monkeypatch.setenv("VOSCUS_GITHUB_TOKEN", "fake-test-token")
+    connector = GitHubConnector.from_env()
+    assert isinstance(connector, GitHubConnector)
+    # The token must never surface via repr/str, even when set.
+    assert "fake-test-token" not in repr(connector)
+
+
+def test_from_env_without_token(monkeypatch):
+    monkeypatch.delenv("VOSCUS_GITHUB_TOKEN", raising=False)
+    assert isinstance(GitHubConnector.from_env(), GitHubConnector)
+
+
+@pytest.mark.parametrize(
+    "delivery_id",
+    [123, "", "   ", "x" * 257],
+)
+def test_normalize_event_rejects_invalid_delivery_id(delivery_id):
+    with pytest.raises(InvalidGitHubEventError, match="delivery_id"):
+        _connector().normalize_event("push", _load("push.json"), delivery_id=delivery_id)
+
+
+def test_normalize_timestamp_non_string_raises():
+    payload = _load("push.json")
+    payload["head_commit"]["timestamp"] = 1234567890
+    with pytest.raises(InvalidGitHubEventError, match="ISO 8601 string"):
+        _connector().normalize_event("push", payload)
+
+
+def test_normalize_timestamp_naive_raises():
+    payload = _load("push.json")
+    payload["head_commit"]["timestamp"] = "2026-07-01T12:30:00"  # no timezone
+    with pytest.raises(InvalidGitHubEventError, match="timezone-aware"):
+        _connector().normalize_event("push", payload)
+
+
+def test_normalize_skips_non_mapping_commit_entries():
+    payload = _load("push.json")
+    payload["commits"] = [
+        ["not", "a", "mapping"],  # skipped, not an error
+        {"added": ["services/api/new.py"], "modified": [], "removed": []},
+    ]
+    action, _ = _connector().normalize_event("push", payload)
+    assert action.payload["added_files"] == ["services/api/new.py"]
+
+
+def test_normalize_skips_non_list_commit_file_fields():
+    payload = _load("push.json")
+    payload["commits"] = [{"added": "not-a-list", "modified": ["a.py"], "removed": []}]
+    action, _ = _connector().normalize_event("push", payload)
+    assert action.payload["added_files"] == []
+    assert action.payload["modified_files"] == ["a.py"]
+
+
+def test_normalize_rejects_non_list_commits():
+    payload = _load("push.json")
+    payload["commits"] = "not-a-list"
+    with pytest.raises(InvalidGitHubEventError, match="commits"):
+        _connector().normalize_event("push", payload)

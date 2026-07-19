@@ -105,7 +105,7 @@ def initialize_db(conn: sqlite3.Connection) -> None:
             ).fetchone()
             if row is not None:
                 continue
-        except Exception:
+        except Exception:  # pylint: disable=broad-except
             pass  # schema_migrations table doesn't exist yet — first migration creates it
         sql = migration_path.read_text(encoding="utf-8")
         conn.executescript(sql)

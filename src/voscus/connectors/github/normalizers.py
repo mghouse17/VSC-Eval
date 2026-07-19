@@ -141,7 +141,8 @@ def _repository_fields(
     return full_name, repo_id, sender_login
 
 
-def normalize_push_event(
+# Linear field extraction: each local names one payload fact before assembly.
+def normalize_push_event(  # pylint: disable=too-many-locals
     payload: Mapping[str, Any], delivery_id: str | None = None
 ) -> tuple[Action, ConnectorObservation]:
     """Normalize a GitHub push webhook event."""
@@ -228,7 +229,8 @@ def normalize_push_event(
     return action, observation
 
 
-def normalize_pull_request_event(
+# Linear field extraction: each local names one payload fact before assembly.
+def normalize_pull_request_event(  # pylint: disable=too-many-locals
     payload: Mapping[str, Any], delivery_id: str | None = None
 ) -> tuple[Action, ConnectorObservation]:
     """Normalize a GitHub pull_request webhook event."""

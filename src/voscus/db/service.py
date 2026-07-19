@@ -12,9 +12,12 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
-_log = logging.getLogger(__name__)
-
-from voscus.db.audit_hash import canonicalize_audit_row, compute_entry_hash
+from voscus.db.audit_hash import (
+    AuditChainVerificationResult,
+    canonicalize_audit_row,
+    compute_entry_hash,
+)
+from voscus.db.audit_hash import verify_audit_chain as _verify_audit_chain
 from voscus.db.errors import (
     ApprovalAlreadyResolvedError,
     ApprovalNotFoundError,
@@ -35,6 +38,8 @@ from voscus.engine.decision_engine import DecisionResult
 from voscus.engine.explanation_engine import Explanation
 from voscus.engine.orchestrator import EvaluationResult
 from voscus.engine.types import ALLOWED_ACTION_TYPES, FinalDecision
+
+_log = logging.getLogger(__name__)
 
 _SCOPE_TO_URGENCY: dict[str, str] = {
     "critical": "critical",
@@ -494,17 +499,14 @@ class DatabaseService:
                 },
             )
 
-    def verify_audit_chain(self) -> "AuditChainVerificationResult":
+    def verify_audit_chain(self) -> AuditChainVerificationResult:
         """Run a full hash-chain verification pass over the audit log.
 
-        Delegates to voscus.db.audit_hash.verify_audit_chain.
+        Delegates to voscus.db.audit_hash.verify_audit_chain (imported at module
+        top as _verify_audit_chain — this method name shadows the function).
         Legacy rows with NULL entry_hash are skipped (pre-migration 005).
         """
-        from voscus.db.audit_hash import (
-            AuditChainVerificationResult,
-            verify_audit_chain as _verify,
-        )
-        return _verify(self._conn)
+        return _verify_audit_chain(self._conn)
 
     def log_escalation(self, decision_id: str, role: str, urgency: str) -> str:
         """Persist a pending escalation in its own transaction.

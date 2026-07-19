@@ -102,26 +102,41 @@ and examples.
 .
 |-- .github/workflows/ci.yml
 |-- src/voscus/
-|   |-- app.py
-|   |-- config.py
-|   |-- engine/
-|   |   `-- action_schema.py
-|   `-- routes/
-|       `-- health.py
-|-- schemas/
-|   `-- action.schema.json
-|-- docs/
-|   `-- action_schema.md
-|-- tests/
-|   |-- test_action_schema.py
-|   `-- test_health.py
-|-- Dockerfile
-|-- docker-compose.yml
-|-- requirements.txt
-|-- requirements-dev.txt
-|-- pyproject.toml
+|   |-- app.py                 # Flask application factory
+|   |-- config.py              # env-driven configuration
+|   |-- cli.py, __main__.py    # `python -m voscus` (evaluate / approvals / audit)
+|   |-- policy_provider.py     # process-local policy loading + reload
+|   |-- engine/                # action schema, policy engine, risk engine,
+|   |                          #   blast radius, decision engine, orchestrator,
+|   |                          #   connector observation (trust boundary)
+|   |-- connectors/github/     # webhook verification + event normalization
+|   |-- db/                    # SQLite store, DatabaseService, migrations,
+|   |                          #   audit hash chain
+|   `-- routes/                # health, decisions, evaluate, admin
+|-- policies/                  # default.yaml (shipped) + examples.yaml
+|-- schemas/action.schema.json
+|-- docs/                      # api, cli, database, deployment, testing, ...
+|-- tests/                     # ~1400 tests, flat layout; test_integration_*.py,
+|                              #   test_performance.py, integration_support.py
+|-- scripts/                   # test.cmd/.ps1, quality.cmd/.ps1
+|-- Dockerfile, docker-compose.yml
+|-- requirements.txt, requirements-dev.txt
+|-- pyproject.toml             # pytest / coverage / pylint config
 `-- wsgi.py
 ```
+
+## Quality gates
+
+```powershell
+pytest --cov=src/                    # tests + coverage (floor 80%, actual ~97%)
+pylint src/                          # lint gate (must score 10.00/10)
+pytest -m integration -q             # cross-system integration suite
+pytest -m performance -q             # performance budgets (excluded by default)
+.\scripts\quality.cmd                # all of the above in one step
+```
+
+See [docs/testing.md](docs/testing.md) for the full guide: markers, the lint
+gate and suppression convention, the golden cases, and the performance budgets.
 
 ## CI/CD
 

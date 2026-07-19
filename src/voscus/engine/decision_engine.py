@@ -77,7 +77,8 @@ class DecisionResult(JsonSerializable):
             )
         if self.risk_threshold_triggered not in _VALID_RISK_THRESHOLDS:
             raise DecisionEngineError(
-                f"DecisionResult.risk_threshold_triggered must be None, 'high_risk', or 'medium_risk', "
+                f"DecisionResult.risk_threshold_triggered must be None, "
+                f"'high_risk', or 'medium_risk', "
                 f"got {self.risk_threshold_triggered!r}"
             )
         if self.payload_scan_stop_reason not in _VALID_SCAN_STOP_REASONS:

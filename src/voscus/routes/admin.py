@@ -44,7 +44,8 @@ def reload_policy():
                 old_policy_version=old_snapshot.policy_set.policy_version,
                 new_policy_version=policy_set.policy_version,
             )
-        except Exception:
+        # An audit-write failure must never fail the reload itself.
+        except Exception:  # pylint: disable=broad-except
             _log.warning("voscus.admin.policy_reload_audit_failed", exc_info=True)
 
     snapshot = provider.snapshot()

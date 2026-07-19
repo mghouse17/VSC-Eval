@@ -5,8 +5,11 @@
 From the repository root:
 
 ```powershell
-# Full suite with coverage (CI runs the same; coverage floor is 80%)
+# Full suite with coverage (CI runs the same; coverage floor is 80%, actual ~97%)
 pytest --cov=src/
+
+# Enforce the coverage gate explicitly
+pytest tests/ --cov=src --cov-report=term-missing --cov-fail-under=80
 
 # Windows convenience runner (creates/reuses .venv, installs dev deps)
 .\scripts\test.cmd
@@ -16,6 +19,15 @@ pytest -m integration -q
 
 # One integration module
 pytest tests/test_integration_golden_decisions.py -q
+
+# Lint gate (must score 10.00/10)
+pylint src/
+
+# Performance budgets (excluded from the default run — see below)
+pytest -m performance -q
+
+# All local gates in one step (lint -> tests+coverage -> performance)
+.\scripts\quality.cmd
 ```
 
 `--strict-markers` is enabled: any new marker must be registered in
@@ -27,6 +39,42 @@ pytest tests/test_integration_golden_decisions.py -q
 | ------------- | ------------------------------------------------------------------------------------------------ |
 | `docker`      | Requires a reachable local Docker daemon (skips automatically otherwise). Task 4.5 scope.        |
 | `integration` | Cross-system integration tests: webhook bytes → policy → persistence → escalation → audit → CLI. Fully in-process — no Docker, no network, no sleeps. |
+| `performance` | Performance-budget tests (`tests/test_performance.py`). **Excluded from the default run** via the `-m "not performance"` default in `addopts`; run them with `pytest -m performance`. |
+
+## Lint gate
+
+`pylint src/` must score **10.00/10** — the CI `lint-test-build` job runs it and
+`[tool.pylint.main] fail-under = 10.0` fails the build below that. Tests are not
+linted in CI.
+
+Suppressions are **targeted and justified**: an inline
+`# pylint: disable=<name>` with a one-line reason at the specific site (the repo
+convention — e.g. deliberate fail-closed `broad-except` catches, or data-record
+`too-many-instance-attributes`). The only project-level disable is
+`duplicate-code` (R0801): after deduplicating the genuinely shared code (the
+engine-error tuple and delivery-id validation), the remaining hits are
+deliberate per-boundary boilerplate that R0801 cannot suppress per-block.
+
+## Performance tests
+
+`tests/test_performance.py` measures three hot paths against fixed budgets. They
+are **release-gate / local checks, not ordinary correctness tests**, and are
+excluded from the default suite so shared-runner timing noise never fails a
+normal run. Run them explicitly with `pytest -m performance -q`.
+
+| Path / component      | Budget       | Statistic |
+| --------------------- | ------------ | --------- |
+| `POST /evaluate`      | < 100 ms     | p95       |
+| policy evaluation     | < 10 ms      | median    |
+| risk scoring          | < 5 ms       | median    |
+
+Method: all setup (app/client construction, policy loading, action building)
+happens **outside** the timed function; timing uses `time.perf_counter` with a
+5-iteration warmup and 50 measured iterations. Budgets are asserted on
+median/p95 (never max) to absorb noise, and each test prints its measured value.
+On current developer hardware there is 100×+ headroom (e.g. `/evaluate` p95
+≈ 1 ms). If CI hardware proves too variable, the documented escalation is to
+drop `-m performance` from the CI step — the default run already excludes it.
 
 ## Test layout
 
