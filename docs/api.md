@@ -59,6 +59,14 @@ Fields inside `action.payload` are never trusted for risk or blast-radius
 calculations — a caller claiming `"users_affected": 500000` or
 `"environment": "production"` in the payload has no effect on the result.
 
+**`action.id` is server-assigned.** Any `id` supplied inside `action` is ignored:
+the server generates a fresh UUID as the persisted `action_id` (the audit trust
+anchor), so a replayed or colliding id cannot corrupt or reject a record. The
+`action_id` is not returned in the response — correlate a request to its stored
+record via `request_id` (echoed in every response and recorded in the audit log).
+The agent's declared `action.timestamp` is kept as an advisory field; the trusted
+server ingestion time is `actions.created_at`.
+
 ### Response — 200
 
 The canonical `EvaluationResult` serialization, plus `request_id`:

@@ -8,7 +8,7 @@ from flask import Blueprint, current_app, jsonify
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from voscus.db import DatabaseService
-from voscus.engine.action_schema import Action, ActionValidationError
+from voscus.engine.action_schema import ActionValidationError, build_action_from_agent_input
 from voscus.engine.blast_radius import BlastRadiusError
 from voscus.engine.orchestrator import EvaluationContext, evaluate_action
 from voscus.engine.policy_engine import PolicyEvaluationStats
@@ -94,7 +94,7 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
     # evaluate_action() (a runtime engine failure) is a server-side problem —
     # sharing one scope with the construction handler would misclassify it.
     try:
-        action = Action.from_dict(action_data)
+        action = build_action_from_agent_input(action_data)
     # ActionValidationError and BlastRadiusError produce structured field-validation
     # messages that are safe for client exposure. If these types ever acquire rich
     # messages containing internal state, sanitize str(exc) here.

@@ -153,14 +153,14 @@ Immutable record of each governance-evaluated action. One row per action.
 
 | Column | Type | Notes |
 |---|---|---|
-| `action_id` | TEXT PK | `str(action.id)` — UUID string |
-| `timestamp` | TEXT | `action.timestamp.isoformat()` — ISO 8601 UTC |
+| `action_id` | TEXT PK | `str(action.id)`. Provenance: **server-assigned** at the agent ingress (`/decisions`, `/evaluate`, CLI — an agent-supplied `id` is ignored); **connector-derived deterministic** (`uuid5`) on the connector path (webhook idempotency). |
+| `timestamp` | TEXT | `action.timestamp.isoformat()` — the **agent-declared** time (advisory); ISO 8601 UTC |
 | `agent_id` | TEXT | |
 | `action_type` | TEXT | Enum value: `code_write`, `config_change`, etc. |
 | `target_system` | TEXT | |
 | `target_resource` | TEXT | |
 | `payload_json` | TEXT | `_dumps(action.to_dict()["payload"])` |
-| `created_at` | TEXT | SQLite `CURRENT_TIMESTAMP` |
+| `created_at` | TEXT | SQLite `CURRENT_TIMESTAMP` — the **trusted server ingestion time** |
 
 ### `decisions`
 

@@ -19,6 +19,7 @@ from voscus.engine.action_schema import (
     CONTEXT_FIELDS,
     PERMISSIONS_FIELDS,
     REVERSIBILITY_FIELDS,
+    build_action_from_agent_input,
     validate_action_dict,
 )
 from voscus.engine.types import (
@@ -392,3 +393,53 @@ def test_python_schema_constants_match_json_schema_contract(action_schema):
     assert ALLOWED_ACTION_TYPES == set(action_schema["properties"]["action_type"]["enum"])
     assert ALLOWED_EXECUTION_SCOPES == set(action_schema["properties"]["execution_scope"]["enum"])
     assert ALLOWED_REVERSIBILITY_DIFFICULTIES == {t.value for t in ReversibilityDifficulty}
+
+
+# ---------------------------------------------------------------------------
+# build_action_from_agent_input — server owns action.id (F-09)
+# ---------------------------------------------------------------------------
+
+
+def test_build_action_from_agent_input_ignores_agent_supplied_id():
+    """The agent-supplied id is dropped; the server assigns a fresh UUID."""
+    agent_id_value = UUID("11111111-1111-4111-8111-111111111111")
+    data = _make_action(id=agent_id_value).to_dict()
+    assert data["id"] == str(agent_id_value)  # present in the input
+
+    action = build_action_from_agent_input(data)
+
+    assert isinstance(action.id, UUID)
+    assert action.id != agent_id_value  # server-assigned, not the agent's
+
+
+def test_build_action_from_agent_input_preserves_other_fields():
+    """Everything except id is preserved, including the advisory timestamp."""
+    timestamp = datetime(2026, 5, 17, 12, 0, tzinfo=UTC)
+    data = _make_action(timestamp=timestamp).to_dict()
+
+    action = build_action_from_agent_input(data)
+
+    assert action.agent_id == "agent-123"
+    assert action.action_type == "code_write"
+    assert action.timestamp == timestamp  # agent-declared time kept as advisory
+    assert action.payload == {"merge_method": "squash"}
+
+
+def test_build_action_from_agent_input_without_id_still_works():
+    data = _make_action().to_dict()
+    del data["id"]
+    action = build_action_from_agent_input(data)
+    assert isinstance(action.id, UUID)
+
+
+def test_build_action_from_agent_input_two_calls_get_distinct_ids():
+    """The same agent input never yields a colliding server id (no replay 500)."""
+    data = _make_action(id=UUID("11111111-1111-4111-8111-111111111111")).to_dict()
+    first = build_action_from_agent_input(data)
+    second = build_action_from_agent_input(data)
+    assert first.id != second.id
+
+
+def test_build_action_from_agent_input_rejects_invalid_action():
+    with pytest.raises(ActionValidationError):
+        build_action_from_agent_input({"not": "an action"})

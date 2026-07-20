@@ -366,3 +366,41 @@ def test_decisions_returns_503_when_db_service_missing():
     )
     assert response.status_code == 503
     assert response.get_json()["error"]["code"] == "db_not_configured"
+
+
+# ---------------------------------------------------------------------------
+# F-09: server-assigned action_id at the untrusted ingress
+# ---------------------------------------------------------------------------
+
+_AGENT_SUPPLIED_ACTION_ID = "11111111-1111-4111-8111-111111111111"  # _valid_payload's action.id
+
+
+def test_decisions_route_server_assigns_action_id():
+    """The agent-supplied action.id is ignored; the persisted PK is server-assigned."""
+    app = create_app(DecisionTestConfig)
+    client = app.test_client()
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+
+    assert _valid_payload()["action"]["id"] == _AGENT_SUPPLIED_ACTION_ID  # sanity
+    response = client.post("/decisions", json=_valid_payload(), headers=_headers())
+    assert response.status_code == 200
+
+    row = conn.execute("SELECT action_id FROM actions").fetchone()
+    assert row["action_id"] != _AGENT_SUPPLIED_ACTION_ID
+
+
+def test_decisions_route_replayed_body_creates_distinct_actions():
+    """F-09 regression: replaying the same body no longer collides on the PK (no 500)."""
+    app = create_app(DecisionTestConfig)
+    client = app.test_client()
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+
+    body = _valid_payload()
+    first = client.post("/decisions", json=body, headers=_headers())
+    second = client.post("/decisions", json=body, headers=_headers())
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    ids = [r["action_id"] for r in conn.execute("SELECT action_id FROM actions").fetchall()]
+    assert len(ids) == 2
+    assert len(set(ids)) == 2  # two distinct server-assigned ids

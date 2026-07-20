@@ -26,7 +26,7 @@ from voscus.db.errors import (
 )
 from voscus.db.service import DatabaseService
 from voscus.db.store import DatabaseError, connect_db, is_schema_current
-from voscus.engine.action_schema import Action, ActionValidationError
+from voscus.engine.action_schema import ActionValidationError, build_action_from_agent_input
 from voscus.engine.blast_radius import BlastRadiusError
 from voscus.engine.errors import ENGINE_EVALUATION_ERRORS
 from voscus.engine.orchestrator import EvaluationResult, evaluate_action
@@ -136,7 +136,7 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         return EXIT_USAGE_ERROR
 
     try:
-        action = Action.from_dict(action_data)
+        action = build_action_from_agent_input(action_data)
     except (ActionValidationError, BlastRadiusError):
         print(_INVALID_ACTION_MESSAGE, file=sys.stderr)
         return EXIT_USAGE_ERROR

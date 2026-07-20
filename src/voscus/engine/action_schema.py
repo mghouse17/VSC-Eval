@@ -35,6 +35,7 @@ __all__ = [
     "ActionPermissions",
     "ActionReversibility",
     "ActionValidationError",
+    "build_action_from_agent_input",
     "is_valid_action_type",
     "is_valid_execution_scope",
     "normalize_action_type",
@@ -380,6 +381,26 @@ def validate_action_dict(data: dict[str, Any]) -> None:
         if field_name not in data or data[field_name] is None:
             raise ActionValidationError(f"Missing required action field(s): {field_name}")
     Action.from_dict(data)
+
+
+def build_action_from_agent_input(data: dict[str, Any]) -> Action:
+    """Construct an Action from untrusted agent-supplied input, server-owning the id.
+
+    The persisted ``action_id`` is the audit trust anchor and must not be
+    controllable by the caller, so any agent-supplied ``id`` is dropped and a
+    fresh server UUID is generated. The agent's declared ``timestamp`` is kept as
+    an advisory field (the trusted server ingestion time is ``actions.created_at``).
+    Every other field is validated exactly as ``Action.from_dict`` does, and the
+    same ``ActionValidationError``/``BlastRadiusError`` propagate.
+
+    This is the ingress factory for agent self-report (POST /decisions, POST
+    /evaluate, ``voscus evaluate``). The connector path is deliberately NOT routed
+    through here: connectors build ``Action`` directly with their own deterministic
+    ``uuid5`` ids (webhook idempotency), which must be preserved.
+    """
+    ensure_mapping("action", data, ActionValidationError)
+    sanitized = {key: value for key, value in data.items() if key != "id"}
+    return Action.from_dict(sanitized)
 
 
 def _parse_nested(schema: type[Any], value: Any, field_name: str) -> Any:

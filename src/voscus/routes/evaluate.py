@@ -18,7 +18,7 @@ from uuid import uuid4
 from flask import Blueprint, Flask, current_app, g, jsonify, request
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from voscus.engine.action_schema import Action, ActionValidationError
+from voscus.engine.action_schema import ActionValidationError, build_action_from_agent_input
 from voscus.engine.blast_radius import BlastRadiusError
 from voscus.engine.orchestrator import evaluate_action
 from voscus.engine.policy_engine import PolicyValidationError
@@ -126,14 +126,15 @@ def evaluate_preview():  # pylint: disable=too-many-return-statements,too-many-l
     if unknown_error is not None:
         return _finish_error(unknown_error, None)
 
-    # --- Construct the canonical Action FIRST ---
+    # --- Construct the canonical Action FIRST (server owns action.id) ---
     # Parsing precedes authorization so a malformed action is always 400,
     # never a misleading 403. /evaluate never echoes str(exc): a generic
     # message means a future validation message change can never leak a
-    # submitted value through this endpoint.
+    # submitted value through this endpoint. The server assigns action.id —
+    # any agent-supplied id is ignored (build_action_from_agent_input).
     action_data = data["action"]
     try:
-        action = Action.from_dict(action_data)
+        action = build_action_from_agent_input(action_data)
     except (ActionValidationError, BlastRadiusError):
         return _reject(400, "invalid_action", _GENERIC_INVALID_ACTION_MESSAGE, request_id)
 
@@ -143,7 +144,7 @@ def evaluate_preview():  # pylint: disable=too-many-return-statements,too-many-l
     # --- Authorize against the CANONICAL Action ---
     # Invariant: authentication, authorization, evaluation, logging, and
     # serialization all operate on the same canonical object — the raw
-    # caller dict is never reconsulted after Action.from_dict().
+    # caller dict is never reconsulted after the Action is built.
     authorization = require_agent_for_action(auth_result.principal, action)
     if authorization.error is not None:
         return _finish_error(authorization.error, request_id)
