@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -540,7 +541,12 @@ def _scan_payload_for_regex(  # pylint: disable=too-many-return-statements,too-m
     state: ScanState,
     stats: PolicyEvaluationStats | None = None,
 ) -> bool:
-    """Recursively scan all string values in a payload structure for a regex match.
+    """Recursively scan every string in a payload structure for a regex match.
+
+    Both dict keys and values are scanned (keys are strings too): a prohibited
+    token placed as a dict key must not evade a hard-block payload_contains_regex
+    rule. Keys traverse the same recursion as values, so the fail-closed
+    node/depth/string-length limits apply to them identically.
 
     Fail closed: payload_contains_regex is used in hard-block security rules.
     Failing closed prevents attackers from evading inspection by constructing
@@ -565,8 +571,12 @@ def _scan_payload_for_regex(  # pylint: disable=too-many-return-statements,too-m
             return True  # Fail closed
         return _apply_regex(pattern, value)
     if isinstance(value, (dict, MappingProxyType)):
-        for v in value.values():
-            if _scan_payload_for_regex(v, pattern, depth + 1, state, stats):
+        # Scan keys as well as values (chain flattens each (key, value) pair to
+        # key, value, …) so a prohibited token placed as a dict key cannot evade
+        # inspection. Keys recurse through the same path, so the fail-closed
+        # limits apply to them identically.
+        for child in itertools.chain.from_iterable(value.items()):
+            if _scan_payload_for_regex(child, pattern, depth + 1, state, stats):
                 return True
             if state.nodes_scanned >= MAX_PAYLOAD_SCAN_NODES:
                 if stats is not None and stats.payload_scan_stop_reason is None:

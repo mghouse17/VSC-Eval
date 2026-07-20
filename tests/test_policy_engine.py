@@ -611,6 +611,26 @@ def test_payload_scan_completes_normally_no_stop_reason():
     assert stats.payload_scan_stop_reason is None
 
 
+def test_payload_contains_regex_matches_dict_key():
+    """F-10: a prohibited token placed as a dict KEY must match, not just values."""
+    stats = PolicyEvaluationStats()
+    result = _eval_payload_contains_regex(
+        {"AKIAIOSFODNN7EXAMPLE": "ok"}, re.compile(r"AKIA[0-9A-Z]{16}"), stats
+    )
+    assert result is True
+    assert stats.payload_scan_stop_reason is None
+
+
+def test_payload_contains_regex_matches_nested_dict_key():
+    """Key scanning applies at every nesting level."""
+    stats = PolicyEvaluationStats()
+    result = _eval_payload_contains_regex(
+        {"outer": {"SECRET_KEY": "value"}}, re.compile("SECRET_KEY"), stats
+    )
+    assert result is True
+    assert stats.payload_scan_stop_reason is None
+
+
 def test_payload_node_limit_before_secret_reports_node_limit():
     # Secret is appended after the node limit has already been exceeded during traversal.
     payload = {f"k{i}": "safe" for i in range(10_001)}

@@ -223,7 +223,7 @@ Specialized operators are validated at load time and produce `PolicyValidationEr
 
 ### `payload_contains_regex`
 
-Recursively scans all string values inside `action.payload` for a regex match. Useful for detecting credentials, secret tokens, or sensitive patterns anywhere in the payload.
+Recursively scans every string inside `action.payload` — both dictionary **keys and values** — for a regex match. Useful for detecting credentials, secret tokens, or sensitive patterns anywhere in the payload, including tokens hidden as object keys.
 
 ```yaml
 hard_blocks:
@@ -234,8 +234,8 @@ hard_blocks:
 ```
 
 **Traversal behaviour:**
-- Scans dicts (all values), lists (all items), and strings
-- Skips `int`, `float`, `bool`, and `None` — only string values are matched
+- Scans dicts (all keys **and** values), lists (all items), and strings
+- Skips `int`, `float`, `bool`, and `None` — only string values are matched (dict keys are strings and are scanned)
 - Matching uses `re.search` (partial match); use `^` and `$` anchors for full-string matching
 
 **Depth limit:** Traversal stops at `MAX_PAYLOAD_PATH_DEPTH = 10` nesting levels from the root payload. Consistent with the depth limit on payload dot-path conditions.

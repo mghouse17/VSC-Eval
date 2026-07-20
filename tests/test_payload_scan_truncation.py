@@ -56,6 +56,19 @@ def test_large_benign_payload_blocks_with_visible_node_limit_reason():
     assert d["payload_scan_stop_reason"] == "node_limit"
 
 
+def test_credential_pattern_as_dict_key_is_blocked():
+    """F-10: the hard-block rule fires when the token is only a dict KEY.
+
+    Before key scanning this evaluated to ALLOW (the scanner read values only).
+    """
+    action = make_action(payload={"SECRET_KEY": "x"})
+    result = _evaluate(action)
+    d = result.to_dict()
+    assert d["decision"] == "BLOCK"
+    assert "block-credential-in-payload" in d["triggered_rules"]
+    assert d["payload_scan_stop_reason"] is None
+
+
 # ── Test 2: Deep benign payload → BLOCK + depth_limit in response ─────────
 
 
