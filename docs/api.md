@@ -153,8 +153,8 @@ affects structural safeguards (e.g. the `data_mutate` / `permission_grant`
 action-type escalation floor) and policy evaluation — a caller cannot use
 `/evaluate` to get an authoritative, connector-observed result. Authenticated
 GitHub webhook evaluation (with a real `ConnectorObservation` and
-`facts_source="connector_observed"`) goes through
-`voscus.connectors.github.GitHubConnector.evaluate_verified`, not this route.
+`facts_source="connector_observed"`) goes through the `POST /webhooks/github`
+ingress, not this route.
 
 ### Status codes
 
@@ -212,8 +212,61 @@ logging, so it also covers exceptions the route itself doesn't catch.
 
 `/evaluate` never calls `persist_evaluation`. No row is written to `actions`,
 `decisions`, `escalations`, or `audit_log`. If you need a durable, audited
-record — including for GitHub webhook automation — use `POST /decisions` (or
-the future authenticated webhook ingestion path), not `/evaluate`.
+record — including for GitHub webhook automation — use `POST /decisions` (agent
+self-report) or `POST /webhooks/github` (verified, connector-observed), not
+`/evaluate`.
+
+---
+
+## POST /webhooks/github
+
+Verified GitHub webhook ingress. This is the **only** endpoint that produces
+authoritative `connector_observed` decisions: it authenticates the delivery via
+its HMAC signature, evaluates the event with the connector's trusted
+`ConnectorObservation`, and persists a durable, audited decision.
+
+### Authentication
+
+The `X-Hub-Signature-256` HMAC over the exact raw request body — computed with
+`VOSCUS_GITHUB_WEBHOOK_SECRET` — is the **sole** authenticator (no
+`X-Voscus-API-Key`). If the secret is unset, the endpoint is unavailable
+(`503 webhook_not_configured`); it is never open.
+
+### Request
+
+Send GitHub's raw webhook delivery with its standard headers:
+
+| Header | Purpose |
+|---|---|
+| `X-Hub-Signature-256` | `sha256=<hmac>` over the raw body (required) |
+| `X-GitHub-Event` | event type (`push`, `pull_request`, `create`, `delete`) |
+| `X-GitHub-Delivery` | GitHub's per-delivery id (used for idempotency) |
+
+Supported events: `push`, `pull_request`, `create`, `delete` (see
+[connectors/github.md](connectors/github.md)). Any other event type is
+acknowledged and skipped.
+
+### Responses
+
+| Status | `status` / `code` | When |
+|---|---|---|
+| 200 | `processed` | Verified, evaluated, and persisted. Body: `status`, `decision`, `action_id`, `facts_source` (`"connector_observed"`), `request_id` |
+| 200 | `duplicate` | Idempotent retry — this delivery was already processed; no new record. Body: `status`, `action_id`, `request_id` |
+| 200 | `ignored` | Verified but unsupported event type; nothing persisted |
+| 400 | `invalid_webhook` | Malformed JSON, non-object body, invalid delivery id, or a missing required GitHub field |
+| 401 | `invalid_signature` | Missing, malformed, or mismatched signature (one sanitized message) |
+| 413 | `payload_too_large` | Body exceeds `MAX_CONTENT_LENGTH` |
+| 500 | `evaluation_error` / `persistence_error` | Sanitized engine or persistence failure — nothing partially persisted |
+| 503 | `webhook_not_configured` | `VOSCUS_GITHUB_WEBHOOK_SECRET` is not set |
+
+### Idempotency & replay
+
+GitHub delivers at-least-once. The connector derives a deterministic `action_id`
+from the delivery id, so a retried delivery is detected at the database and
+returns `200 duplicate` with no duplicate record. Signature verification proves
+**body authenticity, not freshness**: a richer replay-window (verified-body
+fingerprint + receipt time + a bounded per-configuration dedup window — the
+verifier already exposes `body_fingerprint`) is a Phase 1 follow-up.
 
 ---
 

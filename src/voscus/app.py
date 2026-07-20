@@ -8,6 +8,7 @@ from flask import Flask, g
 from werkzeug.exceptions import HTTPException
 
 from voscus.config import Config
+from voscus.connectors.github import GitHubConnector, GitHubWebhookVerifier
 from voscus.db import DatabaseService, connect_db, initialize_db
 from voscus.policy_provider import PolicyProvider
 from voscus.routes.admin import admin_blueprint
@@ -15,6 +16,7 @@ from voscus.routes.decisions import decisions_blueprint
 from voscus.routes.evaluate import evaluate_blueprint, register_completion_logger
 from voscus.routes.health import health_blueprint
 from voscus.routes.support import error_response, inject_request_id
+from voscus.routes.webhooks_github import webhooks_github_blueprint
 
 
 def create_app(config_object: type[Config] = Config) -> Flask:
@@ -47,10 +49,25 @@ def create_app(config_object: type[Config] = Config) -> Flask:
 
     provider = PolicyProvider.from_file(app.config["VOSCUS_POLICY_PATH"])
     app.config["VOSCUS_POLICY_PROVIDER"] = provider
+
+    # GitHub webhook ingress: the verifier is built at the composition root from
+    # the configured secret. An unset (or blank) secret leaves it None, which
+    # makes POST /webhooks/github return 503 — the feature is unavailable, never
+    # open. The connector is stateless normalization/evaluation (token reserved
+    # for future API enrichment).
+    webhook_secret = app.config.get("VOSCUS_GITHUB_WEBHOOK_SECRET")
+    app.config["VOSCUS_GITHUB_WEBHOOK_VERIFIER"] = (
+        GitHubWebhookVerifier(webhook_secret)
+        if webhook_secret and webhook_secret.strip()
+        else None
+    )
+    app.config["VOSCUS_GITHUB_CONNECTOR"] = GitHubConnector.from_env()
+
     app.register_blueprint(health_blueprint)
     app.register_blueprint(decisions_blueprint)
     app.register_blueprint(admin_blueprint)
     app.register_blueprint(evaluate_blueprint)
+    app.register_blueprint(webhooks_github_blueprint)
     register_completion_logger(app)
 
     @app.errorhandler(Exception)

@@ -112,7 +112,7 @@ context. Never commit real secrets.
 | `VOSCUS_ENV` | `local` | Environment label |
 | `VOSCUS_ADMIN_KEY` | empty | Admin API key; empty = admin endpoints unavailable |
 | `VOSCUS_AGENT_KEYS` | empty | `agent_id=api_key,...`; empty = no agent keys |
-| `VOSCUS_GITHUB_WEBHOOK_SECRET` | empty | Empty = webhook verification unavailable |
+| `VOSCUS_GITHUB_WEBHOOK_SECRET` | empty | HMAC secret for `POST /webhooks/github`. Empty ⇒ the route returns `503` (verified webhook ingestion unavailable); set it to enable connector-observed decisions from GitHub. |
 
 ## Storage and volumes
 

@@ -73,9 +73,12 @@ Connectors translate external system events into canonical Voscus `Action` objec
 plus trusted `ConnectorObservation` facts. The first connector is GitHub
 (`voscus.connectors.github.GitHubConnector`), covering `push`, `pull_request`,
 `create`, and `delete` webhook events. Normalization is deterministic, makes no
-network requests, and contains no policy logic. See
-[docs/connectors/github.md](docs/connectors/github.md) for the event mapping,
-trust model, and current limitations.
+network requests, and contains no policy logic. Verified deliveries are ingested
+over HTTP at `POST /webhooks/github` (HMAC-authenticated), which evaluates the
+event with its trusted observation (`facts_source=connector_observed`) and
+persists an audited decision — the only path that produces connector-observed
+decisions. See [docs/connectors/github.md](docs/connectors/github.md) for the
+event mapping and trust model and [docs/api.md](docs/api.md) for the route.
 
 ## CLI
 

@@ -6,6 +6,11 @@ of connector-derived facts, and can evaluate them through the core engine in-pro
 It contains no policy or decision logic, makes no network requests, and produces
 deterministic output.
 
+It is served over HTTP at **`POST /webhooks/github`** (see [../api.md](../api.md)):
+that route verifies the `X-Hub-Signature-256` HMAC, evaluates the event with the
+trusted `ConnectorObservation` (`facts_source="connector_observed"`), and persists
+an audited decision. The route is idempotent for GitHub's at-least-once retries.
+
 ```python
 from voscus.connectors.github import GitHubConnector, GitHubWebhookVerifier
 
