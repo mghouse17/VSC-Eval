@@ -324,8 +324,11 @@ exception messages.
 - **Normalization alone does not prove webhook authenticity** — only
   `GitHubWebhookVerifier` does; `evaluate_preview` results are advisory and must
   not be persisted as authenticated decisions.
-- **No webhook HTTP route yet** — the verifier and capability are ready for it;
-  the route owns `MAX_CONTENT_LENGTH` enforcement and replay deduplication.
+- **Webhook HTTP route** — served at `POST /webhooks/github` (see [../api.md](../api.md)):
+  it verifies the signature, evaluates with the trusted observation, persists an
+  audited `connector_observed` decision, and is idempotent for GitHub retries.
+  A richer replay-window (body_fingerprint + receipt time + bounded dedup window)
+  is a Phase 1 follow-up.
 - **`files_changed_complete=False` always** — webhook commit data may be truncated.
 - **No production inference** — `execution_scope` is always `"repository"`;
   deployment-tier mapping requires explicit configuration (future work).

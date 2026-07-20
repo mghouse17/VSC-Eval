@@ -11,8 +11,9 @@ conventions shared across them.
 | Route | Method | Auth | Persists? | Purpose |
 |---|---|---|---|---|
 | `/health` | GET | none | no | Liveness/readiness probe |
-| `/decisions` | POST | agent API key | **yes** | Authenticated, audited evaluation |
+| `/decisions` | POST | agent API key | **yes** | Authenticated, audited evaluation (agent self-report) |
 | `/evaluate` | POST | agent API key | **no** | Unverified preview evaluation |
+| `/webhooks/github` | POST | GitHub HMAC signature | **yes** | Verified, connector-observed evaluation |
 | `/admin/reload-policy` | POST | admin key | no | Hot-reload the active policy file |
 
 ---
@@ -314,8 +315,10 @@ that same value in the audit log.
 - **No OpenAPI / JSON Schema for API responses.** `schemas/action.schema.json`
   documents the canonical `Action` **input** shape only; this document is the
   source of truth for the response contract.
-- **No HTTP connector client.** Connectors (e.g. GitHub) call the evaluation
-  engine in-process; they do not call `/evaluate` or `/decisions` over HTTP.
+- **No remote connector client.** Connectors (e.g. GitHub) run in-process within
+  the app; there is no separate remote connector service that calls the API over
+  HTTP. Inbound GitHub deliveries enter via `POST /webhooks/github` (Voscus
+  receiving a signed webhook), which is not the same as a connector calling out.
 - **No caller-selectable policy.** The policy snapshot is always the server's
   active `PolicyProvider` state; there is no way to select or override it per
   request.

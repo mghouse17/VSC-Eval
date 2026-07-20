@@ -98,9 +98,11 @@ configuration it needs. No test depends on execution order.
 
 ## How the GitHub pipeline is tested
 
-There is **no HTTP webhook route yet**. The authenticated pipeline exists as
-an in-process composition of real components, and the integration suite runs
-exactly that composition (`tests/integration_support.py::process_github_event`):
+The HTTP webhook route (`POST /webhooks/github`) is covered end-to-end by
+`tests/test_webhooks_github_route.py` (real HMAC verification → engine →
+persistence). The cross-system integration suite exercises the same underlying
+authenticated pipeline as an in-process composition of real components
+(`tests/integration_support.py::process_github_event`):
 
 ```text
 raw signed bytes
@@ -120,9 +122,9 @@ added, these tests remain valid; route-level tests should then be added on top.
 ### Decision vocabulary
 
 Canonical decisions are `ALLOW`, `WARN`, `ESCALATE`, `BLOCK`.
-`REQUIRE_APPROVAL` is a deprecated enum alias that serializes as `"ESCALATE"`;
-it must not appear in new tests, API responses, CLI output, or fixtures — the
-integration suite asserts its absence.
+The legacy `REQUIRE_APPROVAL` name (a since-removed enum alias) must not appear
+in tests, API responses, CLI output, or fixtures — the integration suite asserts
+its absence, and the audit read-path rejects the string as corruption.
 
 ### BLOCK vs ESCALATE approval behavior
 
@@ -216,7 +218,8 @@ failure is chain-based (`entry_hash_mismatch`), not a schema rejection.
 
 ## Boundaries the integration suite does not cover
 
-- live GitHub delivery over HTTP (no webhook route exists yet);
+- live GitHub delivery over the network (the `POST /webhooks/github` route is
+  covered by `tests/test_webhooks_github_route.py`, but real GitHub delivery is not);
 - commit-content secret scanning (webhook metadata only — see above);
 - multi-worker deployment (unsupported in Phase 0) and multi-writer SQLite;
 - the Docker runtime (Task 4.5, `-m docker`);

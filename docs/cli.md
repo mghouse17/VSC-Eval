@@ -170,8 +170,7 @@ and still hits real structural safeguards (e.g. the `data_mutate` /
 `permission_grant` action-type escalation floor) and policy evaluation — a
 crafted input file cannot use this command to produce an authoritative,
 connector-observed result. Authenticated GitHub webhook evaluation goes
-through `voscus.connectors.github.GitHubConnector.evaluate_verified`, not
-this CLI.
+through the `POST /webhooks/github` ingress, not this CLI.
 
 ### No persistence
 

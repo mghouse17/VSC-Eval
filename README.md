@@ -112,20 +112,23 @@ and examples.
 |   |-- config.py              # env-driven configuration
 |   |-- cli.py, __main__.py    # `python -m voscus` (evaluate / approvals / audit)
 |   |-- policy_provider.py     # process-local policy loading + reload
+|   |-- domain/                # canonical production resolver (string-primitive,
+|   |                          #   dependency-free; used by engine + connectors)
 |   |-- engine/                # action schema, policy engine, risk engine,
-|   |                          #   blast radius, decision engine, orchestrator,
-|   |                          #   connector observation (trust boundary)
+|   |                          #   blast radius, decision engine (floor pipeline),
+|   |                          #   orchestrator, connector observation (trust boundary)
 |   |-- connectors/github/     # webhook verification + event normalization
 |   |-- db/                    # SQLite store, DatabaseService, migrations,
 |   |                          #   audit hash chain
-|   `-- routes/                # health, decisions, evaluate, admin
+|   `-- routes/                # health, decisions, evaluate, admin, webhooks/github
 |-- policies/                  # default.yaml (shipped) + examples.yaml
 |-- schemas/action.schema.json
 |-- docs/                      # api, cli, database, deployment, testing, ...
-|-- tests/                     # ~1400 tests, flat layout; test_integration_*.py,
+|-- tests/                     # ~1500 tests, flat layout; test_integration_*.py,
 |                              #   test_performance.py, integration_support.py
 |-- scripts/                   # test.cmd/.ps1, quality.cmd/.ps1
 |-- Dockerfile, docker-compose.yml
+|-- gunicorn.conf.py           # single-worker enforcement (on_starting hook)
 |-- requirements.txt, requirements-dev.txt
 |-- pyproject.toml             # pytest / coverage / pylint config
 `-- wsgi.py
