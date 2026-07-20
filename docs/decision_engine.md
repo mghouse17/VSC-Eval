@@ -90,7 +90,7 @@ policy rule that did not match.
 
 `PolicyDecision.ESCALATE` maps to `FinalDecision.ESCALATE`. Both the policy layer and the decision layer use the same canonical vocabulary for human-approval escalation.
 
-> **Deprecated alias:** `FinalDecision.REQUIRE_APPROVAL` exists as a Python enum alias (`REQUIRE_APPROVAL = "ESCALATE"`) for one release cycle. Its `.value` always serializes as `"ESCALATE"`. It will be removed in a follow-up release. Do not use it in new code.
+> **Removed alias:** the deprecated `FinalDecision.REQUIRE_APPROVAL` enum alias has been removed. `ESCALATE` is the only public vocabulary for approval escalation. The legacy `"REQUIRE_APPROVAL"` string is still rejected on read (migration 003 backfilled any such stored rows to `"ESCALATE"`).
 
 ---
 
@@ -286,4 +286,4 @@ print(result.to_json())         # full JSON
 - Documentation or examples
 - New tests (use `FinalDecision.ESCALATE`)
 
-The deprecated alias `FinalDecision.REQUIRE_APPROVAL = "ESCALATE"` exists only as a Python import safety net and will be removed after one release cycle.
+The deprecated `FinalDecision.REQUIRE_APPROVAL` enum alias has been removed; `FinalDecision` has exactly four members (`ALLOW`, `WARN`, `ESCALATE`, `BLOCK`). The legacy `"REQUIRE_APPROVAL"` string is still treated as invalid/corruption if found on read.

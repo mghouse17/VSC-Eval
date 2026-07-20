@@ -1005,10 +1005,10 @@ class DatabaseService:
                 or effective_decision not in _VALID_AUDIT_DECISIONS
             ):
                 # Catches both outright garbage and the legacy
-                # "REQUIRE_APPROVAL" string — the app only ever writes
-                # FinalDecision.value, which resolves the alias to
-                # "ESCALATE" before it's ever stored, so a literal
-                # "REQUIRE_APPROVAL" on disk can only be corruption.
+                # "REQUIRE_APPROVAL" string — the app only ever writes a
+                # canonical FinalDecision.value ("ESCALATE"), so a literal
+                # "REQUIRE_APPROVAL" on disk can only be pre-migration legacy
+                # data or corruption (migration 003 backfilled it to "ESCALATE").
                 raise DatabaseError("Stored audit decision is invalid")
             record["decision"] = effective_decision
 

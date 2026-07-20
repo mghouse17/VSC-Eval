@@ -727,11 +727,11 @@ def test_final_decision_escalate_value_is_escalate():
     assert FinalDecision.ESCALATE.value == "ESCALATE"
 
 
-def test_final_decision_alias_serializes_as_escalate():
-    # REQUIRE_APPROVAL is a deprecated alias; its .value must equal "ESCALATE",
-    # never the old string "REQUIRE_APPROVAL".
-    assert FinalDecision.REQUIRE_APPROVAL.value == "ESCALATE"
-    assert FinalDecision.REQUIRE_APPROVAL is FinalDecision.ESCALATE
+def test_final_decision_require_approval_alias_removed():
+    # The deprecated REQUIRE_APPROVAL alias has been removed (F-11). ESCALATE is
+    # the only public vocabulary for approval escalation.
+    assert not hasattr(FinalDecision, "REQUIRE_APPROVAL")
+    assert {d.name for d in FinalDecision} == {"ALLOW", "WARN", "ESCALATE", "BLOCK"}
 
 
 def test_decision_result_includes_policy_version():
@@ -746,8 +746,8 @@ def test_decision_result_includes_policy_version():
 
 
 def test_require_approval_never_appears_in_public_serialization():
-    # No matter which alias is used to create the decision, the serialized
-    # output must never contain the string "REQUIRE_APPROVAL".
+    # An ESCALATE decision's serialized output must never contain the legacy
+    # string "REQUIRE_APPROVAL".
     result = make_decision(
         _make_action(),
         _make_policy_result(PolicyDecision.ESCALATE, ["rule-x"]),
