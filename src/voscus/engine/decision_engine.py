@@ -19,8 +19,23 @@ from voscus.engine.risk_score import RiskScore
 from voscus.engine.serialization import JsonSerializable
 from voscus.engine.types import FinalDecision, PolicyDecision
 
+# Phase 0 deterministic-engine version. Incremented whenever decision, risk, or
+# blast-radius LOGIC changes (not on every commit). Distinct from action_schema's
+# SCHEMA_VERSION, which versions the Action wire format, not the engine's behavior.
+# Consumed by voscus.domain_model.decision.Decision.engine_version so every
+# canonical Decision records which engine build produced it.
+ENGINE_VERSION: str = "0.2.0"
+
 _RISK_THRESHOLD_HIGH: float = 0.79
 _RISK_THRESHOLD_MEDIUM: float = 0.50
+# Public aliases for the same two thresholds. The leading-underscore names above
+# remain the names used internally in this module; these exist so other layers
+# (e.g. voscus.domain_model.decision's risk_level bucketing) can reference the
+# exact values the engine uses for ESCALATE/WARN thresholds without duplicating
+# the magic numbers. Keep these in sync by construction — they are the same
+# object, not a copy.
+RISK_THRESHOLD_HIGH: float = _RISK_THRESHOLD_HIGH
+RISK_THRESHOLD_MEDIUM: float = _RISK_THRESHOLD_MEDIUM
 _VALID_RISK_THRESHOLDS: frozenset[str | None] = frozenset({None, "high_risk", "medium_risk"})
 _VALID_SCAN_STOP_REASONS: frozenset[str | None] = frozenset(
     {None, "node_limit", "depth_limit", "string_length"}

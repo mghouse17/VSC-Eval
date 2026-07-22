@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voscus.dev/schemas/v1/run.schema.json",
+  "title": "Voscus Canonical Run (Phase 1, schema_version 1.0)",
+  "description": "One bounded agent attempt, workflow invocation, or job within a Session. See docs/domain-model.md 'Run Lifecycle'.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["run_id", "schema_version", "project_id", "session_id", "run_type", "status", "initiated_by", "metadata", "created_at", "updated_at"],
+  "properties": {
+    "run_id": { "type": "string", "format": "uuid" },
+    "schema_version": { "type": "string", "const": "1.0" },
+    "project_id": { "type": "string", "format": "uuid" },
+    "session_id": { "type": "string", "format": "uuid" },
+    "external_run_id": { "type": ["string", "null"] },
+    "run_type": { "type": "string", "minLength": 1 },
+    "status": { "type": "string", "enum": ["pending", "running", "succeeded", "failed", "cancelled", "timed_out"] },
+    "initiated_by": { "type": "string", "minLength": 1 },
+    "started_at": { "type": ["string", "null"], "format": "date-time" },
+    "completed_at": { "type": ["string", "null"], "format": "date-time" },
+    "failure_code": { "type": ["string", "null"] },
+    "failure_summary": { "type": ["string", "null"] },
+    "parent_run_id": { "type": ["string", "null"], "format": "uuid" },
+    "retry_of_run_id": { "type": ["string", "null"], "format": "uuid" },
+    "sequence_number": { "type": ["integer", "null"], "minimum": 0 },
+    "metadata": { "type": "object", "description": "Capped at 16384 bytes JSON-encoded." },
+    "created_at": { "type": "string", "format": "date-time" },
+    "updated_at": { "type": "string", "format": "date-time" }
+  }
+}

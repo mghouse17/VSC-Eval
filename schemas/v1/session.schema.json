@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voscus.dev/schemas/v1/session.schema.json",
+  "title": "Voscus Canonical Session (Phase 1, schema_version 1.0)",
+  "description": "A bounded period of related activity within one Project. See docs/domain-model.md 'Session vs. Run'.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["session_id", "schema_version", "project_id", "actor", "source", "status", "started_at", "metadata", "created_at"],
+  "properties": {
+    "session_id": { "type": "string", "format": "uuid" },
+    "schema_version": { "type": "string", "const": "1.0" },
+    "project_id": { "type": "string", "format": "uuid" },
+    "external_session_id": { "type": ["string", "null"] },
+    "actor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actor_type", "actor_id"],
+      "properties": {
+        "actor_type": { "type": "string", "enum": ["agent", "human", "system", "admin"] },
+        "actor_id": { "type": "string", "minLength": 1 },
+        "agent_name": { "type": ["string", "null"] },
+        "agent_version": { "type": ["string", "null"] },
+        "principal": { "type": ["string", "null"] }
+      }
+    },
+    "source": { "type": "string", "minLength": 1 },
+    "status": { "type": "string", "enum": ["active", "ended", "expired"] },
+    "started_at": { "type": "string", "format": "date-time" },
+    "ended_at": { "type": ["string", "null"], "format": "date-time" },
+    "metadata": { "type": "object", "description": "Capped at 16384 bytes JSON-encoded." },
+    "created_at": { "type": "string", "format": "date-time" }
+  }
+}

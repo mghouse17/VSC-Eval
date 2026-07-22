@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voscus.dev/schemas/v1/approval.schema.json",
+  "title": "Voscus Canonical Approval (Phase 1, schema_version 1.0)",
+  "description": "A reviewer's response to one ESCALATE Decision. Persists onto Phase 0's escalations table (approval_id == escalation_id). See docs/domain-model.md 'Approval'.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["approval_id", "schema_version", "decision_id", "action_id", "status", "requested_at", "metadata"],
+  "properties": {
+    "approval_id": { "type": "string", "format": "uuid" },
+    "schema_version": { "type": "string", "const": "1.0" },
+    "decision_id": { "type": "string", "format": "uuid" },
+    "action_id": { "type": "string", "format": "uuid" },
+    "project_id": { "type": ["string", "null"], "format": "uuid" },
+    "status": { "type": "string", "enum": ["pending", "approved", "rejected", "expired", "cancelled"] },
+    "reviewer": { "type": ["string", "null"], "description": "Self-asserted reviewer label; not an authenticated identity in Phase 0/1." },
+    "review_outcome": {
+      "type": ["string", "null"],
+      "enum": ["approved", "rejected", null],
+      "description": "The reviewer's outcome. Deliberately not named 'decision' to avoid ambiguity with the engine Decision object."
+    },
+    "reason": { "type": ["string", "null"] },
+    "conditions": { "type": ["object", "null"], "description": "Optional constraints the approval places on execution." },
+    "requested_at": { "type": "string", "format": "date-time" },
+    "responded_at": { "type": ["string", "null"], "format": "date-time" },
+    "expires_at": { "type": ["string", "null"], "format": "date-time" },
+    "metadata": { "type": "object", "description": "Capped at 16384 bytes JSON-encoded." }
+  }
+}

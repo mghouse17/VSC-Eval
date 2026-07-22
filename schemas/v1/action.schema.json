@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voscus.dev/schemas/v1/action.schema.json",
+  "title": "Voscus Canonical Action (Phase 1, schema_version 1.0)",
+  "description": "The Phase 1 governance envelope around one proposed operation. Wraps the frozen Phase 0 engine Action (context/permissions/reversibility reused verbatim) with identity, project/session/run linkage, actor, target, source, and metadata. See docs/domain-model.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "action_id", "schema_version", "actor", "action_type", "target",
+    "execution_scope", "context", "permissions", "reversibility",
+    "parameters", "requested_at", "source"
+  ],
+  "properties": {
+    "action_id": { "type": "string", "format": "uuid", "description": "Globally unique action identifier (UUIDv7 when server-generated)." },
+    "schema_version": { "type": "string", "const": "1.0" },
+    "project_id": { "type": ["string", "null"], "format": "uuid" },
+    "session_id": { "type": ["string", "null"], "format": "uuid" },
+    "run_id": { "type": ["string", "null"], "format": "uuid" },
+    "actor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actor_type", "actor_id"],
+      "properties": {
+        "actor_type": { "type": "string", "enum": ["agent", "human", "system", "admin"] },
+        "actor_id": { "type": "string", "minLength": 1 },
+        "agent_name": { "type": ["string", "null"] },
+        "agent_version": { "type": ["string", "null"] },
+        "principal": { "type": ["string", "null"] }
+      }
+    },
+    "action_type": {
+      "type": "string",
+      "enum": ["code_write", "config_change", "data_access", "data_mutate", "permission_grant", "governance_decision"]
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resource_type", "resource_id", "provider"],
+      "properties": {
+        "resource_type": { "type": "string", "minLength": 1, "description": "e.g. repository, pull_request, table, iam_policy." },
+        "resource_id": { "type": "string", "minLength": 1 },
+        "provider": { "type": "string", "minLength": 1, "description": "e.g. github, banking, cloud." },
+        "scope": { "type": ["string", "null"], "description": "Optional finer-grained target scope, distinct from execution_scope." }
+      }
+    },
+    "execution_scope": {
+      "type": "string",
+      "enum": ["local", "repository", "tenant", "production", "organization", "global"],
+      "description": "Blast-radius/policy input. Distinct from target.scope and from context.environment."
+    },
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["goal", "environment"],
+      "properties": {
+        "goal": { "type": "string", "minLength": 1 },
+        "plan": { "type": ["string", "null"] },
+        "environment": { "type": "string", "minLength": 1, "description": "Open-vocabulary deployment environment (e.g. dev, staging, production). Not a closed enum — see docs/domain-model.md deviation note." }
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["roles", "can_override", "requires_approval"],
+      "properties": {
+        "roles": { "type": "array", "items": { "type": "string" } },
+        "can_override": { "type": "boolean" },
+        "requires_approval": { "type": "boolean" }
+      }
+    },
+    "reversibility": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["is_reversible", "difficulty"],
+      "properties": {
+        "is_reversible": { "type": "boolean" },
+        "difficulty": { "type": "string", "enum": ["easy", "medium", "hard", "irreversible"] },
+        "time_estimate": { "type": ["string", "null"] }
+      }
+    },
+    "parameters": {
+      "type": "object",
+      "description": "Canonical payload. Stored inline; capped at 65536 bytes JSON-encoded. Must never contain secrets/credentials — see docs/domain-model.md 'Sensitive Data Handling'."
+    },
+    "requested_at": { "type": "string", "format": "date-time" },
+    "source": { "type": "string", "minLength": 1, "description": "Ingress/connector identifier, e.g. github, cli, api, agent-self-report." },
+    "metadata": { "type": "object", "description": "Capped at 16384 bytes JSON-encoded." }
+  }
+}

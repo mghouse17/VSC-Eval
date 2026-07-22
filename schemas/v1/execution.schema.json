@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voscus.dev/schemas/v1/execution.schema.json",
+  "title": "Voscus Canonical Execution (Phase 1, schema_version 1.0)",
+  "description": "The record of an actual attempt to carry out an authorized/permitted Action. Never implies success. New in Phase 1 — Phase 0 has no execution concept. See docs/domain-model.md 'Execution'.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["execution_id", "schema_version", "action_id", "decision_id", "status", "executor", "metadata", "created_at"],
+  "properties": {
+    "execution_id": { "type": "string", "format": "uuid" },
+    "schema_version": { "type": "string", "const": "1.0" },
+    "action_id": { "type": "string", "format": "uuid" },
+    "decision_id": { "type": "string", "format": "uuid" },
+    "approval_id": { "type": ["string", "null"], "format": "uuid", "description": "Required when the authorizing Decision's outcome is ESCALATE." },
+    "project_id": { "type": ["string", "null"], "format": "uuid" },
+    "session_id": { "type": ["string", "null"], "format": "uuid" },
+    "run_id": { "type": ["string", "null"], "format": "uuid" },
+    "status": { "type": "string", "enum": ["pending", "started", "succeeded", "failed", "cancelled", "timed_out", "unknown"] },
+    "executor": { "type": "string", "minLength": 1, "description": "Identifier of the system/connector that attempted execution." },
+    "started_at": { "type": ["string", "null"], "format": "date-time" },
+    "completed_at": { "type": ["string", "null"], "format": "date-time" },
+    "result_summary": { "type": ["string", "null"] },
+    "result_reference": { "type": ["string", "null"], "description": "Pointer to a full result (e.g. a commit SHA or connector transaction id) rather than an inline large payload." },
+    "failure_code": { "type": ["string", "null"] },
+    "failure_summary": { "type": ["string", "null"] },
+    "observed_effects": { "type": ["object", "null"], "description": "Structured, redacted description of what changed. Must never contain secrets or unrestricted large connector responses." },
+    "idempotency_key": { "type": ["string", "null"] },
+    "metadata": { "type": "object", "description": "Capped at 16384 bytes JSON-encoded." },
+    "created_at": { "type": "string", "format": "date-time" }
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voscus.dev/schemas/v1/decision.schema.json",
+  "title": "Voscus Canonical Decision (Phase 1, schema_version 1.0)",
+  "description": "The immutable result produced by the deterministic policy/risk engine for one Action. Wraps voscus.engine.decision_engine.DecisionResult. Outcome vocabulary is ALLOW/WARN/ESCALATE/BLOCK (the Phase 0 engine's own FinalDecision) — see docs/domain-model.md 'Decision Vocabulary' for why this repo does not adopt a three-valued ALLOW/DENY/ESCALATE vocabulary.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "decision_id", "schema_version", "action_id", "outcome", "risk_score",
+    "risk_level", "reason_codes", "explanation", "policy_version",
+    "engine_version", "evaluated_at", "requires_approval", "evidence", "metadata"
+  ],
+  "properties": {
+    "decision_id": { "type": "string", "format": "uuid" },
+    "schema_version": { "type": "string", "const": "1.0" },
+    "action_id": { "type": "string", "format": "uuid" },
+    "project_id": { "type": ["string", "null"], "format": "uuid" },
+    "session_id": { "type": ["string", "null"], "format": "uuid" },
+    "run_id": { "type": ["string", "null"], "format": "uuid" },
+    "outcome": { "type": "string", "enum": ["ALLOW", "WARN", "ESCALATE", "BLOCK"] },
+    "risk_score": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "== risk_scores.overall_risk from the engine." },
+    "risk_level": { "type": "string", "enum": ["low", "medium", "high"], "description": "Deterministic bucket of risk_score using the same thresholds (0.50 / 0.79) as the engine's WARN/ESCALATE floors." },
+    "reason_codes": { "type": "array", "items": { "type": "string" }, "description": "== triggered_rules (policy rule ids)." },
+    "explanation": { "type": "string", "minLength": 1 },
+    "policy_id": { "type": ["string", "null"] },
+    "policy_version": { "type": "string", "minLength": 1 },
+    "engine_version": { "type": "string", "minLength": 1 },
+    "evaluated_at": { "type": "string", "format": "date-time" },
+    "requires_approval": { "type": "boolean", "description": "True if and only if outcome == ESCALATE." },
+    "approval_requirements": { "type": ["object", "null"] },
+    "evidence": { "type": "object", "description": "risk_scores, blast_radius, policy_decision, and other reproducibility evidence. Capped at 65536 bytes JSON-encoded." },
+    "metadata": { "type": "object", "description": "Capped at 16384 bytes JSON-encoded." }
+  }
+}

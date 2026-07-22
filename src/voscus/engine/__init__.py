@@ -51,6 +51,9 @@ from voscus.engine.risk_score import (
     RiskWeights,
 )
 from voscus.engine.decision_engine import (
+    ENGINE_VERSION,
+    RISK_THRESHOLD_HIGH,
+    RISK_THRESHOLD_MEDIUM,
     DecisionEngineError,
     DecisionResult,
     make_decision,
@@ -112,6 +115,9 @@ __all__ = [
     "BLAST_RADIUS_VERSION",
     "BlastRadiusError",
     "DecisionEngineError",
+    "ENGINE_VERSION",
+    "RISK_THRESHOLD_HIGH",
+    "RISK_THRESHOLD_MEDIUM",
     "EXPLANATION_VERSION",
     "Explanation",
     "ExplanationError",
