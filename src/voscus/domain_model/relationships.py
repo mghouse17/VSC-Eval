@@ -15,7 +15,7 @@ from voscus.domain_model.action import Action
 from voscus.domain_model.approval import Approval
 from voscus.domain_model.common import ExecutionAuthorizationError, RelationshipError
 from voscus.domain_model.decision import Decision
-from voscus.domain_model.enums import ApprovalStatus, DecisionOutcome
+from voscus.domain_model.enums import ApprovalStatus, AuthorizationDisposition, DecisionOutcome
 from voscus.domain_model.run import Run
 from voscus.domain_model.session import Session
 
@@ -25,8 +25,32 @@ __all__ = [
     "validate_action_in_run",
     "validate_decision_matches_action",
     "validate_approval_matches_decision",
-    "authorize_execution",
+    "authorization_disposition",
+    "assert_execution_authorized",
 ]
+
+# The frozen 4-valued engine outcome -> 3-valued execution disposition mapping.
+# WARN executes automatically (its warnings/reason codes/evidence stay attached
+# to the immutable Decision + audit trail); BLOCK becomes DENY. This is the ONLY
+# place the mapping is defined.
+_OUTCOME_TO_DISPOSITION: dict[DecisionOutcome, AuthorizationDisposition] = {
+    DecisionOutcome.ALLOW: AuthorizationDisposition.ALLOW,
+    DecisionOutcome.WARN: AuthorizationDisposition.ALLOW,
+    DecisionOutcome.ESCALATE: AuthorizationDisposition.ESCALATE,
+    DecisionOutcome.BLOCK: AuthorizationDisposition.DENY,
+}
+
+
+def authorization_disposition(decision: Decision) -> AuthorizationDisposition:
+    """Derive the execution AuthorizationDisposition from a Decision's engine
+    outcome. Deterministic; the execution layer consumes only this, never the
+    four-valued engine vocabulary directly."""
+    try:
+        return _OUTCOME_TO_DISPOSITION[decision.outcome]
+    except KeyError as exc:  # pragma: no cover - defensive; DecisionOutcome is closed
+        raise ExecutionAuthorizationError(
+            f"Unrecognized decision outcome {decision.outcome!r}"
+        ) from exc
 
 
 def validate_session_in_project(session: Session, *, project_id: str) -> None:
@@ -102,40 +126,45 @@ def validate_approval_matches_decision(approval: Approval, *, decision: Decision
         )
 
 
-def authorize_execution(
+def assert_execution_authorized(
     *,
     decision: Decision,
     approval: Approval | None,
     now: datetime,
 ) -> None:
     """Raise ExecutionAuthorizationError unless (decision, approval) together
-    authorize an Execution. Encodes invariants 8-11:
+    authorize an Execution, by AuthorizationDisposition:
 
-      8.  A denied (BLOCK) Action cannot be executed.
-      9.  An escalated Action cannot be executed without a valid Approval.
-      10. An expired, rejected, or cancelled Approval cannot authorize execution.
-      11. An ALLOW (or WARN) Action may execute without an Approval.
+      DENY (BLOCK)      -> never authorized.
+      ALLOW (ALLOW/WARN) -> authorized WITHOUT an Approval; an approval must NOT
+                           be present (an ALLOW execution must not carry one).
+      ESCALATE          -> authorized only with a matching, APPROVED, unexpired
+                           Approval referencing the same action + decision.
 
-    `now` is caller-supplied (never read from the wall clock internally) so
-    expiry checks are deterministic and testable.
+    `approval` is the Approval loaded from the Execution's approval_id (None when
+    the execution carries no approval). `now` is caller-supplied (never read from
+    the wall clock internally) so expiry checks are deterministic and testable.
     """
-    if decision.outcome == DecisionOutcome.BLOCK:
+    disposition = authorization_disposition(decision)
+
+    if disposition == AuthorizationDisposition.DENY:
         raise ExecutionAuthorizationError(
-            f"Decision {decision.decision_id!r} is BLOCK; the action cannot be executed"
+            f"Decision {decision.decision_id!r} disposition is DENY; "
+            "the action cannot be executed"
         )
 
-    if decision.outcome in (DecisionOutcome.ALLOW, DecisionOutcome.WARN):
-        # ALLOW and WARN both permit execution without an Approval, matching
-        # Phase 0 (only ESCALATE ever creates an escalation/Approval). An
-        # Approval supplied anyway is not an error, but it is not required.
+    if disposition == AuthorizationDisposition.ALLOW:
+        if approval is not None:
+            raise ExecutionAuthorizationError(
+                f"Decision {decision.decision_id!r} disposition is ALLOW; the execution must "
+                f"not carry an Approval (got {approval.approval_id!r})"
+            )
         return
 
-    if decision.outcome != DecisionOutcome.ESCALATE:  # pragma: no cover - defensive
-        raise ExecutionAuthorizationError(f"Unrecognized decision outcome {decision.outcome!r}")
-
+    # ESCALATE
     if approval is None:
         raise ExecutionAuthorizationError(
-            f"Decision {decision.decision_id!r} is ESCALATE; "
+            f"Decision {decision.decision_id!r} disposition is ESCALATE; "
             "execution requires an approved Approval"
         )
     if approval.decision_id != decision.decision_id:

@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 
 from voscus.domain_model.action import Action, ActorRef, TargetRef
 from voscus.domain_model.approval import Approval
+from voscus.domain_model.common import compute_request_fingerprint
 from voscus.domain_model.decision import Decision, risk_level_for_score
 from voscus.domain_model.enums import (
     ActionType,
@@ -155,11 +156,20 @@ def make_execution(*, action_id: str | None = None, decision_id: str | None = No
     resolved_decision_id = (
         make_decision(action_id=resolved_action_id).decision_id if decision_id is None else decision_id
     )
+    fingerprint = compute_request_fingerprint(
+        operation="create_execution", action_id=resolved_action_id, decision_id=resolved_decision_id,
+        approval_id=overrides.get("approval_id"), project_id=overrides.get("project_id"),
+        session_id=overrides.get("session_id"), run_id=overrides.get("run_id"),
+        executor_type="connector", executor_id="github-1",
+    )
     defaults = {
         "action_id": resolved_action_id,
         "decision_id": resolved_decision_id,
         "status": ExecutionStatus.PENDING,
-        "executor": "github-connector",
+        "executor_type": "connector",
+        "executor_id": "github-1",
+        "request_id": "req-exec-1",
+        "request_fingerprint": fingerprint,
         "created_at": FIXED_NOW,
     }
     defaults.update(overrides)

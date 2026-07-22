@@ -1,0 +1,316 @@
+# Voscus Execution State Machine
+
+Status: implemented (Phase 1). Authoritative implementation:
+`src/voscus/db/execution_service.py` (`ExecutionService`), the transition matrix
+in `src/voscus/domain_model/execution_transitions.py`, the record model in
+`src/voscus/domain_model/execution.py`, and the authorization mapping in
+`src/voscus/domain_model/relationships.py`.
+
+## 1. Purpose
+
+The execution state machine is the single internal authority for the lifecycle
+of a Voscus **Execution** — the record of an actual attempt to carry out an
+authorized Action. It prevents invalid state changes, enforces authorization
+before any external side effect, blocks denied/unapproved actions, supports
+timeout and unknown-result reconciliation, and makes retries create new records
+rather than resetting old ones. It is the backend the upcoming Phase 1 execution
+HTTP API, Python SDK, and guarded executors will call — they must call this one
+service and never introduce a second state machine.
+
+Side-effect **bypass** prevention is complete only once filesystem, shell, Git,
+and GitHub access route exclusively through the trusted execution paths this
+service fronts — that routing is out of scope here.
+
+## 2. Separation of Decision, Approval, and Execution
+
+Three distinct records, three distinct vocabularies — never merged:
+
+| Record | States | Owns |
+|---|---|---|
+| **Decision** | `ALLOW` / `WARN` / `ESCALATE` / `BLOCK` (engine outcome; immutable) | The deterministic engine's verdict + risk/reason-codes/evidence |
+| **Approval** | `PENDING` / `APPROVED` / `REJECTED` / `EXPIRED` / `CANCELLED` | A reviewer's response to an ESCALATE Decision |
+| **Execution** | `PENDING` / `AUTHORIZED` / `EXECUTING` / `SUCCEEDED` / `FAILED` / `CANCELLED` / `TIMED_OUT` / `UNKNOWN` | The attempt to carry the Action out |
+
+The execution layer does **not** consume the four-valued engine vocabulary. It
+consumes a derived, three-valued **AuthorizationDisposition**
+(`ALLOW` / `ESCALATE` / `DENY`):
+
+```
+ALLOW    -> ALLOW      (execute automatically; no Approval)
+WARN     -> ALLOW      (execute automatically; warnings/reason codes/evidence
+                        stay attached to the immutable Decision and audit trail)
+ESCALATE -> ESCALATE   (execute only with a matching, APPROVED, unexpired Approval)
+BLOCK    -> DENY        (never authorized to execute)
+```
+
+`REQUIRE_APPROVAL` is not used anywhere (removed in Phase 0 migration 003).
+
+## 3. State definitions
+
+- **PENDING** — the record exists; authorization/pre-execution validation not
+  complete. No external side effect may occur. Only `created_at` is set among
+  lifecycle timestamps.
+- **AUTHORIZED** — Voscus confirmed the Action may execute (see §7). Sets
+  `authorized_at`. Does not mean the external operation has started.
+- **EXECUTING** — the trusted executor has begun the external operation. Sets
+  `started_at`.
+- **SUCCEEDED** — the executor positively confirmed success. Sets `completed_at`
+  + a safe `result_summary`/`result_reference`. Never inferred from lack of
+  error, submission alone, a timeout, or a lost response.
+- **FAILED** — the executor positively confirmed failure. Sets `completed_at` +
+  `failure_code`/`failure_summary` (no secrets, no raw connector dumps).
+- **CANCELLED** — intentionally stopped before success/failure. Sets
+  `completed_at`, `cancelled_at`, and `cancellation_reason`. Never resumed — a
+  retry is a new Execution.
+- **TIMED_OUT** — exceeded its deadline without a conclusive result. Sets
+  `timed_out_at`. A timeout does not prove failure. Reconcilable.
+- **UNKNOWN** — Voscus cannot determine the external outcome. Sets `unknown_at`.
+  Never treated as success. Reconcilable.
+
+Terminal: `SUCCEEDED`, `FAILED`, `CANCELLED`. Reconciliation (unresolved,
+resolvable): `TIMED_OUT`, `UNKNOWN`.
+
+## 4. Transition diagram
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+
+    PENDING --> AUTHORIZED
+    PENDING --> FAILED
+    PENDING --> CANCELLED
+
+    AUTHORIZED --> EXECUTING
+    AUTHORIZED --> FAILED
+    AUTHORIZED --> CANCELLED
+
+    EXECUTING --> SUCCEEDED
+    EXECUTING --> FAILED
+    EXECUTING --> CANCELLED
+    EXECUTING --> TIMED_OUT
+    EXECUTING --> UNKNOWN
+
+    TIMED_OUT --> SUCCEEDED
+    TIMED_OUT --> FAILED
+    TIMED_OUT --> UNKNOWN
+
+    UNKNOWN --> SUCCEEDED
+    UNKNOWN --> FAILED
+
+    SUCCEEDED --> [*]
+    FAILED --> [*]
+    CANCELLED --> [*]
+```
+
+## 5. Transition table & the one-operation-per-edge rule
+
+**Sole ownership:** `ExecutionService` is the only component that changes
+`executions.status`. Every valid transition has exactly one authoritative public
+operation. No controller, connector, SDK, guarded executor, or `domain_store`
+helper writes the status directly.
+
+| From | To | Service operation |
+|---|---|---|
+| — | PENDING | `create_execution` |
+| PENDING | AUTHORIZED | `authorize_execution` |
+| PENDING | FAILED | `fail_execution` |
+| PENDING | CANCELLED | `cancel_execution` |
+| AUTHORIZED | EXECUTING | `start_execution` |
+| AUTHORIZED | CANCELLED | `cancel_execution` (or `start_execution` on expired approval) |
+| AUTHORIZED | FAILED | `fail_execution` |
+| EXECUTING | SUCCEEDED | `complete_execution` |
+| EXECUTING | FAILED | `fail_execution` |
+| EXECUTING | CANCELLED | `confirm_execution_cancelled` (requires executor confirmation) |
+| EXECUTING | TIMED_OUT | `mark_execution_timed_out` |
+| EXECUTING | UNKNOWN | `mark_execution_unknown` |
+| TIMED_OUT | SUCCEEDED/FAILED/UNKNOWN | `reconcile_execution` |
+| UNKNOWN | SUCCEEDED/FAILED | `reconcile_execution` |
+| — | new PENDING retry | `create_retry` |
+
+## 6. Forbidden transitions
+
+Everything not in §5 is rejected with `ExecutionTransitionError`. Notable:
+
+- **No `AUTHORIZED -> TIMED_OUT`** — timeout uncertainty exists only after
+  execution begins.
+- **No `EXECUTING -> CANCELLED` by local request alone** — `cancel_execution`
+  refuses an EXECUTING record; a dispatched operation can be cancelled only via
+  `confirm_execution_cancelled(confirmed_by_executor=True)`, or moved to
+  `UNKNOWN`. Without positive confirmation the external effect cannot be ruled
+  out.
+- **No transition out of a terminal state** — `SUCCEEDED`/`FAILED`/`CANCELLED`
+  are final.
+- **No self-transition** — `UNKNOWN` staying `UNKNOWN` on an unresolved
+  reconciliation is a status-preserving update, not a matrix transition (§10).
+
+## 7. Authorization rules (PENDING -> AUTHORIZED)
+
+All must hold or authorization fails:
+
+1. The referenced Action and Decision exist.
+2. `Decision.action_id == Execution.action_id`.
+3. Where set, `project_id`/`session_id`/`run_id` agree between the Execution and
+   its Decision (reject cross-project/session/run).
+4. By disposition:
+   - **DENY** — never authorized (`execution_not_authorized`).
+   - **ALLOW** — authorized without an Approval; the Execution must **not** carry
+     an `approval_id`.
+   - **ESCALATE** — authorized only with an Approval that is `APPROVED`, not
+     expired, and references the same action + decision. Missing/pending/rejected
+     /cancelled Approval → `approval_required`; expired → `approval_expired`.
+
+Once authorized, the referenced Action, Decision, Approval, policy version, and
+engine version are the immutable authorization basis — a changed Action requires
+a new Action, Decision, Approval (where required), and Execution.
+
+### Dispatch expiration re-check (AUTHORIZED -> EXECUTING)
+
+An approved Approval is immutable after response, so only its **expiration** is
+re-checked immediately before dispatch. If it expired after authorization,
+`start_execution` transitions the Execution to **CANCELLED** with reason
+`approval_expired_before_dispatch` instead of starting it.
+
+## 8. Retry rules
+
+`create_retry` creates a **new PENDING Execution** only from `FAILED` or
+`CANCELLED` (refuses `SUCCEEDED`/`TIMED_OUT`/`UNKNOWN` — reconcile uncertain
+outcomes first). It sets `retry_of_execution_id` and increments
+`attempt_number`. For an **ESCALATE** disposition, the existing Decision and
+Approval may be reused only while the Approval remains `APPROVED` and unexpired;
+otherwise it fails with `reauthorization_required`. `create_retry` never creates
+Decisions or Approvals and never adds another Approval to the original Decision —
+on `reauthorization_required` the caller re-routes the Action through normal
+policy evaluation to produce a new Decision (and, if it escalates, a new Approval
+bound to that new Decision) before creating a fresh Execution. This task does not
+introduce multiple Approvals per Decision.
+
+## 9. Timeout & unknown semantics
+
+`TIMED_OUT` and `UNKNOWN` are unresolved, not failures, and never success. A
+timed-out operation may still have completed, failed, remained in progress, or
+never started; an unknown outcome means Voscus cannot currently determine it.
+Both may be resolved only via reconciliation.
+
+## 10. Reconciliation
+
+`reconcile_execution` inspects a `TIMED_OUT`/`UNKNOWN` Execution against a
+trusted connector result lookup and records the observed outcome. It **never
+resends the Action** — it checks result state only. Outcomes:
+
+- confirmed success/failure → `SUCCEEDED`/`FAILED`;
+- `TIMED_OUT` still indeterminate → `UNKNOWN`;
+- already `UNKNOWN` and still unresolved → status left unchanged, and an
+  `execution_reconciliation_attempted` audit event is appended.
+
+Every attempt (resolved or not) updates `last_reconciliation_attempt_at`, so
+repeated attempts do not lose history.
+
+## 11. Idempotency
+
+Uniqueness scope is `(project_id, idempotency_key)`, enforced by a composite
+partial-unique index (`COALESCE(project_id, '')` so project-less executions
+still dedupe; NULL keys are unindexed and opt out). The server computes a
+**request fingerprint** — SHA-256 over a canonical, sorted, compact JSON of an
+operation discriminator plus the semantic request fields (`action_id`,
+`decision_id`, `approval_id`, `project_id`, `session_id`, `run_id`,
+`executor_type`, `executor_id`; retry fingerprints also include
+`retry_of_execution_id`). The fingerprint is **never a caller input** — it is not
+a parameter of any typed service method, and an untyped create-request boundary
+rejects a supplied `request_fingerprint` as an unsupported field
+(`reject_server_owned_execution_fields`).
+
+Creation inserts, then on a unique-constraint `IntegrityError` looks up
+`(project_id, idempotency_key)`: **only if a matching row exists** is it an
+idempotency collision — equal fingerprint returns the existing Execution
+(replay); a different fingerprint raises `idempotency_conflict`. An
+`IntegrityError` with no matching key row is unrelated (FK/CHECK/PK/other) and is
+re-raised unchanged, never masked as an idempotency response.
+
+## 12. Concurrency
+
+Every transition is a compare-and-swap: `UPDATE executions SET status = ?, ...
+WHERE execution_id = ? AND status = ?` (the expected current status). A losing
+racer matches zero rows; the service then reloads to distinguish a **missing**
+execution (`execution_not_found`) from a **stale/concurrent** one
+(`invalid_execution_transition`). No process-local locks are used — this is the
+same conditional-UPDATE pattern Phase 0 established for approval resolution.
+
+## 13. Audit events
+
+New `audit_log.event_type` values (migration 009): `execution_recorded`,
+`execution_transitioned`, `execution_transition_rejected`,
+`execution_reconciliation_attempted`. Accepted transitions update the row and
+append their audit event **atomically** in one transaction. Every rejected
+transition attempt against an existing execution — a static-matrix violation
+(before any DB update), an authorization failure, or a stale compare-and-swap —
+appends an `execution_transition_rejected` event in a transaction **committed
+before** the public exception is raised, so the rejection is never rolled back.
+(A transition against a missing execution raises `execution_not_found` with no
+audit — there is no execution to reference.)
+
+Audit metadata carries `execution_id`, `previous_status`, `new_status`,
+`request_id`, `attempt_number`, `actor`, and `reason_code`; the `action_id`,
+`decision_id`, and `escalation_id` (= approval id) audit columns are populated
+from the execution, linking to the Decision (which carries policy/engine
+versions). No secrets or raw connector payloads are stored. Execution linkage
+rides in `metadata_json` (already covered by the audit hash chain), so no new
+hashed column is introduced and the hash protocol is unchanged.
+
+## 14. API error codes
+
+Each service error carries a stable `code` for the future HTTP API / SDK:
+
+| Error | Code |
+|---|---|
+| `ExecutionTransitionError` | `invalid_execution_transition` |
+| `ExecutionNotFoundError` | `execution_not_found` |
+| `ExecutionNotAuthorizedError` | `execution_not_authorized` |
+| `ApprovalRequiredError` | `approval_required` |
+| `ApprovalExpiredError` | `approval_expired` |
+| `ReauthorizationRequiredError` | `reauthorization_required` |
+| `IdempotencyConflictError` | `idempotency_conflict` |
+
+Future API mapping (the service backs these; the routes/SDK are separate tasks):
+`POST /actions/{action_id}/executions` → `create_execution`;
+`PATCH /executions/{execution_id}` → the appropriate transition op;
+`GET /executions/{execution_id}` → `get_execution`;
+SDK `report_execution_started`/`report_execution_result` → `start_execution` /
+`complete_execution`/`fail_execution`.
+
+## 15. Request IDs
+
+Every execution carries a `request_id` (traceability only, never an idempotency
+key), validated by a shared, Flask-independent validator
+(`voscus.domain_model.common.validate_request_id`: printable ASCII, ≤ 128 chars)
+that the future HTTP layer reuses. It is included in every audit event.
+
+## 16. Examples
+
+```text
+# ALLOW: automatic execution
+create_execution(action, decision=ALLOW)        -> PENDING
+authorize_execution()                            -> AUTHORIZED
+start_execution()                                -> EXECUTING
+complete_execution(result_summary="merged #42")  -> SUCCEEDED
+
+# ESCALATE: needs an approved, unexpired Approval
+create_execution(action, decision=ESCALATE, approval_id=A)  -> PENDING
+authorize_execution()   # A is APPROVED + unexpired          -> AUTHORIZED
+start_execution()                                            -> EXECUTING
+mark_execution_timed_out()                                   -> TIMED_OUT
+reconcile_execution(observed_outcome="succeeded")            -> SUCCEEDED
+
+# ESCALATE where the Approval lapses before dispatch
+authorize_execution()                        -> AUTHORIZED
+# ... Approval expires ...
+start_execution()                            -> CANCELLED (approval_expired_before_dispatch)
+
+# BLOCK: never authorized
+create_execution(action, decision=BLOCK)     -> PENDING
+authorize_execution()                        -> raises execution_not_authorized
+                                                (execution_transition_rejected audited)
+
+# Retry after a confirmed failure
+fail_execution(failure_code="connector_5xx") -> FAILED
+create_retry(request_id="...")               -> new PENDING (attempt_number=2)
+```

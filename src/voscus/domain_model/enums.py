@@ -33,6 +33,7 @@ __all__ = [
     "ExecutionScope",
     "ReversibilityDifficulty",
     "DecisionOutcome",
+    "AuthorizationDisposition",
     "ActorType",
     "ProjectStatus",
     "SessionStatus",
@@ -42,7 +43,33 @@ __all__ = [
     "TERMINAL_RUN_STATUSES",
     "TERMINAL_APPROVAL_STATUSES",
     "TERMINAL_EXECUTION_STATUSES",
+    "RECONCILABLE_EXECUTION_STATUSES",
+    "RETRYABLE_EXECUTION_STATUSES",
 ]
+
+
+class AuthorizationDisposition(str, Enum):
+    """The execution layer's three-valued authorization disposition, derived
+    deterministically from the engine's four-valued Decision outcome.
+
+    The Phase 0 deterministic engine keeps its own vocabulary
+    (ALLOW/WARN/ESCALATE/BLOCK, see DecisionOutcome) unchanged. The execution
+    state machine never consumes that vocabulary directly — it consumes only
+    this disposition, computed by voscus.domain_model.relationships.
+    authorization_disposition():
+
+        ALLOW    -> ALLOW      (execute automatically, no Approval)
+        WARN     -> ALLOW      (execute automatically; warnings/reason codes
+                               /evidence remain attached to the immutable
+                               Decision and the audit trail)
+        ESCALATE -> ESCALATE   (execute only with a matching, APPROVED,
+                               unexpired Approval)
+        BLOCK    -> DENY       (never authorized to execute)
+    """
+
+    ALLOW = "ALLOW"
+    ESCALATE = "ESCALATE"
+    DENY = "DENY"
 
 
 class ActorType(str, Enum):
@@ -115,10 +142,16 @@ TERMINAL_APPROVAL_STATUSES: frozenset[ApprovalStatus] = frozenset(
 
 
 class ExecutionStatus(str, Enum):
-    """Lifecycle status of an Execution attempt."""
+    """Lifecycle status of an Execution attempt.
+
+    See docs/execution-state-machine.md for the full transition graph,
+    per-state semantics, and the one-authoritative-operation-per-edge rule
+    enforced by voscus.db.execution_service.ExecutionService.
+    """
 
     PENDING = "pending"
-    STARTED = "started"
+    AUTHORIZED = "authorized"
+    EXECUTING = "executing"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -126,12 +159,24 @@ class ExecutionStatus(str, Enum):
     UNKNOWN = "unknown"
 
 
+# Terminal: no transition out. A retry is a NEW Execution, never a reset.
 TERMINAL_EXECUTION_STATUSES: frozenset[ExecutionStatus] = frozenset(
     {
         ExecutionStatus.SUCCEEDED,
         ExecutionStatus.FAILED,
         ExecutionStatus.CANCELLED,
-        ExecutionStatus.TIMED_OUT,
-        ExecutionStatus.UNKNOWN,
     }
+)
+
+# Unresolved outcomes that reconciliation may later resolve (never treated as
+# success). TIMED_OUT/UNKNOWN are NOT terminal and NOT retryable — an uncertain
+# outcome must be reconciled to SUCCEEDED/FAILED first.
+RECONCILABLE_EXECUTION_STATUSES: frozenset[ExecutionStatus] = frozenset(
+    {ExecutionStatus.TIMED_OUT, ExecutionStatus.UNKNOWN}
+)
+
+# Only these terminal statuses may seed a retry (a new Execution). SUCCEEDED is
+# never retried; TIMED_OUT/UNKNOWN must be reconciled first.
+RETRYABLE_EXECUTION_STATUSES: frozenset[ExecutionStatus] = frozenset(
+    {ExecutionStatus.FAILED, ExecutionStatus.CANCELLED}
 )

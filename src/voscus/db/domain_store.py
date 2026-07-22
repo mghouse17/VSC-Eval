@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from typing import Any
 
 from voscus.db.serialization import dumps_json
 from voscus.db.store import DatabaseError
@@ -38,6 +39,8 @@ __all__ = [
     "insert_session",
     "insert_run",
     "insert_execution",
+    "cas_update_execution_status",
+    "find_execution_by_idempotency_key",
     "load_project",
     "load_session",
     "load_run",
@@ -118,8 +121,26 @@ def insert_run(conn: sqlite3.Connection, run: Run) -> str:
     return d["run_id"]
 
 
+# Execution columns the service may set through a status compare-and-swap. The
+# ExecutionService is the only writer; this allowlist keeps cas_update_execution_
+# status() from ever interpolating an untrusted column name into SQL.
+_UPDATABLE_EXECUTION_COLUMNS = frozenset(
+    {
+        "status", "authorized_at", "started_at", "completed_at", "timed_out_at",
+        "unknown_at", "cancelled_at", "last_reconciliation_attempt_at",
+        "result_summary", "result_reference", "failure_code", "failure_summary",
+        "cancellation_reason", "observed_effects_json",
+    }
+)
+
+
 def insert_execution(conn: sqlite3.Connection, execution: Execution) -> str:
-    """Insert a canonical Execution. Returns execution_id. Caller owns the transaction."""
+    """Insert a canonical Execution. Returns execution_id. Caller owns the transaction.
+
+    Raises DatabaseError for a non-Execution; sqlite3.IntegrityError propagates
+    unchanged (e.g. the (project_id, idempotency_key) unique-index collision the
+    ExecutionService uses for idempotency).
+    """
     if not isinstance(execution, Execution):
         raise DatabaseError(
             f"execution must be an Execution instance, got {type(execution).__name__!r}"
@@ -129,22 +150,73 @@ def insert_execution(conn: sqlite3.Connection, execution: Execution) -> str:
         """
         INSERT INTO executions
             (execution_id, schema_version, action_id, decision_id, approval_id,
-             project_id, session_id, run_id, status, executor, started_at,
-             completed_at, result_summary, result_reference, failure_code,
-             failure_summary, observed_effects_json, idempotency_key,
-             metadata_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             project_id, session_id, run_id, status, executor_type, executor_id,
+             request_id, request_fingerprint, idempotency_key, retry_of_execution_id,
+             attempt_number, started_at, authorized_at, completed_at, timed_out_at,
+             unknown_at, cancelled_at, last_reconciliation_attempt_at, result_summary,
+             result_reference, failure_code, failure_summary, cancellation_reason,
+             observed_effects_json, metadata_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             d["execution_id"], d["schema_version"], d["action_id"], d["decision_id"],
             d["approval_id"], d["project_id"], d["session_id"], d["run_id"], d["status"],
-            d["executor"], d["started_at"], d["completed_at"], d["result_summary"],
-            d["result_reference"], d["failure_code"], d["failure_summary"],
+            d["executor_type"], d["executor_id"], d["request_id"], d["request_fingerprint"],
+            d["idempotency_key"], d["retry_of_execution_id"], d["attempt_number"],
+            d["started_at"], d["authorized_at"], d["completed_at"], d["timed_out_at"],
+            d["unknown_at"], d["cancelled_at"], d["last_reconciliation_attempt_at"],
+            d["result_summary"], d["result_reference"], d["failure_code"],
+            d["failure_summary"], d["cancellation_reason"],
             dumps_json(d["observed_effects"]) if d["observed_effects"] is not None else None,
-            d["idempotency_key"], dumps_json(d["metadata"]), d["created_at"],
+            dumps_json(d["metadata"]), d["created_at"],
         ),
     )
     return d["execution_id"]
+
+
+def cas_update_execution_status(
+    conn: sqlite3.Connection,
+    execution_id: str,
+    *,
+    expected_status: str,
+    updates: dict[str, Any],
+) -> int:
+    """Compare-and-swap an execution's status: ``UPDATE ... WHERE execution_id=?
+    AND status=?``. Returns the affected rowcount (0 if the execution is absent
+    OR its status no longer matches ``expected_status`` — the caller distinguishes
+    the two). ``updates`` must include ``status`` and any columns to set; every
+    key must be in _UPDATABLE_EXECUTION_COLUMNS. Caller owns the transaction.
+    """
+    if "status" not in updates:
+        raise DatabaseError("cas_update_execution_status requires a 'status' update")
+    unknown = sorted(set(updates) - _UPDATABLE_EXECUTION_COLUMNS)
+    if unknown:
+        raise DatabaseError(f"Non-updatable execution column(s): {', '.join(unknown)}")
+    set_clause = ", ".join(f"{col} = ?" for col in updates)
+    params = [*updates.values(), execution_id, expected_status]
+    cur = conn.execute(
+        f"UPDATE executions SET {set_clause} WHERE execution_id = ? AND status = ?",
+        params,
+    )
+    return cur.rowcount
+
+
+def find_execution_by_idempotency_key(
+    conn: sqlite3.Connection, project_id: str | None, idempotency_key: str
+) -> Execution | None:
+    """Return the Execution for (project_id, idempotency_key), or None.
+
+    Mirrors the composite partial-unique index. ``project_id IS ?`` matches the
+    NULL-project case correctly (SQLite ``= NULL`` never matches).
+    """
+    row = conn.execute(
+        "SELECT * FROM executions WHERE project_id IS ? AND idempotency_key = ?",
+        (project_id, idempotency_key),
+    ).fetchone()
+    if row is None:
+        return None
+    return _execution_from_row(dict(row))
 
 
 def link_action_hierarchy(
@@ -250,25 +322,29 @@ def load_execution(conn: sqlite3.Connection, execution_id: str) -> Execution | N
     ).fetchone()
     if row is None:
         return None
-    d = dict(row)
+    return _execution_from_row(dict(row))
+
+
+def _execution_from_row(d: dict[str, Any]) -> Execution:
+    """Reconstruct an Execution from a raw executions row dict (trusted DB read)."""
     observed_effects_json = d["observed_effects_json"]
-    return Execution.from_dict(
-        {
-            "execution_id": d["execution_id"], "schema_version": d["schema_version"],
-            "action_id": d["action_id"], "decision_id": d["decision_id"],
-            "approval_id": d["approval_id"], "project_id": d["project_id"],
-            "session_id": d["session_id"], "run_id": d["run_id"], "status": d["status"],
-            "executor": d["executor"], "started_at": d["started_at"],
-            "completed_at": d["completed_at"], "result_summary": d["result_summary"],
-            "result_reference": d["result_reference"], "failure_code": d["failure_code"],
-            "failure_summary": d["failure_summary"],
-            "observed_effects": (
-                json.loads(observed_effects_json) if observed_effects_json is not None else None
-            ),
-            "idempotency_key": d["idempotency_key"], "metadata": json.loads(d["metadata_json"]),
-            "created_at": d["created_at"],
-        }
+    payload = {
+        key: d[key]
+        for key in (
+            "execution_id", "schema_version", "action_id", "decision_id", "approval_id",
+            "project_id", "session_id", "run_id", "status", "executor_type", "executor_id",
+            "request_id", "request_fingerprint", "idempotency_key", "retry_of_execution_id",
+            "attempt_number", "started_at", "authorized_at", "completed_at", "timed_out_at",
+            "unknown_at", "cancelled_at", "last_reconciliation_attempt_at", "result_summary",
+            "result_reference", "failure_code", "failure_summary", "cancellation_reason",
+            "created_at",
+        )
+    }
+    payload["observed_effects"] = (
+        json.loads(observed_effects_json) if observed_effects_json is not None else None
     )
+    payload["metadata"] = json.loads(d["metadata_json"])
+    return Execution.from_dict(payload)
 
 
 def load_decision(conn: sqlite3.Connection, decision_id: str) -> Decision | None:

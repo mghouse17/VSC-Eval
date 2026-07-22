@@ -8,6 +8,29 @@ sqlite3.Error), which map to exit code 1.
 
 from __future__ import annotations
 
+# Re-export the canonical ExecutionTransitionError (defined once in the domain
+# layer) so db-layer callers can import it alongside the execution-service errors
+# below without a second, drifting definition.
+from voscus.domain_model.common import ExecutionTransitionError
+
+__all__ = [
+    "ApprovalError",
+    "ApprovalNotFoundError",
+    "ApprovalAlreadyResolvedError",
+    "ApprovalValidationError",
+    "DatabaseConfigurationError",
+    "ApprovalDatabaseConfigurationError",
+    "AuditValidationError",
+    "ExecutionTransitionError",
+    "ExecutionServiceError",
+    "ExecutionNotFoundError",
+    "ExecutionNotAuthorizedError",
+    "ApprovalRequiredError",
+    "ApprovalExpiredError",
+    "ReauthorizationRequiredError",
+    "IdempotencyConflictError",
+]
+
 
 class ApprovalError(Exception):
     """Base for approval-domain errors. Maps to CLI exit code 2."""
@@ -45,3 +68,62 @@ class AuditValidationError(Exception):
 
     Deliberately NOT related to ApprovalError — a different domain.
     """
+
+
+# ---------------------------------------------------------------------------
+# Execution state-machine service errors
+# ---------------------------------------------------------------------------
+#
+# Each carries a stable ``code`` (class attribute) so the future execution HTTP
+# API / SDK can map it to a machine-readable error code without re-deriving one.
+# ExecutionTransitionError (re-exported at the top of this module) is the
+# distinct "transition not permitted / stale compare-and-swap" case.
+
+
+class ExecutionServiceError(Exception):
+    """Base for execution-service domain errors. Carries a stable ``code``."""
+
+    code: str = "execution_error"
+
+
+class ExecutionNotFoundError(ExecutionServiceError):
+    """No Execution exists for the given execution_id (distinct from a stale
+    compare-and-swap, which raises ExecutionTransitionError)."""
+
+    code = "execution_not_found"
+
+
+class ExecutionNotAuthorizedError(ExecutionServiceError):
+    """Authorization (PENDING -> AUTHORIZED) failed: the Decision disposition is
+    DENY, an ALLOW execution carried an Approval, or a relationship/reference
+    check failed."""
+
+    code = "execution_not_authorized"
+
+
+class ApprovalRequiredError(ExecutionServiceError):
+    """An ESCALATE execution has no APPROVED Approval available."""
+
+    code = "approval_required"
+
+
+class ApprovalExpiredError(ExecutionServiceError):
+    """The Approval authorizing an ESCALATE execution has expired."""
+
+    code = "approval_expired"
+
+
+class ReauthorizationRequiredError(ExecutionServiceError):
+    """A retry of an escalated execution cannot reuse the original authorization
+    chain (its Approval expired or became invalid). The caller must obtain a new
+    Decision and, where required, a new Approval before creating another
+    Execution."""
+
+    code = "reauthorization_required"
+
+
+class IdempotencyConflictError(ExecutionServiceError):
+    """The (project_id, idempotency_key) already maps to an execution created
+    from a materially different request (different request fingerprint)."""
+
+    code = "idempotency_conflict"

@@ -25,15 +25,19 @@ from voscus.domain_model.common import (
     SUPPORTED_SCHEMA_VERSIONS,
     DomainModelError,
     ExecutionAuthorizationError,
+    ExecutionTransitionError,
     LifecycleError,
     RelationshipError,
+    compute_request_fingerprint,
     new_id,
+    validate_request_id,
 )
 from voscus.domain_model.decision import Decision, DecisionValidationError, risk_level_for_score
 from voscus.domain_model.enums import (
     ActionType,
     ActorType,
     ApprovalStatus,
+    AuthorizationDisposition,
     DecisionOutcome,
     ExecutionScope,
     ExecutionStatus,
@@ -41,14 +45,26 @@ from voscus.domain_model.enums import (
     ReversibilityDifficulty,
     RunStatus,
     SessionStatus,
+    RECONCILABLE_EXECUTION_STATUSES,
+    RETRYABLE_EXECUTION_STATUSES,
     TERMINAL_APPROVAL_STATUSES,
     TERMINAL_EXECUTION_STATUSES,
     TERMINAL_RUN_STATUSES,
 )
-from voscus.domain_model.execution import Execution, ExecutionValidationError
+from voscus.domain_model.execution import (
+    Execution,
+    ExecutionValidationError,
+    reject_server_owned_execution_fields,
+)
+from voscus.domain_model.execution_transitions import (
+    ALLOWED_EXECUTION_TRANSITIONS,
+    is_allowed_transition,
+    validate_transition,
+)
 from voscus.domain_model.project import Project, ProjectValidationError
 from voscus.domain_model.relationships import (
-    authorize_execution,
+    assert_execution_authorized,
+    authorization_disposition,
     validate_action_in_run,
     validate_approval_matches_decision,
     validate_decision_matches_action,
@@ -65,11 +81,15 @@ __all__ = [
     "RelationshipError",
     "LifecycleError",
     "ExecutionAuthorizationError",
+    "ExecutionTransitionError",
     "new_id",
+    "validate_request_id",
+    "compute_request_fingerprint",
     # enums
     "ActionType",
     "ActorType",
     "ApprovalStatus",
+    "AuthorizationDisposition",
     "DecisionOutcome",
     "ExecutionScope",
     "ExecutionStatus",
@@ -77,9 +97,15 @@ __all__ = [
     "ReversibilityDifficulty",
     "RunStatus",
     "SessionStatus",
+    "RECONCILABLE_EXECUTION_STATUSES",
+    "RETRYABLE_EXECUTION_STATUSES",
     "TERMINAL_APPROVAL_STATUSES",
     "TERMINAL_EXECUTION_STATUSES",
     "TERMINAL_RUN_STATUSES",
+    # execution transition matrix
+    "ALLOWED_EXECUTION_TRANSITIONS",
+    "is_allowed_transition",
+    "validate_transition",
     # objects
     "Project",
     "ProjectValidationError",
@@ -98,11 +124,13 @@ __all__ = [
     "ApprovalRecordValidationError",
     "Execution",
     "ExecutionValidationError",
+    "reject_server_owned_execution_fields",
     # relationships / authorization chain
     "validate_session_in_project",
     "validate_run_in_session",
     "validate_action_in_run",
     "validate_decision_matches_action",
     "validate_approval_matches_decision",
-    "authorize_execution",
+    "authorization_disposition",
+    "assert_execution_authorized",
 ]

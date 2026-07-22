@@ -11,7 +11,9 @@ the existing, already-audited style is preferred over a novel approach.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -54,6 +56,18 @@ class LifecycleError(DomainModelError):
 class ExecutionAuthorizationError(DomainModelError):
     """Raised when an Execution is not authorized by its Decision/Approval
     chain (see docs/domain-model.md "Authorization Chain")."""
+
+
+class ExecutionTransitionError(DomainModelError):
+    """Raised when an execution status transition is not permitted by the
+    canonical transition matrix (voscus.domain_model.execution_transitions).
+
+    Defined here ONCE and re-exported (voscus.db.errors, voscus.domain_model)
+    so there is a single authoritative class — never a duplicate per layer.
+    The service layer also raises this for a stale compare-and-swap (the
+    expected current status no longer holds); ExecutionNotFoundError, defined
+    in voscus.db.errors, is the distinct "no such execution" case.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -242,3 +256,81 @@ def coerce_enum(
             pass
     allowed = ", ".join(sorted(m.value for m in enum_cls))
     raise error_type(f"{name} must be one of: {allowed} (got {value!r})")
+
+
+# ---------------------------------------------------------------------------
+# Request identifiers (shared, Flask-independent)
+# ---------------------------------------------------------------------------
+
+# Same rules already enforced by voscus.routes.support (printable ASCII, bounded
+# length). Defined here — Flask-independent — so the execution service validates
+# request IDs now, and the future HTTP layer can delegate to this one validator
+# rather than keeping a second, drifting copy.
+REQUEST_ID_MAX_LEN: int = 128
+_REQUEST_ID_RE = re.compile(r"^[\x20-\x7E]+$")
+
+
+def validate_request_id(
+    value: Any, error_type: type[DomainModelError] = DomainModelError, *, name: str = "request_id"
+) -> str:
+    """Return a valid request id (printable ASCII, non-empty, <= 128 chars) or raise.
+
+    A request id is for traceability only — never used as an idempotency key.
+    """
+    if not isinstance(value, str) or not value:
+        raise error_type(f"{name} must be a non-empty string")
+    if len(value) > REQUEST_ID_MAX_LEN:
+        raise error_type(f"{name} must not exceed {REQUEST_ID_MAX_LEN} characters")
+    if _REQUEST_ID_RE.match(value) is None:
+        raise error_type(f"{name} must contain only printable ASCII characters")
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Execution request fingerprint (frozen algorithm, server-computed only)
+# ---------------------------------------------------------------------------
+
+# Discriminators keep otherwise-identical field sets from colliding across
+# operation kinds. Frozen: changing these strings changes every fingerprint.
+FINGERPRINT_OP_CREATE: str = "create_execution"
+FINGERPRINT_OP_RETRY: str = "create_retry"
+
+
+def compute_request_fingerprint(  # pylint: disable=too-many-arguments
+    *,
+    operation: str,
+    action_id: str,
+    decision_id: str,
+    approval_id: str | None,
+    project_id: str | None,
+    session_id: str | None,
+    run_id: str | None,
+    executor_type: str,
+    executor_id: str,
+    retry_of_execution_id: str | None = None,
+) -> str:
+    """SHA-256 hexdigest over a canonical, sorted, compact JSON of an operation
+    discriminator plus the semantic execution-request fields.
+
+    FROZEN algorithm — the server computes this exclusively; it is never a
+    public method input. Retry fingerprints include retry_of_execution_id so
+    that retries of different parent Executions cannot be mistaken for
+    equivalent requests. Deliberately EXCLUDES request_id, idempotency_key,
+    timestamps, and free-form metadata — those are not part of what makes two
+    execution requests semantically "the same".
+    """
+    payload: dict[str, Any] = {
+        "operation": operation,
+        "action_id": action_id,
+        "decision_id": decision_id,
+        "approval_id": approval_id,
+        "project_id": project_id,
+        "session_id": session_id,
+        "run_id": run_id,
+        "executor_type": executor_type,
+        "executor_id": executor_id,
+    }
+    if retry_of_execution_id is not None:
+        payload["retry_of_execution_id"] = retry_of_execution_id
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

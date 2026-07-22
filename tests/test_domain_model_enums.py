@@ -54,8 +54,25 @@ def test_approval_status_vocabulary_extends_phase0_escalations_status():
 
 def test_execution_status_vocabulary():
     assert {m.value for m in dm_enums.ExecutionStatus} == {
-        "pending", "started", "succeeded", "failed", "cancelled", "timed_out", "unknown",
+        "pending", "authorized", "executing", "succeeded", "failed",
+        "cancelled", "timed_out", "unknown",
     }
+
+
+def test_execution_terminal_reconcilable_retryable_sets():
+    S = dm_enums.ExecutionStatus
+    assert dm_enums.TERMINAL_EXECUTION_STATUSES == {S.SUCCEEDED, S.FAILED, S.CANCELLED}
+    assert dm_enums.RECONCILABLE_EXECUTION_STATUSES == {S.TIMED_OUT, S.UNKNOWN}
+    assert dm_enums.RETRYABLE_EXECUTION_STATUSES == {S.FAILED, S.CANCELLED}
+    # Terminal, reconcilable, and retryable are the guarantees the state machine
+    # depends on: TIMED_OUT/UNKNOWN are NOT terminal (reconcile first) and NOT
+    # retryable; SUCCEEDED is never retryable.
+    assert not (dm_enums.TERMINAL_EXECUTION_STATUSES & dm_enums.RECONCILABLE_EXECUTION_STATUSES)
+    assert S.SUCCEEDED not in dm_enums.RETRYABLE_EXECUTION_STATUSES
+
+
+def test_authorization_disposition_vocabulary():
+    assert {m.value for m in dm_enums.AuthorizationDisposition} == {"ALLOW", "ESCALATE", "DENY"}
 
 
 def test_decision_outcome_vocabulary_is_four_valued_not_the_brief_suggested_three():

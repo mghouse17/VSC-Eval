@@ -117,42 +117,54 @@ def test_approval_double_resolve_is_a_database_layer_invariant():
     assert approved.status.value != rejected.status.value
 
 
-# --- 15.5 Execution: pending -> started -> {succeeded, failed, cancelled, timed_out, unknown}
+# --- 15.5 Execution: PENDING -> AUTHORIZED -> EXECUTING -> terminal, with
+#         TIMED_OUT/UNKNOWN reconciliation. See docs/execution-state-machine.md.
+# The Execution dataclass validates a single record's shape; the allowed
+# transitions themselves are covered by test_execution_transitions.py, and the
+# service that enforces them by test_execution_service.py.
+
+_T = "2026-07-22T13:00:00+00:00"
 
 
-@pytest.mark.parametrize("terminal_status", ["succeeded", "cancelled", "timed_out", "unknown"])
-def test_execution_terminal_transition_permitted(terminal_status):
-    e = make_execution(status=terminal_status, completed_at="2026-07-22T13:00:00+00:00")
+@pytest.mark.parametrize("terminal_status", ["succeeded", "failed", "cancelled"])
+def test_execution_terminal_states_require_completed_at(terminal_status):
+    extra = {"completed_at": _T}
+    if terminal_status == "failed":
+        extra["failure_code"] = "connector_error"
+    if terminal_status == "cancelled":
+        extra.update(cancelled_at=_T, cancellation_reason="stopped")
+    e = make_execution(status=terminal_status, **extra)
     assert e.status.value == terminal_status
-
-
-def test_execution_failed_transition_requires_failure_info():
-    e = make_execution(status="failed", completed_at="2026-07-22T13:00:00+00:00", failure_code="connector_error")
-    assert e.status.value == "failed"
-
-
-def test_execution_started_with_completed_at_forbidden():
     with pytest.raises(ExecutionValidationError):
-        make_execution(status="started", completed_at="2026-07-22T13:00:00+00:00")
+        make_execution(status=terminal_status, **{**extra, "completed_at": None})
 
 
-def test_execution_terminal_without_completed_at_forbidden():
+def test_execution_reconciliation_states_are_not_terminal():
+    # TIMED_OUT/UNKNOWN carry their own timestamps and must NOT carry completed_at.
+    to = make_execution(status="timed_out", timed_out_at=_T)
+    un = make_execution(status="unknown", unknown_at=_T)
+    assert to.completed_at is None and un.completed_at is None
     with pytest.raises(ExecutionValidationError):
-        make_execution(status="succeeded", completed_at=None)
+        make_execution(status="timed_out", timed_out_at=_T, completed_at=_T)
+
+
+def test_execution_executing_forbids_completed_at():
+    with pytest.raises(ExecutionValidationError):
+        make_execution(status="executing", started_at=_T, completed_at=_T)
 
 
 def test_execution_reattempt_creates_a_new_execution_record():
-    """'Reattempting execution should create a new Execution record rather
-    than overwrite the previous attempt' — modeled as two independent,
-    immutable Execution instances sharing the same action_id/decision_id."""
-    first = make_execution(status="failed", completed_at="2026-07-22T13:00:00+00:00", failure_code="timeout")
+    """A retry is a NEW Execution record, never a reset of the previous one."""
+    first = make_execution(status="failed", completed_at=_T, failure_code="timeout")
     retry = make_execution(
         action_id=first.action_id, decision_id=first.decision_id,
-        status="succeeded", completed_at="2026-07-22T13:05:00+00:00",
+        retry_of_execution_id=first.execution_id, attempt_number=2,
     )
     assert retry.execution_id != first.execution_id
-    assert retry.action_id == first.action_id
-    assert retry.decision_id == first.decision_id
+    assert retry.retry_of_execution_id == first.execution_id
+    assert retry.attempt_number == 2
+    # The original record is untouched (frozen dataclass).
+    assert first.status.value == "failed"
 
 
 # --- 15.6 Decision: immutable, no lifecycle ----------------------------------

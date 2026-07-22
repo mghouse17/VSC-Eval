@@ -1,0 +1,526 @@
+"""ExecutionService tests: lifecycle, authorization, idempotency, concurrency,
+reconciliation, retry, and audit.
+
+Runs against a real (in-memory) SQLite database seeded through the Phase 0
+evaluation path so decisions/approvals are genuine rows.
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from tests.factories import make_action, make_policy_set
+from voscus.db import domain_store as ds
+from voscus.db.errors import (
+    ApprovalExpiredError,
+    ApprovalRequiredError,
+    ExecutionNotAuthorizedError,
+    ExecutionNotFoundError,
+    ExecutionTransitionError,
+    IdempotencyConflictError,
+    ReauthorizationRequiredError,
+)
+from voscus.db.execution_service import ExecutionService
+from voscus.db.service import DatabaseService
+from voscus.db.store import connect_db, initialize_db
+from voscus.engine.orchestrator import evaluate_action
+from voscus.engine.policy_engine import PolicyRule
+
+NOW = datetime(2026, 7, 22, 12, 0, tzinfo=UTC)
+_PERM = "permission_grant"
+
+
+@dataclass
+class Env:
+    conn: object
+    db: DatabaseService
+    ex: ExecutionService
+
+    def _persist(self, action, policy_set):
+        result = evaluate_action(action=action, policy_set=policy_set)
+        return self.db.persist_evaluation(action=action, evaluation=result, request_id="seed")
+
+    def seed_allow(self):
+        action = make_action(id=uuid.uuid4())
+        aid, did, esc = self._persist(action, make_policy_set())
+        assert esc is None
+        return aid, did
+
+    def seed_block(self):
+        rule = PolicyRule(id="blk", conditions={"action_type": "code_write"}, reason="x", description=None)
+        action = make_action(id=uuid.uuid4())
+        aid, did, _ = self._persist(action, make_policy_set(hard_blocks=(rule,)))
+        return aid, did
+
+    def seed_escalate(self, *, approve=False):
+        rule = PolicyRule(id="esc", conditions={"action_type": _PERM}, reason="x", description=None)
+        action = make_action(id=uuid.uuid4(), action_type=_PERM)
+        aid, did, esc = self._persist(action, make_policy_set(require_approval=(rule,)))
+        assert esc is not None
+        if approve:
+            self.db.resolve_approval(approval_id=esc, outcome="approved", reason="ok", reviewed_by="alice")
+        return aid, did, esc
+
+    def set_expiry(self, escalation_id, when):
+        # Also pin created_at (the Approval's requested_at) to before `when` so the
+        # reconstructed Approval stays valid regardless of the DB wall clock — the
+        # escalation's CURRENT_TIMESTAMP created_at would otherwise sometimes be
+        # after a past `when`, tripping the requested_at <= expires_at invariant.
+        with self.conn:
+            self.conn.execute(
+                "UPDATE escalations SET expires_at = ?, created_at = ? WHERE escalation_id = ?",
+                (when.isoformat(), (when - timedelta(hours=1)).isoformat(), escalation_id),
+            )
+
+    def audit_count(self, event_type):
+        return self.conn.execute(
+            "SELECT COUNT(*) c FROM audit_log WHERE event_type = ?", (event_type,)
+        ).fetchone()["c"]
+
+
+@pytest.fixture
+def env():
+    conn = connect_db(":memory:")
+    initialize_db(conn)
+    yield Env(conn=conn, db=DatabaseService(conn), ex=ExecutionService(conn))
+    conn.close()
+
+
+def _create_allow(env, **kw):
+    aid, did = env.seed_allow()
+    return env.ex.create_execution(
+        action_id=aid, decision_id=did, executor_type="connector", executor_id="gh1",
+        request_id="r-create", **kw,
+    )
+
+
+# --- Happy-path lifecycle (one named op per edge) ---------------------------
+
+
+def test_full_allow_lifecycle(env):
+    e = _create_allow(env)
+    assert e.status.value == "pending"
+    e = env.ex.authorize_execution(e.execution_id, now=NOW)
+    assert e.status.value == "authorized" and e.authorized_at is not None
+    e = env.ex.start_execution(e.execution_id, now=NOW)
+    assert e.status.value == "executing" and e.started_at is not None
+    e = env.ex.complete_execution(e.execution_id, result_summary="done", now=NOW)
+    assert e.status.value == "succeeded" and e.completed_at is not None
+
+
+@pytest.mark.parametrize("from_status", ["pending", "authorized", "executing"])
+def test_fail_execution_from_each_pre_terminal(env, from_status):
+    e = _create_allow(env)
+    if from_status in ("authorized", "executing"):
+        e = env.ex.authorize_execution(e.execution_id, now=NOW)
+    if from_status == "executing":
+        e = env.ex.start_execution(e.execution_id, now=NOW)
+    e = env.ex.fail_execution(e.execution_id, failure_code="boom", now=NOW)
+    assert e.status.value == "failed" and e.failure_code == "boom"
+
+
+@pytest.mark.parametrize("from_status", ["pending", "authorized"])
+def test_cancel_execution_pre_dispatch(env, from_status):
+    e = _create_allow(env)
+    if from_status == "authorized":
+        e = env.ex.authorize_execution(e.execution_id, now=NOW)
+    e = env.ex.cancel_execution(e.execution_id, reason="user aborted", now=NOW)
+    assert e.status.value == "cancelled"
+    assert e.cancelled_at is not None and e.completed_at is not None
+    assert e.cancellation_reason == "user aborted"
+
+
+def test_cancel_execution_refuses_executing(env):
+    e = _create_allow(env)
+    e = env.ex.authorize_execution(e.execution_id, now=NOW)
+    e = env.ex.start_execution(e.execution_id, now=NOW)
+    with pytest.raises(ExecutionTransitionError):
+        env.ex.cancel_execution(e.execution_id, reason="nope", now=NOW)
+    # unchanged
+    assert env.ex.get_execution(e.execution_id).status.value == "executing"
+    assert env.audit_count("execution_transition_rejected") == 1
+
+
+def test_confirm_execution_cancelled_requires_confirmation(env):
+    e = _create_allow(env)
+    e = env.ex.authorize_execution(e.execution_id, now=NOW)
+    e = env.ex.start_execution(e.execution_id, now=NOW)
+    with pytest.raises(ExecutionTransitionError):
+        env.ex.confirm_execution_cancelled(
+            e.execution_id, reason="stop", confirmed_by_executor=False, now=NOW
+        )
+    assert env.ex.get_execution(e.execution_id).status.value == "executing"
+    e = env.ex.confirm_execution_cancelled(
+        e.execution_id, reason="executor confirmed no-op", confirmed_by_executor=True, now=NOW
+    )
+    assert e.status.value == "cancelled"
+
+
+def test_timeout_and_unknown_from_executing(env):
+    e = _create_allow(env)
+    e = env.ex.authorize_execution(e.execution_id, now=NOW)
+    e = env.ex.start_execution(e.execution_id, now=NOW)
+    to = env.ex.mark_execution_timed_out(e.execution_id, now=NOW)
+    assert to.status.value == "timed_out" and to.timed_out_at is not None
+
+    e2 = _create_allow(env)
+    e2 = env.ex.authorize_execution(e2.execution_id, now=NOW)
+    e2 = env.ex.start_execution(e2.execution_id, now=NOW)
+    un = env.ex.mark_execution_unknown(e2.execution_id, now=NOW)
+    assert un.status.value == "unknown" and un.unknown_at is not None
+
+
+# --- Authorization matrix ---------------------------------------------------
+
+
+def test_allow_and_warn_authorize_without_approval(env):
+    e = _create_allow(env)
+    e = env.ex.authorize_execution(e.execution_id, now=NOW)
+    assert e.status.value == "authorized"
+
+
+def test_block_disposition_denies_and_audits_rejection(env):
+    aid, did = env.seed_block()
+    e = env.ex.create_execution(
+        action_id=aid, decision_id=did, executor_type="connector", executor_id="gh1",
+        request_id="r-b",
+    )
+    with pytest.raises(ExecutionNotAuthorizedError):
+        env.ex.authorize_execution(e.execution_id, now=NOW)
+    assert env.audit_count("execution_transition_rejected") == 1
+    assert env.ex.get_execution(e.execution_id).status.value == "pending"
+
+
+def test_escalate_requires_approval(env):
+    aid, did, esc = env.seed_escalate(approve=False)
+    e = env.ex.create_execution(
+        action_id=aid, decision_id=did, approval_id=esc, executor_type="connector",
+        executor_id="gh1", request_id="r-e",
+    )
+    with pytest.raises(ApprovalRequiredError):
+        env.ex.authorize_execution(e.execution_id, now=NOW)
+
+
+def test_escalate_authorizes_with_approved_approval(env):
+    aid, did, esc = env.seed_escalate(approve=True)
+    e = env.ex.create_execution(
+        action_id=aid, decision_id=did, approval_id=esc, executor_type="connector",
+        executor_id="gh1", request_id="r-e",
+    )
+    e = env.ex.authorize_execution(e.execution_id, now=NOW)
+    assert e.status.value == "authorized"
+
+
+def test_rejected_approval_denies(env):
+    aid, did, esc = env.seed_escalate(approve=False)
+    env.db.resolve_approval(approval_id=esc, outcome="rejected", reason="no", reviewed_by="bob")
+    e = env.ex.create_execution(
+        action_id=aid, decision_id=did, approval_id=esc, executor_type="connector",
+        executor_id="gh1", request_id="r-e",
+    )
+    with pytest.raises(ApprovalRequiredError):
+        env.ex.authorize_execution(e.execution_id, now=NOW)
+
+
+def test_expired_approval_denies(env):
+    aid, did, esc = env.seed_escalate(approve=True)
+    env.set_expiry(esc, NOW - timedelta(minutes=1))
+    e = env.ex.create_execution(
+        action_id=aid, decision_id=did, approval_id=esc, executor_type="connector",
+        executor_id="gh1", request_id="r-e",
+    )
+    with pytest.raises(ApprovalExpiredError):
+        env.ex.authorize_execution(e.execution_id, now=NOW)
+
+
+def test_allow_execution_carrying_an_approval_is_denied(env):
+    # An ALLOW decision with a stray approval_id must not authorize.
+    aid, did = env.seed_allow()
+    _aid2, _did2, esc = env.seed_escalate(approve=True)
+    e = env.ex.create_execution(
+        action_id=aid, decision_id=did, approval_id=esc, executor_type="connector",
+        executor_id="gh1", request_id="r-a",
+    )
+    with pytest.raises(ExecutionNotAuthorizedError):
+        env.ex.authorize_execution(e.execution_id, now=NOW)
+
+
+def test_approval_for_a_different_decision_denies(env):
+    aid, did, _esc = env.seed_escalate(approve=True)
+    _aid2, _did2, esc_other = env.seed_escalate(approve=True)
+    e = env.ex.create_execution(
+        action_id=aid, decision_id=did, approval_id=esc_other, executor_type="connector",
+        executor_id="gh1", request_id="r-e",
+    )
+    with pytest.raises(ExecutionNotAuthorizedError):
+        env.ex.authorize_execution(e.execution_id, now=NOW)
+
+
+def test_cross_project_reference_denied(env):
+    from voscus.domain_model.project import Project
+
+    aid, did = env.seed_allow()
+    p1, p2 = Project(name="p1"), Project(name="p2")
+    with env.conn:
+        ds.insert_project(env.conn, p1)
+        ds.insert_project(env.conn, p2)
+        ds.link_decision_hierarchy(env.conn, did, project_id=p1.project_id, session_id=None, run_id=None)
+    e = env.ex.create_execution(
+        action_id=aid, decision_id=did, project_id=p2.project_id, executor_type="connector",
+        executor_id="gh1", request_id="r-x",
+    )
+    with pytest.raises(ExecutionNotAuthorizedError):
+        env.ex.authorize_execution(e.execution_id, now=NOW)
+
+
+# --- Dispatch expiration re-check -------------------------------------------
+
+
+def test_approval_expiring_between_authorize_and_start_cancels(env):
+    aid, did, esc = env.seed_escalate(approve=True)
+    e = env.ex.create_execution(
+        action_id=aid, decision_id=did, approval_id=esc, executor_type="connector",
+        executor_id="gh1", request_id="r-e",
+    )
+    e = env.ex.authorize_execution(e.execution_id, now=NOW)  # valid at authorization
+    env.set_expiry(esc, NOW - timedelta(minutes=1))  # expires before dispatch
+    e = env.ex.start_execution(e.execution_id, now=NOW)
+    assert e.status.value == "cancelled"
+    assert e.cancellation_reason == "approval_expired_before_dispatch"
+
+
+# --- Idempotency ------------------------------------------------------------
+
+
+def test_same_key_same_request_replays(env):
+    aid, did = env.seed_allow()
+    kw = dict(action_id=aid, decision_id=did, executor_type="connector", executor_id="gh1",
+              idempotency_key="K", project_id=None)
+    e1 = env.ex.create_execution(request_id="r1", **kw)
+    e2 = env.ex.create_execution(request_id="r2", **kw)
+    assert e1.execution_id == e2.execution_id
+    # Exactly one row and one creation audit event (executor integration is out
+    # of scope, so we assert one record + one audit, not one external side effect).
+    assert env.conn.execute("SELECT COUNT(*) c FROM executions").fetchone()["c"] == 1
+    assert env.audit_count("execution_recorded") == 1
+
+
+def test_same_key_different_request_conflicts(env):
+    aid, did = env.seed_allow()
+    env.ex.create_execution(action_id=aid, decision_id=did, executor_type="connector",
+                            executor_id="gh1", request_id="r1", idempotency_key="K")
+    with pytest.raises(IdempotencyConflictError):
+        env.ex.create_execution(action_id=aid, decision_id=did, executor_type="connector",
+                                executor_id="DIFFERENT", request_id="r2", idempotency_key="K")
+
+
+def test_unrelated_integrity_error_is_not_masked_as_idempotency(env):
+    # A bad decision_id (FK violation) with an idempotency_key must surface the
+    # real IntegrityError, not a masked idempotency response.
+    import sqlite3
+
+    aid, _did = env.seed_allow()
+    with pytest.raises(sqlite3.IntegrityError):
+        env.ex.create_execution(
+            action_id=aid, decision_id=str(uuid.uuid4()), executor_type="connector",
+            executor_id="gh1", request_id="r", idempotency_key="K-unrelated",
+        )
+
+
+def test_request_fingerprint_is_server_computed_not_a_parameter(env):
+    aid, did = env.seed_allow()
+    with pytest.raises(TypeError):
+        env.ex.create_execution(  # type: ignore[call-arg]
+            action_id=aid, decision_id=did, executor_type="connector", executor_id="gh1",
+            request_id="r", request_fingerprint="caller-supplied",
+        )
+
+
+# --- Concurrency / CAS ------------------------------------------------------
+
+
+def test_cas_primitive_rejects_wrong_expected_status(env):
+    e = _create_allow(env)  # PENDING
+    # Wrong expectation -> 0 rows.
+    assert ds.cas_update_execution_status(
+        env.conn, e.execution_id, expected_status="authorized",
+        updates={"status": "failed"},
+    ) == 0
+    # Correct expectation -> 1 row.
+    with env.conn:
+        assert ds.cas_update_execution_status(
+            env.conn, e.execution_id, expected_status="pending",
+            updates={"status": "failed", "completed_at": NOW.isoformat(), "failure_code": "x"},
+        ) == 1
+
+
+def test_terminal_state_cannot_be_overwritten(env):
+    e = _create_allow(env)
+    e = env.ex.authorize_execution(e.execution_id, now=NOW)
+    e = env.ex.start_execution(e.execution_id, now=NOW)
+    e = env.ex.complete_execution(e.execution_id, now=NOW)
+    with pytest.raises(ExecutionTransitionError):
+        env.ex.fail_execution(e.execution_id, failure_code="late", now=NOW)
+    assert env.ex.get_execution(e.execution_id).status.value == "succeeded"
+
+
+def test_missing_execution_raises_not_found(env):
+    with pytest.raises(ExecutionNotFoundError):
+        env.ex.start_execution(str(uuid.uuid4()))
+
+
+def test_invalid_transition_is_audited_and_rejected(env):
+    e = _create_allow(env)  # PENDING; start requires AUTHORIZED
+    with pytest.raises(ExecutionTransitionError):
+        env.ex.start_execution(e.execution_id, now=NOW)
+    assert env.audit_count("execution_transition_rejected") == 1
+
+
+# --- Reconciliation ---------------------------------------------------------
+
+
+def _to_timed_out(env):
+    e = _create_allow(env)
+    e = env.ex.authorize_execution(e.execution_id, now=NOW)
+    e = env.ex.start_execution(e.execution_id, now=NOW)
+    return env.ex.mark_execution_timed_out(e.execution_id, now=NOW)
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "failed", "unknown"])
+def test_reconcile_timed_out(env, outcome):
+    e = _to_timed_out(env)
+    kw = {"failure_code": "confirmed_fail"} if outcome == "failed" else {}
+    r = env.ex.reconcile_execution(e.execution_id, observed_outcome=outcome, now=NOW, **kw)
+    assert r.status.value == outcome
+    assert r.last_reconciliation_attempt_at is not None
+
+
+def test_reconcile_unknown_unresolved_stays_unknown_and_audits(env):
+    e = _to_timed_out(env)
+    e = env.ex.reconcile_execution(e.execution_id, observed_outcome="unknown", now=NOW)
+    assert e.status.value == "unknown"
+    # Second attempt stays UNKNOWN and records a reconciliation-attempted event.
+    later = NOW + timedelta(minutes=5)
+    e2 = env.ex.reconcile_execution(
+        e.execution_id, observed_outcome="unknown", evidence={"checked": "connector"}, now=later
+    )
+    assert e2.status.value == "unknown"
+    assert e2.last_reconciliation_attempt_at is not None
+    assert env.audit_count("execution_reconciliation_attempted") == 1
+
+
+def test_reconcile_unknown_resolves_to_success(env):
+    e = _to_timed_out(env)
+    e = env.ex.reconcile_execution(e.execution_id, observed_outcome="unknown", now=NOW)
+    e = env.ex.reconcile_execution(e.execution_id, observed_outcome="succeeded", now=NOW)
+    assert e.status.value == "succeeded"
+
+
+def test_reconcile_non_reconcilable_rejected(env):
+    e = _create_allow(env)
+    with pytest.raises(ExecutionTransitionError):
+        env.ex.reconcile_execution(e.execution_id, observed_outcome="succeeded", now=NOW)
+
+
+# --- Retry ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("terminal", ["failed", "cancelled"])
+def test_retry_from_failed_or_cancelled_creates_new_record(env, terminal):
+    e = _create_allow(env)
+    e = env.ex.authorize_execution(e.execution_id, now=NOW)
+    if terminal == "failed":
+        e = env.ex.start_execution(e.execution_id, now=NOW)
+        e = env.ex.fail_execution(e.execution_id, failure_code="boom", now=NOW)
+    else:
+        e = env.ex.cancel_execution(e.execution_id, reason="stop", now=NOW)
+    retry = env.ex.create_retry(e.execution_id, request_id="retry-1", now=NOW)
+    assert retry.execution_id != e.execution_id
+    assert retry.retry_of_execution_id == e.execution_id
+    assert retry.attempt_number == 2
+    assert retry.status.value == "pending"
+    # Original untouched.
+    assert env.ex.get_execution(e.execution_id).status.value == terminal
+
+
+@pytest.mark.parametrize("terminal", ["succeeded", "timed_out", "unknown"])
+def test_retry_refused_from_non_retryable(env, terminal):
+    e = _create_allow(env)
+    e = env.ex.authorize_execution(e.execution_id, now=NOW)
+    e = env.ex.start_execution(e.execution_id, now=NOW)
+    if terminal == "succeeded":
+        e = env.ex.complete_execution(e.execution_id, now=NOW)
+    elif terminal == "timed_out":
+        e = env.ex.mark_execution_timed_out(e.execution_id, now=NOW)
+    else:
+        e = env.ex.mark_execution_unknown(e.execution_id, now=NOW)
+    with pytest.raises(ExecutionTransitionError):
+        env.ex.create_retry(e.execution_id, request_id="retry-x", now=NOW)
+
+
+def test_retry_of_escalated_with_expired_approval_requires_reauthorization(env):
+    aid, did, esc = env.seed_escalate(approve=True)
+    e = env.ex.create_execution(
+        action_id=aid, decision_id=did, approval_id=esc, executor_type="connector",
+        executor_id="gh1", request_id="r-e",
+    )
+    e = env.ex.authorize_execution(e.execution_id, now=NOW)
+    e = env.ex.start_execution(e.execution_id, now=NOW)
+    e = env.ex.fail_execution(e.execution_id, failure_code="boom", now=NOW)
+    # Approval expires before the retry.
+    env.set_expiry(esc, NOW - timedelta(minutes=1))
+    with pytest.raises(ReauthorizationRequiredError):
+        env.ex.create_retry(e.execution_id, request_id="retry-1", now=NOW)
+
+
+def test_retry_of_escalated_with_valid_approval_reuses_chain(env):
+    aid, did, esc = env.seed_escalate(approve=True)
+    e = env.ex.create_execution(
+        action_id=aid, decision_id=did, approval_id=esc, executor_type="connector",
+        executor_id="gh1", request_id="r-e",
+    )
+    e = env.ex.authorize_execution(e.execution_id, now=NOW)
+    e = env.ex.start_execution(e.execution_id, now=NOW)
+    e = env.ex.fail_execution(e.execution_id, failure_code="boom", now=NOW)
+    retry = env.ex.create_retry(e.execution_id, request_id="retry-1", now=NOW)
+    assert retry.approval_id == esc
+    # The reused, still-valid approval authorizes the retry.
+    retry = env.ex.authorize_execution(retry.execution_id, now=NOW)
+    assert retry.status.value == "authorized"
+
+
+# --- Audit content ----------------------------------------------------------
+
+
+def test_transition_audit_events_recorded_without_secrets(env):
+    e = _create_allow(env)
+    e = env.ex.authorize_execution(e.execution_id, now=NOW)
+    e = env.ex.start_execution(e.execution_id, now=NOW)
+    e = env.ex.complete_execution(e.execution_id, now=NOW)
+    # create + 3 transitions.
+    assert env.audit_count("execution_recorded") == 1
+    assert env.audit_count("execution_transitioned") == 3
+    rows = env.conn.execute(
+        "SELECT metadata_json FROM audit_log WHERE event_type = 'execution_transitioned'"
+    ).fetchall()
+    import json
+
+    for row in rows:
+        meta = json.loads(row["metadata_json"])
+        assert meta["execution_id"] == e.execution_id
+        assert meta["previous_status"] is not None and meta["new_status"] is not None
+        assert "audit_schema_version" in meta
+
+
+def test_audit_chain_stays_valid_across_executions(env):
+    from voscus.db.audit_hash import verify_audit_chain
+
+    e = _create_allow(env)
+    e = env.ex.authorize_execution(e.execution_id, now=NOW)
+    e = env.ex.start_execution(e.execution_id, now=NOW)
+    env.ex.mark_execution_unknown(e.execution_id, now=NOW)
+    assert verify_audit_chain(env.conn).valid is True

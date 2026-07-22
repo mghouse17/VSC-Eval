@@ -35,6 +35,12 @@ _VALID_EVENT_TYPE: frozenset[str] = frozenset({
     "escalation_resolved",
     "policy_reloaded",
     "human_review_recorded",
+    # Execution state-machine events (migration 009). Kept in sync with the
+    # audit_log event_type CHECK constraint.
+    "execution_recorded",
+    "execution_transitioned",
+    "execution_transition_rejected",
+    "execution_reconciliation_attempted",
 })
 
 

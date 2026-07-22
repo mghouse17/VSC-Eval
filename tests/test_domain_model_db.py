@@ -20,12 +20,16 @@ from voscus.db import domain_store as ds
 from voscus.db.service import DatabaseService
 from voscus.db.store import DatabaseError, connect_db, initialize_db, is_schema_current
 from voscus.domain_model.action import ActorRef
-from voscus.domain_model.common import ExecutionAuthorizationError, RelationshipError
+from voscus.domain_model.common import (
+    ExecutionAuthorizationError,
+    RelationshipError,
+    compute_request_fingerprint,
+)
 from voscus.domain_model.enums import ActorType, ExecutionStatus
 from voscus.domain_model.execution import Execution
 from voscus.domain_model.project import Project
 from voscus.domain_model.relationships import (
-    authorize_execution,
+    assert_execution_authorized,
     validate_approval_matches_decision,
     validate_decision_matches_action,
     validate_run_in_session,
@@ -147,7 +151,7 @@ def test_action_decision_approval_execution_full_pipeline(conn, svc):
 
     # Not yet approved -> execution not authorized.
     with pytest.raises(ExecutionAuthorizationError):
-        authorize_execution(decision=decision, approval=approval, now=datetime.now(UTC))
+        assert_execution_authorized(decision=decision, approval=approval, now=datetime.now(UTC))
 
     # Resolve through Phase 0's existing (unmodified) approval path.
     svc.resolve_approval(approval_id=escalation_id, outcome="approved", reason="looks fine", reviewed_by="alice")
@@ -157,12 +161,20 @@ def test_action_decision_approval_execution_full_pipeline(conn, svc):
     assert approval_after.reviewer == "alice"
 
     now = datetime.now(UTC)
-    authorize_execution(decision=decision, approval=approval_after, now=now)  # no raise
+    assert_execution_authorized(decision=decision, approval=approval_after, now=now)  # no raise
 
+    fingerprint = compute_request_fingerprint(
+        operation="create_execution", action_id=action_id, decision_id=decision_id,
+        approval_id=escalation_id, project_id=project.project_id,
+        session_id=session.session_id, run_id=run.run_id,
+        executor_type="connector", executor_id="github-1",
+    )
     execution = Execution(
         action_id=action_id, decision_id=decision_id, approval_id=escalation_id,
         project_id=project.project_id, session_id=session.session_id, run_id=run.run_id,
-        executor="github-connector", status=ExecutionStatus.SUCCEEDED, started_at=now, completed_at=now,
+        executor_type="connector", executor_id="github-1", request_id="exec-req-1",
+        request_fingerprint=fingerprint, status=ExecutionStatus.SUCCEEDED,
+        started_at=now, completed_at=now,
     )
     with conn:
         ds.insert_execution(conn, execution)
@@ -205,27 +217,36 @@ def test_link_action_hierarchy_rejects_unknown_action_id(conn):
             ds.link_action_hierarchy(conn, "no-such-action", project_id=None, session_id=None, run_id=None)
 
 
-def test_existing_data_voscus_db_migrates_without_data_loss(tmp_path):
-    """Guards against regressions in migrations 006-008 against a real,
-    pre-existing Phase 0 database file (not just a fresh :memory: DB)."""
-    import shutil
+def test_synthetic_fixture_db_re_migrates_without_data_loss(tmp_path):
+    """Migrations 001-009 applied to a persisted DB are idempotent and preserve
+    data + audit-chain integrity.
 
-    src = "data/voscus.db"
-    dst = tmp_path / "voscus_migration_test.db"
-    shutil.copyfile(src, dst)
-    connection = connect_db(str(dst))
-    before = {
-        table: connection.execute(f"SELECT COUNT(*) c FROM {table}").fetchone()["c"]
-        for table in ("actions", "decisions", "escalations", "audit_log")
-    }
-    initialize_db(connection)
-    after = {
-        table: connection.execute(f"SELECT COUNT(*) c FROM {table}").fetchone()["c"]
-        for table in ("actions", "decisions", "escalations", "audit_log")
-    }
-    assert before == after
-    assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+    Uses a clearly-named SYNTHETIC fixture built in tmp_path (seeded with a real
+    evaluation) rather than any committed runtime database — runtime DBs are not
+    committed. This is the on-disk (not :memory:) migration-integrity guard.
+    """
     from voscus.db.audit_hash import verify_audit_chain
 
+    dst = tmp_path / "synthetic_migration_fixture.db"
+    connection = connect_db(str(dst))
+    initialize_db(connection)
+    seed_svc = DatabaseService(connection)
+    action = make_action()
+    result = evaluate_action(action=action, policy_set=make_policy_set())
+    seed_svc.persist_evaluation(action=action, evaluation=result, request_id="seed")
+
+    before = {
+        table: connection.execute(f"SELECT COUNT(*) c FROM {table}").fetchone()["c"]
+        for table in ("actions", "decisions", "escalations", "audit_log", "executions")
+    }
+    initialize_db(connection)  # re-run: must be a no-op
+    after = {
+        table: connection.execute(f"SELECT COUNT(*) c FROM {table}").fetchone()["c"]
+        for table in ("actions", "decisions", "escalations", "audit_log", "executions")
+    }
+    assert before == after
+    assert before["actions"] == 1 and before["decisions"] == 1
+    assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
     assert verify_audit_chain(connection).valid is True
+    assert is_schema_current(connection)
     connection.close()

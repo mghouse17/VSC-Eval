@@ -37,7 +37,17 @@ is frozen.
 - Every canonical object carries `schema_version`. The current, only
   supported value is **`"1.0"`** (`voscus.domain_model.common.
   CURRENT_SCHEMA_VERSION` / `SUPPORTED_SCHEMA_VERSIONS`).
-- After this task, **no field may be renamed, removed, retyped, or have its
+- **`"1.0"` becomes fully frozen only after the execution state machine and its
+  Phase 1 API/SDK contract are approved and merged.** The **Execution** record
+  was an unreleased draft (no persisted rows, no writer, no consumer) and was
+  finalized *in place* during the execution-state-machine task — migration 008,
+  the runtime model, JSON Schema, docs, and tests were revised directly rather
+  than issuing a `2.0` migration for a schema that had never been used (runtime
+  databases are generated locally and never committed, so no deployed database
+  pinned the draft). The other six objects (Project, Session, Run, Action,
+  Decision, Approval) have been stable since their introduction. Once the API/SDK
+  ships, the rules below apply without exception to all seven objects.
+- After that point, **no field may be renamed, removed, retyped, or have its
   meaning changed** without bumping `schema_version` and shipping:
   1. an updated JSON Schema under a new `schemas/v2/` directory,
   2. a database migration (new nullable columns/tables — never destructive
@@ -124,7 +134,8 @@ vocabulary; new enums are defined here.
 | `SessionStatus` | `active`, `ended`, `expired` | new |
 | `RunStatus` | `pending`, `running`, `succeeded`, `failed`, `cancelled`, `timed_out` | new |
 | `ApprovalStatus` | `pending`, `approved`, `rejected`, `expired`, `cancelled` | new; extends Phase 0's `escalations.status` (+`expired`) |
-| `ExecutionStatus` | `pending`, `started`, `succeeded`, `failed`, `cancelled`, `timed_out`, `unknown` | new |
+| `ExecutionStatus` | `pending`, `authorized`, `executing`, `succeeded`, `failed`, `cancelled`, `timed_out`, `unknown` | new; the execution state machine — see docs/execution-state-machine.md |
+| `AuthorizationDisposition` | `ALLOW`, `ESCALATE`, `DENY` | new; the 3-valued execution disposition derived from the engine's 4-valued outcome (ALLOW/WARN→ALLOW, ESCALATE→ESCALATE, BLOCK→DENY) |
 
 `context.environment` (Action) is a deliberate exception — see §7's
 "Action: Engine Compatibility" for why it stays an open, non-empty string
@@ -569,10 +580,19 @@ weaken existing fail-closed behaviour") — and would silently change the
 meaning of every historical audit record. The canonical rule instead is:
 **one vocabulary, everywhere** — `ALLOW`/`WARN`/`ESCALATE`/`BLOCK` is used
 by the engine, the canonical `Decision.outcome`, the JSON Schema, the
-database, and this document. `DENY` does not exist in this codebase;
-`BLOCK` is its equivalent. The legacy string `REQUIRE_APPROVAL` was already
+database, and this document. The legacy string `REQUIRE_APPROVAL` was already
 retired at the database layer in Phase 0 (migration `003_escalate_rename`)
 in favor of `ESCALATE`, and remains retired here.
+
+**Where `DENY` lives.** The execution layer *does* use a three-valued
+authorization vocabulary — but as a **derived `AuthorizationDisposition`
+(`ALLOW`/`ESCALATE`/`DENY`)**, not as a Decision outcome. The Decision keeps its
+original four-valued engine outcome (with warnings/reason codes/evidence intact);
+`voscus.domain_model.relationships.authorization_disposition(decision)` maps it
+deterministically — `ALLOW`/`WARN`→`ALLOW`, `ESCALATE`→`ESCALATE`,
+`BLOCK`→`DENY` — and the execution state machine consumes only that. This is the
+clean separation between the immutable engine verdict and the execution
+authorization decision; see §14 and docs/execution-state-machine.md.
 
 ### Reevaluation
 
@@ -736,48 +756,58 @@ Action ID").
 ### Purpose
 
 The record of an actual attempt to carry out an Action after Voscus
-permitted or authorized it. **New in Phase 1** — Phase 0 evaluates and
-records decisions/escalations but never attempts or records an execution
-outcome.
+authorized it. **New in Phase 1.** Its status follows the strict execution
+state machine — **see the dedicated `docs/execution-state-machine.md` for the
+full lifecycle, authorization rules, retry/idempotency/reconciliation/
+concurrency semantics, audit events, and API error codes.** This section
+documents the record fields; that document is authoritative for behavior.
 
 ### Execution never implies success
 
 An Execution's mere existence proves nothing about outcome — only `status ==
-SUCCEEDED` does. The model explicitly supports:
-
-- allowed but never executed (no Execution row at all — this is normal),
-- approved but the approval expired before execution was attempted
-  (`authorize_execution` raises before any Execution can be created),
-- execution attempted and failed (`status = failed`, `failure_code`/
-  `failure_summary` required),
-- execution timed out (`status = timed_out`),
-- connector response unknown (`status = unknown` — **never** silently
-  recorded as `succeeded`),
-- successful execution (`status = succeeded`),
-- duplicate-execution prevention (`idempotency_key`, partial-unique DB
-  index — `NULL` values are not indexed, so it's opt-in per caller).
+SUCCEEDED` does. The model explicitly supports: allowed-but-never-executed (no
+Execution row); approved-but-expired-before-dispatch (`start_execution`
+transitions to `CANCELLED`); attempted-and-failed (`failed`); timed out
+(`timed_out`); unknown connector outcome (`unknown` — **never** recorded as
+`succeeded`); success (`succeeded`); and duplicate-execution prevention via the
+`(project_id, idempotency_key)` composite partial-unique index.
 
 ### Field table
 
+`ExecutionService` is the sole writer of `status` and the lifecycle timestamps;
+they are not caller-mutable. "State-set" below means "set once by the service
+when the corresponding state is entered."
+
 | Field | Type | Required | Default | Description | Mutable | Sensitivity |
 |---|---|---|---|---|---|---|
-| `execution_id` | string (UUID) | yes | generated | Identity. | no (immutable once terminal) | low |
+| `execution_id` | string (UUID) | yes | generated | Identity. | no | low |
 | `schema_version` | string | yes | `"1.0"` | | no | low |
 | `action_id` | string (UUID) | yes | — | | no | low |
 | `decision_id` | string (UUID) | yes | — | The authorizing Decision. | no | low |
-| `approval_id` | string\|null | no | `null` | Required when `decision.outcome == ESCALATE` (checked by `authorize_execution`, not a DB constraint). | no | low |
+| `approval_id` | string\|null | no | `null` | Required (APPROVED, unexpired) for an ESCALATE disposition; must be null for ALLOW. | no | low |
 | `project_id`/`session_id`/`run_id` | string\|null | no | `null` | Denormalized. | no | low |
-| `status` | ExecutionStatus | yes | `pending` | §11.6. | yes (status transition, forward-only once terminal) | low |
-| `executor` | string | yes | — | Identifier of the system/connector attempting execution. | no | low |
-| `started_at` | datetime\|null | no | `null` | | yes (set once) | low |
-| `completed_at` | datetime\|null | no | `null` | Required iff status is terminal. | yes (set once) | low |
-| `result_summary` | string\|null | no | `null` | | yes (set once) | medium |
-| `result_reference` | string\|null | no | `null` | Pointer to a full result (commit SHA, transaction id) rather than an inline large payload. | yes (set once) | medium |
-| `failure_code` | string\|null | no | `null` | Required iff status is `failed`. | yes (set once) | low |
-| `failure_summary` | string\|null | no | `null` | Required iff status is `failed`. | yes (set once) | medium |
-| `observed_effects` | object\|null | no | `null` | Structured, redacted description of what changed. | yes (set once) | **high** — must not contain secrets or unrestricted large connector responses |
-| `idempotency_key` | string\|null | no | `null` | Unique when present (partial DB index). Ownership: the caller requesting execution. | no | low |
-| `metadata` | object | no | `{}` | Capped 16 KiB. | yes | medium |
+| `status` | ExecutionStatus | yes | `pending` | §15.5; owned by ExecutionService. | service-only | low |
+| `executor_type` | string | yes | — | Kind of trusted executor (e.g. `connector`). | no | low |
+| `executor_id` | string | yes | — | Identifier of the specific executor/connector. | no | low |
+| `request_id` | string | yes | — | Traceability id (printable ASCII, ≤128); never an idempotency key. | no | low |
+| `request_fingerprint` | string | yes | server-computed | SHA-256 over the canonical semantic request fields. Never a caller input. | no | low |
+| `idempotency_key` | string\|null | no | `null` | Uniqueness scope `(project_id, idempotency_key)`. | no | low |
+| `retry_of_execution_id` | string\|null | no | `null` | Set when this retries an earlier FAILED/CANCELLED execution. | no | low |
+| `attempt_number` | int (≥1) | yes | `1` | Incremented per retry. | no | low |
+| `authorized_at` | datetime\|null | no | `null` | Set at AUTHORIZED. | state-set | low |
+| `started_at` | datetime\|null | no | `null` | Set at EXECUTING. | state-set | low |
+| `completed_at` | datetime\|null | no | `null` | Set at every terminal state (SUCCEEDED/FAILED/CANCELLED). | state-set | low |
+| `timed_out_at` | datetime\|null | no | `null` | Set at TIMED_OUT. | state-set | low |
+| `unknown_at` | datetime\|null | no | `null` | Set at UNKNOWN. | state-set | low |
+| `cancelled_at` | datetime\|null | no | `null` | Cancellation-specific timestamp, set with completed_at at CANCELLED. | state-set | low |
+| `last_reconciliation_attempt_at` | datetime\|null | no | `null` | Updated on every reconciliation attempt (resolved or not). | state-set | low |
+| `result_summary` | string\|null | no | `null` | | state-set | medium |
+| `result_reference` | string\|null | no | `null` | Pointer to a full result (commit SHA, transaction id), not an inline large payload. | state-set | medium |
+| `failure_code` | string\|null | no | `null` | Required at FAILED; forbidden otherwise. | state-set | low |
+| `failure_summary` | string\|null | no | `null` | | state-set | medium |
+| `cancellation_reason` | string\|null | no | `null` | Required at CANCELLED; forbidden otherwise. | state-set | medium |
+| `observed_effects` | object\|null | no | `null` | Structured, redacted description of what changed. | state-set | **high** — no secrets / raw connector dumps |
+| `metadata` | object | no | `{}` | Capped 16 KiB. | no | medium |
 | `created_at` | datetime | yes | now | | no | low |
 
 ### Example
@@ -791,17 +821,28 @@ SUCCEEDED` does. The model explicitly supports:
   "approval_id": "dd91e6c0-f57c-4f47-99ae-02c9acc3536c",
   "project_id": null, "session_id": null, "run_id": null,
   "status": "succeeded",
-  "executor": "github-connector",
+  "executor_type": "connector",
+  "executor_id": "github-1",
+  "request_id": "req-9a1c",
+  "request_fingerprint": "8f14e45fceea167a5a36dedd4bea2543...",
+  "idempotency_key": null,
+  "retry_of_execution_id": null,
+  "attempt_number": 1,
+  "authorized_at": "2026-07-22T12:05:58+00:00",
   "started_at": "2026-07-22T12:06:00+00:00",
   "completed_at": "2026-07-22T12:06:03+00:00",
+  "timed_out_at": null,
+  "unknown_at": null,
+  "cancelled_at": null,
+  "last_reconciliation_attempt_at": null,
   "result_summary": "Merged PR #42",
   "result_reference": "commit:9f3a1c2",
   "failure_code": null,
   "failure_summary": null,
+  "cancellation_reason": null,
   "observed_effects": null,
-  "idempotency_key": null,
   "metadata": {},
-  "created_at": "2026-07-22T12:06:00+00:00"
+  "created_at": "2026-07-22T12:05:55+00:00"
 }
 ```
 
@@ -809,21 +850,28 @@ SUCCEEDED` does. The model explicitly supports:
 
 ## 14. Authorization chain (Execution invariants)
 
-Enforced by `voscus.domain_model.relationships.authorize_execution`
-(pure, deterministic, `now` supplied by the caller — never reads the wall
-clock internally):
+The execution layer consumes the derived **AuthorizationDisposition**
+(`authorization_disposition(decision)`: ALLOW/WARN→ALLOW, ESCALATE→ESCALATE,
+BLOCK→DENY), not the engine's four-valued outcome. The pure check
+`voscus.domain_model.relationships.assert_execution_authorized` (deterministic,
+`now` supplied by the caller) and the transactional
+`ExecutionService.authorize_execution` (which additionally audits rejections and
+raises the specific API error codes) enforce:
 
-| Decision outcome | Approval state | Execution authorized? |
+| Disposition | Approval state | Authorized? |
 |---|---|---|
-| `BLOCK` | (any) | **No** — always rejected |
-| `ALLOW` | none | **Yes** |
-| `WARN` | none | **Yes** |
-| `ESCALATE` | none | **No** |
-| `ESCALATE` | wrong `decision_id` | **No** |
-| `ESCALATE` | wrong `action_id` (superseded Action) | **No** |
-| `ESCALATE` | `status != APPROVED` (pending/rejected/cancelled) | **No** |
-| `ESCALATE` | `APPROVED` but `now > expires_at` | **No** |
+| `DENY` (BLOCK) | (any) | **No** — always rejected |
+| `ALLOW` (ALLOW/WARN) | none | **Yes** |
+| `ALLOW` (ALLOW/WARN) | approval present | **No** — an ALLOW execution must not carry an Approval |
+| `ESCALATE` | none | **No** (`approval_required`) |
+| `ESCALATE` | wrong `decision_id`/`action_id` (superseded Action) | **No** |
+| `ESCALATE` | `status != APPROVED` (pending/rejected/cancelled) | **No** (`approval_required`) |
+| `ESCALATE` | `APPROVED` but `now > expires_at` | **No** (`approval_expired`) |
 | `ESCALATE` | `APPROVED`, matching ids, not expired | **Yes** |
+
+Authorization is re-checked at dispatch: an Approval that expires between
+`AUTHORIZED` and `start_execution` transitions the Execution to `CANCELLED`
+(`approval_expired_before_dispatch`). See docs/execution-state-machine.md §7.
 
 ---
 
@@ -888,21 +936,23 @@ iff status is `approved`/`rejected`.
 ### 15.5 Execution
 
 ```
-pending ──▶ started ──▶ succeeded
-                    ├──▶ failed
-                    ├──▶ cancelled
-                    ├──▶ timed_out
-                    └──▶ unknown
-pending ──▶ cancelled
+pending ──▶ authorized ──▶ executing ──▶ succeeded
+    │            │              ├──▶ failed
+    │            ├──▶ failed     ├──▶ cancelled (executor-confirmed)
+    │            └──▶ cancelled  ├──▶ timed_out ──▶ succeeded|failed|unknown
+    ├──▶ failed                  └──▶ unknown ──▶ succeeded|failed
+    └──▶ cancelled
 ```
 
-`completed_at` required iff status ∈ `TERMINAL_EXECUTION_STATUSES` and
-forbidden otherwise. A **completed (terminal) Execution never returns to a
-non-terminal status** — this schema does not provide any update path that
-would allow it (no in-place mutation is modeled at all; a reattempt is a
-**new** Execution row referencing the same `action_id`/`decision_id`, per
-§13 and the "reattempting execution creates a new Execution record" Phase 1
-invariant).
+Terminal: `succeeded`/`failed`/`cancelled` (require `completed_at`). Reconciliation:
+`timed_out`/`unknown` (not terminal, not retryable — reconcile first). Notable:
+**no `authorized → timed_out`** (timeout only after execution begins);
+`executing → cancelled` needs positive executor confirmation; a terminal
+Execution never leaves its state; a retry is a **new** Execution. The full
+transition matrix, authorization, retry, idempotency, reconciliation, concurrency,
+audit-event, and error-code specification lives in
+**`docs/execution-state-machine.md`**, enforced solely by
+`voscus.db.execution_service.ExecutionService`.
 
 ### 15.6 Decision
 

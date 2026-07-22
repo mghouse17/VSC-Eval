@@ -18,9 +18,10 @@ from tests.factories_domain_model import (
     make_session,
 )
 from voscus.domain_model.common import ExecutionAuthorizationError, RelationshipError
-from voscus.domain_model.enums import ApprovalStatus, DecisionOutcome
+from voscus.domain_model.enums import ApprovalStatus, AuthorizationDisposition, DecisionOutcome
 from voscus.domain_model.relationships import (
-    authorize_execution,
+    assert_execution_authorized,
+    authorization_disposition,
     validate_action_in_run,
     validate_approval_matches_decision,
     validate_decision_matches_action,
@@ -140,31 +141,31 @@ def test_approval_action_id_mismatch_rejected():
 
 def test_allow_permits_execution_without_approval():
     decision = make_decision(outcome=DecisionOutcome.ALLOW, requires_approval=False)
-    authorize_execution(decision=decision, approval=None, now=NOW)  # no raise
+    assert_execution_authorized(decision=decision, approval=None, now=NOW)  # no raise
 
 
 def test_warn_permits_execution_without_approval():
     decision = make_decision(outcome=DecisionOutcome.WARN, risk_score=0.6, risk_level="medium", requires_approval=False)
-    authorize_execution(decision=decision, approval=None, now=NOW)  # no raise
+    assert_execution_authorized(decision=decision, approval=None, now=NOW)  # no raise
 
 
 def test_block_prevents_execution():
     decision = make_decision(outcome=DecisionOutcome.BLOCK, requires_approval=False)
     with pytest.raises(ExecutionAuthorizationError):
-        authorize_execution(decision=decision, approval=None, now=NOW)
+        assert_execution_authorized(decision=decision, approval=None, now=NOW)
     # Even with a (nonsensical) approval present, BLOCK is never authorized.
     approval = make_approval(
         decision_id=decision.decision_id, action_id=decision.action_id,
         status=ApprovalStatus.APPROVED, review_outcome="approved", responded_at=NOW,
     )
     with pytest.raises(ExecutionAuthorizationError):
-        authorize_execution(decision=decision, approval=approval, now=NOW)
+        assert_execution_authorized(decision=decision, approval=approval, now=NOW)
 
 
 def test_escalate_prevents_execution_without_approval():
     decision = make_escalate_decision()
     with pytest.raises(ExecutionAuthorizationError):
-        authorize_execution(decision=decision, approval=None, now=NOW)
+        assert_execution_authorized(decision=decision, approval=None, now=NOW)
 
 
 def test_escalate_permits_execution_with_active_approval():
@@ -173,7 +174,7 @@ def test_escalate_permits_execution_with_active_approval():
         decision_id=decision.decision_id, action_id=decision.action_id,
         status=ApprovalStatus.APPROVED, review_outcome="approved", responded_at=NOW,
     )
-    authorize_execution(decision=decision, approval=approval, now=NOW)  # no raise
+    assert_execution_authorized(decision=decision, approval=approval, now=NOW)  # no raise
 
 
 def test_rejected_approval_prevents_execution():
@@ -183,21 +184,21 @@ def test_rejected_approval_prevents_execution():
         status=ApprovalStatus.REJECTED, review_outcome="rejected", responded_at=NOW,
     )
     with pytest.raises(ExecutionAuthorizationError):
-        authorize_execution(decision=decision, approval=approval, now=NOW)
+        assert_execution_authorized(decision=decision, approval=approval, now=NOW)
 
 
 def test_pending_approval_prevents_execution():
     decision = make_escalate_decision()
     approval = make_approval(decision_id=decision.decision_id, action_id=decision.action_id, status=ApprovalStatus.PENDING)
     with pytest.raises(ExecutionAuthorizationError):
-        authorize_execution(decision=decision, approval=approval, now=NOW)
+        assert_execution_authorized(decision=decision, approval=approval, now=NOW)
 
 
 def test_cancelled_approval_prevents_execution():
     decision = make_escalate_decision()
     approval = make_approval(decision_id=decision.decision_id, action_id=decision.action_id, status=ApprovalStatus.CANCELLED)
     with pytest.raises(ExecutionAuthorizationError):
-        authorize_execution(decision=decision, approval=approval, now=NOW)
+        assert_execution_authorized(decision=decision, approval=approval, now=NOW)
 
 
 def test_expired_approval_prevents_execution():
@@ -209,7 +210,7 @@ def test_expired_approval_prevents_execution():
         expires_at=NOW - timedelta(minutes=1),
     )
     with pytest.raises(ExecutionAuthorizationError):
-        authorize_execution(decision=decision, approval=approval, now=NOW)
+        assert_execution_authorized(decision=decision, approval=approval, now=NOW)
 
 
 def test_approval_still_valid_before_expiry():
@@ -219,7 +220,7 @@ def test_approval_still_valid_before_expiry():
         status=ApprovalStatus.APPROVED, review_outcome="approved", responded_at=NOW,
         expires_at=NOW + timedelta(hours=1),
     )
-    authorize_execution(decision=decision, approval=approval, now=NOW)  # no raise
+    assert_execution_authorized(decision=decision, approval=approval, now=NOW)  # no raise
 
 
 def test_approval_for_different_decision_prevents_execution():
@@ -230,7 +231,7 @@ def test_approval_for_different_decision_prevents_execution():
         status=ApprovalStatus.APPROVED, review_outcome="approved", responded_at=NOW,
     )
     with pytest.raises(ExecutionAuthorizationError):
-        authorize_execution(decision=decision, approval=approval, now=NOW)
+        assert_execution_authorized(decision=decision, approval=approval, now=NOW)
 
 
 def test_approval_for_superseded_action_prevents_execution():
@@ -248,7 +249,7 @@ def test_approval_for_superseded_action_prevents_execution():
     superseding_decision = make_escalate_decision(action_id=superseding_action.action_id)
 
     with pytest.raises(ExecutionAuthorizationError):
-        authorize_execution(decision=superseding_decision, approval=approval, now=NOW)
+        assert_execution_authorized(decision=superseding_decision, approval=approval, now=NOW)
 
 
 def test_authorize_execution_then_construct_execution_record():
@@ -257,10 +258,33 @@ def test_authorize_execution_then_construct_execution_record():
         decision_id=decision.decision_id, action_id=decision.action_id,
         status=ApprovalStatus.APPROVED, review_outcome="approved", responded_at=NOW,
     )
-    authorize_execution(decision=decision, approval=approval, now=NOW)
+    assert_execution_authorized(decision=decision, approval=approval, now=NOW)
     execution = make_execution(
         action_id=decision.action_id, decision_id=decision.decision_id,
         approval_id=approval.approval_id, status="succeeded",
         started_at=NOW, completed_at=NOW,
     )
     assert execution.approval_id == approval.approval_id
+
+
+# --- Authorization disposition mapping --------------------------------------
+
+
+def test_authorization_disposition_mapping():
+    assert authorization_disposition(make_decision(outcome=DecisionOutcome.ALLOW)) is AuthorizationDisposition.ALLOW
+    assert authorization_disposition(
+        make_decision(outcome=DecisionOutcome.WARN, risk_score=0.6, risk_level="medium")
+    ) is AuthorizationDisposition.ALLOW
+    assert authorization_disposition(make_escalate_decision()) is AuthorizationDisposition.ESCALATE
+    assert authorization_disposition(make_decision(outcome=DecisionOutcome.BLOCK)) is AuthorizationDisposition.DENY
+
+
+def test_allow_disposition_must_not_carry_an_approval():
+    # An ALLOW execution must NOT be accompanied by an Approval.
+    decision = make_decision(outcome=DecisionOutcome.ALLOW)
+    approval = make_approval(
+        decision_id=decision.decision_id, action_id=decision.action_id,
+        status=ApprovalStatus.APPROVED, review_outcome="approved", responded_at=NOW,
+    )
+    with pytest.raises(ExecutionAuthorizationError):
+        assert_execution_authorized(decision=decision, approval=approval, now=NOW)
