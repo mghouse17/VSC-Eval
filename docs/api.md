@@ -30,15 +30,19 @@ is written to the database.
 
 ### Auth
 
-`X-Voscus-API-Key: <agent key>` — same header and key set as `/decisions`.
-The authenticated agent's id must match `action.agent_id`.
+Agent API key — same header set and key set as `/decisions`. Present the key
+as **either** `Authorization: Bearer <agent key>` (canonical, used by the
+`voscus_sdk` client) **or** the legacy `X-Voscus-API-Key: <agent key>` header.
+See [Authentication (agent API key)](#authentication-agent-api-key) under
+"Shared conventions" for the precedence and conflict rules. The authenticated
+agent's id must match `action.agent_id`.
 
 ### Request
 
 ```http
 POST /evaluate
 Content-Type: application/json
-X-Voscus-API-Key: <agent key>
+Authorization: Bearer <agent key>
 X-Request-ID: <optional, printable ASCII, <= 128 chars>
 ```
 
@@ -166,7 +170,9 @@ ingress, not this route.
 | 400 | `invalid_request` | Non-object body; missing `action`; unsupported top-level field |
 | 400 | `invalid_action` | `action` failed canonical validation — message is always the generic `"The action payload is invalid"`, never the raw validation exception text |
 | 400 | `invalid_request_id` | `X-Request-ID` header or body `request_id` is malformed |
-| 401 | `missing_api_key` | No `X-Voscus-API-Key` header |
+| 400 | `conflicting_auth` | Both `Authorization: Bearer` and `X-Voscus-API-Key` are present with **different** values |
+| 401 | `missing_api_key` | Neither `Authorization: Bearer` nor `X-Voscus-API-Key` credentials were supplied |
+| 401 | `invalid_auth_scheme` | An `Authorization` header is present but does not use the `Bearer` scheme |
 | 403 | `invalid_api_key` | Key does not match any configured agent |
 | 403 | `agent_id_mismatch` | Authenticated agent does not match `action.agent_id` |
 | 413 | `payload_too_large` | Body exceeds `VOSCUS_MAX_CONTENT_LENGTH` |
@@ -272,6 +278,42 @@ verifier already exposes `body_fingerprint`) is a Phase 1 follow-up.
 ---
 
 ## Shared conventions (all authenticated routes)
+
+### Authentication (agent API key)
+
+`/decisions` and `/evaluate` authenticate an agent API key presented in **one of
+two accepted headers**:
+
+| Header | Status | Notes |
+|---|---|---|
+| `Authorization: Bearer <agent key>` | **Canonical** | Used by the `voscus_sdk` client. Scheme name is case-insensitive (`Bearer`/`bearer`); exactly one token follows. |
+| `X-Voscus-API-Key: <agent key>` | Legacy, still supported | The original header; unchanged behavior for existing callers. |
+
+Resolution rules (applied before the key is matched against the configured
+agent key set), in order:
+
+1. **If `Authorization` is absent or empty**, the server may authenticate using
+   `X-Voscus-API-Key`. An empty or whitespace-only `Authorization` header is
+   treated as absent, not as an invalid scheme.
+2. **If `Authorization` is present and uses the `Bearer` scheme with a token**,
+   that Bearer token is the presented key.
+3. **If `Authorization` is present but malformed** — no token after `Bearer`, or
+   any non-`Bearer` scheme — the request is rejected with
+   `401 invalid_auth_scheme`. The server does **not** fall back to
+   `X-Voscus-API-Key`. This holds **even when a valid `X-Voscus-API-Key` is also
+   present**: a present, invalid `Authorization` header can never be bypassed by
+   supplying a valid legacy key, so malformed or injected authentication data is
+   never silently accepted.
+4. **If both valid credential headers are present**, identical values are accepted
+   (they resolve to the same presented key); different values are rejected with
+   `400 conflicting_auth`. The server never silently picks one over the other.
+
+If neither credential is supplied at all, the request is rejected with
+`401 missing_api_key`.
+
+The presented key is then compared against every configured agent key using a
+constant-time comparison; no match yields `403 invalid_api_key`. The key value
+is never logged, echoed in an error message, or otherwise disclosed.
 
 ### Error shape
 

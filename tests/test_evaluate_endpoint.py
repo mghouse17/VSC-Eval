@@ -19,6 +19,8 @@ from voscus.routes.support import AuthResult
 
 
 class EvaluateTestConfig(Config):
+    """Flask config for the /evaluate endpoint tests (in-memory DB, test keys)."""
+
     TESTING = True
     VOSCUS_AGENT_KEYS = {"test-key": "test-agent"}
     VOSCUS_ADMIN_KEY = "admin-secret"
@@ -398,7 +400,8 @@ def test_evaluate_logs_success_metadata_without_payload(caplog):
 
     records = [
         r for r in caplog.records
-        if r.name == "voscus.routes.evaluate" and r.getMessage() == "voscus.evaluate.request_completed"
+        if r.name == "voscus.routes.evaluate"
+        and r.getMessage() == "voscus.evaluate.request_completed"
     ]
     assert len(records) == 1
     record = records[0]
@@ -418,7 +421,8 @@ def test_evaluate_logs_failure_metadata_without_request_body(caplog):
 
     records = [
         r for r in caplog.records
-        if r.name == "voscus.routes.evaluate" and r.getMessage() == "voscus.evaluate.request_completed"
+        if r.name == "voscus.routes.evaluate"
+        and r.getMessage() == "voscus.evaluate.request_completed"
     ]
     assert len(records) == 1
     assert records[0].error_code == "invalid_action"
@@ -433,7 +437,8 @@ def test_evaluate_logs_every_response_exactly_once(caplog):
     assert response.status_code == 401
     records = [
         r for r in caplog.records
-        if r.name == "voscus.routes.evaluate" and r.getMessage() == "voscus.evaluate.request_completed"
+        if r.name == "voscus.routes.evaluate"
+        and r.getMessage() == "voscus.evaluate.request_completed"
     ]
     assert len(records) == 1
     assert records[0].status_code == 401
@@ -446,7 +451,8 @@ def test_evaluate_logs_every_response_exactly_once(caplog):
     assert response.status_code == 503
     records = [
         r for r in caplog.records
-        if r.name == "voscus.routes.evaluate" and r.getMessage() == "voscus.evaluate.request_completed"
+        if r.name == "voscus.routes.evaluate"
+        and r.getMessage() == "voscus.evaluate.request_completed"
     ]
     assert len(records) == 1
     assert records[0].status_code == 503
@@ -471,7 +477,8 @@ def test_evaluate_unexpected_error_uses_global_500_handler_and_logs_once(caplog)
 
     records = [
         r for r in caplog.records
-        if r.name == "voscus.routes.evaluate" and r.getMessage() == "voscus.evaluate.request_completed"
+        if r.name == "voscus.routes.evaluate"
+        and r.getMessage() == "voscus.evaluate.request_completed"
     ]
     assert len(records) == 1
     assert records[0].status_code == 500
@@ -484,7 +491,8 @@ def test_evaluate_auth_failure_completion_log_contains_error_code(caplog):
     assert response.status_code == 403
     records = [
         r for r in caplog.records
-        if r.name == "voscus.routes.evaluate" and r.getMessage() == "voscus.evaluate.request_completed"
+        if r.name == "voscus.routes.evaluate"
+        and r.getMessage() == "voscus.evaluate.request_completed"
     ]
     assert len(records) == 1
     assert records[0].error_code == "invalid_api_key"
@@ -499,7 +507,8 @@ def test_evaluate_invalid_json_completion_log_contains_error_code(caplog):
     assert response.status_code == 400
     records = [
         r for r in caplog.records
-        if r.name == "voscus.routes.evaluate" and r.getMessage() == "voscus.evaluate.request_completed"
+        if r.name == "voscus.routes.evaluate"
+        and r.getMessage() == "voscus.evaluate.request_completed"
     ]
     assert len(records) == 1
     assert records[0].error_code == "invalid_json"
@@ -518,7 +527,8 @@ def test_evaluate_invalid_request_id_log_matches_response_request_id(caplog):
 
     records = [
         r for r in caplog.records
-        if r.name == "voscus.routes.evaluate" and r.getMessage() == "voscus.evaluate.request_completed"
+        if r.name == "voscus.routes.evaluate"
+        and r.getMessage() == "voscus.evaluate.request_completed"
     ]
     assert len(records) == 1
     assert records[0].request_id == response_rid
@@ -531,6 +541,8 @@ def test_evaluate_invalid_request_id_log_matches_response_request_id(caplog):
 
 def test_evaluate_oversized_request_returns_413():
     class TinyPayloadConfig(EvaluateTestConfig):
+        """EvaluateTestConfig with a 1-byte body cap to force a 413."""
+
         MAX_CONTENT_LENGTH = 1
 
     response = _client(TinyPayloadConfig).post(
@@ -553,6 +565,53 @@ def test_evaluate_requires_api_key():
     assert response.get_json()["error"]["code"] == "missing_api_key"
 
 
+def test_evaluate_accepts_bearer_authorization_header():
+    response = _client().post(
+        "/evaluate", json=_valid_payload(), headers={"Authorization": "Bearer test-key"}
+    )
+    assert response.status_code == 200
+
+
+def test_evaluate_rejects_non_bearer_authorization_header():
+    response = _client().post(
+        "/evaluate", json=_valid_payload(), headers={"Authorization": "Basic test-key"}
+    )
+    assert response.status_code == 401
+    assert response.get_json()["error"]["code"] == "invalid_auth_scheme"
+
+
+def test_evaluate_rejects_conflicting_auth_headers():
+    response = _client().post(
+        "/evaluate",
+        json=_valid_payload(),
+        headers={"Authorization": "Bearer test-key", "X-Voscus-API-Key": "other-key"},
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"]["code"] == "conflicting_auth"
+
+
+def test_evaluate_accepts_matching_dual_auth_headers():
+    response = _client().post(
+        "/evaluate",
+        json=_valid_payload(),
+        headers={"Authorization": "Bearer test-key", "X-Voscus-API-Key": "test-key"},
+    )
+    assert response.status_code == 200
+
+
+def test_evaluate_invalid_authorization_never_falls_back_to_legacy_key():
+    # Frozen anti-bypass contract: a PRESENT, non-Bearer Authorization is
+    # rejected end-to-end even when a VALID X-Voscus-API-Key is also supplied.
+    # The valid legacy key must not authenticate the request (no 200).
+    response = _client().post(
+        "/evaluate",
+        json=_valid_payload(),
+        headers={"Authorization": "Basic test-key", "X-Voscus-API-Key": "test-key"},
+    )
+    assert response.status_code == 401
+    assert response.get_json()["error"]["code"] == "invalid_auth_scheme"
+
+
 def test_evaluate_rejects_agent_id_mismatch():
     action = make_action_dict(agent_id="different-agent")
     response = _client().post("/evaluate", json={"action": action}, headers=_headers())
@@ -568,7 +627,7 @@ def test_evaluate_authorizes_and_evaluates_same_canonical_action():
         captured["authorized_action"] = action
         return AuthResult(principal=principal)  # existing success contract: error=None
 
-    def fake_evaluate(*, action, **kwargs):
+    def fake_evaluate(*, action, **_kwargs):
         captured["evaluated_action"] = action
         return template
 

@@ -158,6 +158,60 @@ def apply_body_request_id(data: dict[str, Any], request_id: str) -> tuple[str, R
     return body_rid.strip(), None
 
 
+def _resolve_presented_agent_key() -> tuple[str | None, Response | None]:
+    """Resolve the presented agent API key from the request's auth headers.
+
+    Two headers are accepted, for backward compatibility with the original
+    ``X-Voscus-API-Key`` scheme and the canonical SDK ``Authorization: Bearer``
+    scheme. Precedence and conflict rules (see docs/api.md "Authentication"):
+
+    - If ``Authorization`` is present it MUST use the Bearer scheme, otherwise
+      ``401 invalid_auth_scheme`` (no silent fallback to X-Voscus-API-Key —
+      a malformed Authorization header is a client error, not absence).
+    - If both a Bearer token and ``X-Voscus-API-Key`` are present with
+      DIFFERENT values → ``400 conflicting_auth`` (the server never silently
+      picks one). Identical values are accepted.
+    - Otherwise the Bearer token, else ``X-Voscus-API-Key``, is the presented
+      key; if neither is present → ``401 missing_api_key``.
+
+    Returns ``(presented_key, None)`` on success, or ``(None, error_response)``.
+    The presented key value is never logged or echoed in any error message.
+    """
+    authorization = request.headers.get("Authorization")
+    # An empty / whitespace-only Authorization header is treated as absent
+    # rather than as a malformed scheme (clients do not intentionally send it).
+    bearer_token: str | None = None
+    if authorization is not None and authorization.strip():
+        parts = authorization.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+            return None, error_response(
+                401, "invalid_auth_scheme",
+                "Authorization header must use the Bearer scheme",
+            )
+        bearer_token = parts[1].strip()
+
+    header_key = request.headers.get("X-Voscus-API-Key")
+    header_key = header_key if header_key else None  # empty -> absent
+
+    if (
+        bearer_token is not None
+        and header_key is not None
+        and not hmac.compare_digest(bearer_token, header_key)
+    ):
+        return None, error_response(
+            400, "conflicting_auth",
+            "Authorization and X-Voscus-API-Key credentials conflict",
+        )
+
+    presented = bearer_token or header_key
+    if not presented:
+        return None, error_response(
+            401, "missing_api_key",
+            "Missing Authorization: Bearer or X-Voscus-API-Key credentials",
+        )
+    return presented, None
+
+
 def check_agent_api_key() -> AuthResult:
     """Authenticate an agent API key from request headers."""
     agent_keys: dict[str, str] = current_app.config.get("VOSCUS_AGENT_KEYS") or {}
@@ -167,11 +221,9 @@ def check_agent_api_key() -> AuthResult:
                 503, "api_keys_not_configured", "Agent API keys are not configured"
             )
         )
-    supplied = request.headers.get("X-Voscus-API-Key")
-    if not supplied:
-        return AuthResult(
-            error=error_response(401, "missing_api_key", "Missing X-Voscus-API-Key header")
-        )
+    supplied, auth_error = _resolve_presented_agent_key()
+    if auth_error is not None:
+        return AuthResult(error=auth_error)
     # Iterate all keys with constant-time comparison to prevent timing attacks.
     # No early break on match — always evaluate every key.
     matched_agent_id: str | None = None

@@ -1,0 +1,254 @@
+"""Resource request-building, response parsing, and error-envelope mapping."""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from tests.sdk.support import (
+    error_body,
+    evaluation_body,
+    make_client,
+    sample_action,
+)
+from voscus_sdk.exceptions import (
+    VoscusExecutionTransitionError,
+    VoscusIdempotencyConflictError,
+    VoscusNotFoundError,
+    VoscusPolicyNotLoadedError,
+    VoscusRateLimitError,
+    VoscusServerError,
+)
+from voscus_sdk.interceptors.idempotency import IDEMPOTENCY_KEY_HEADER
+from voscus_sdk.models.approvals import ApprovalStatus
+from voscus_sdk.models.decisions import DecisionOutcome, EvaluationResponse
+from voscus_sdk.models.executions import (
+    ExecutionCreateRequest,
+    ExecutionResultRequest,
+    ExecutionStatus,
+)
+
+
+# ---------------------------------------------------------------------------
+# decisions (live endpoints)
+# ---------------------------------------------------------------------------
+
+
+def test_decisions_evaluate_builds_post_evaluate_and_parses():
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["method"] = request.method
+        captured["path"] = request.url.path
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json=evaluation_body(decision="WARN"))
+
+    with make_client(handler) as client:
+        result = client.decisions.evaluate(sample_action())
+
+    assert captured["method"] == "POST"
+    assert captured["path"] == "/evaluate"
+    assert captured["body"] == {"action": sample_action()}
+    assert isinstance(result, EvaluationResponse)
+    assert result.decision is DecisionOutcome.WARN
+
+
+def test_decisions_create_builds_post_decisions_with_idempotency_key():
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["path"] = request.url.path
+        captured["idem"] = request.headers.get(IDEMPOTENCY_KEY_HEADER)
+        return httpx.Response(200, json=evaluation_body())
+
+    with make_client(handler) as client:
+        client.decisions.create(sample_action(), idempotency_key="idem_abc")
+
+    assert captured["path"] == "/decisions"
+    assert captured["idem"] == "idem_abc"
+
+
+def test_decisions_create_without_key_sends_no_idempotency_header():
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["has_idem"] = IDEMPOTENCY_KEY_HEADER in request.headers
+        return httpx.Response(200, json=evaluation_body())
+
+    with make_client(handler) as client:
+        client.decisions.create(sample_action())
+
+    assert captured["has_idem"] is False
+
+
+# ---------------------------------------------------------------------------
+# approvals (server route pending -> 404 today; parsing proven via mocks)
+# ---------------------------------------------------------------------------
+
+
+def test_approvals_get_maps_404_to_not_found():
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json=error_body("not_found", "no such approval"))
+
+    with make_client(handler) as client:
+        with pytest.raises(VoscusNotFoundError):
+            client.approvals.get("ap_missing")
+
+
+def test_approvals_list_targets_endpoint_and_parses_mocked_body():
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["path"] = request.url.path
+        captured["query"] = dict(request.url.params)
+        body = {
+            "approvals": [
+                {"approval_id": "ap_1", "status": "pending"},
+                {"approval_id": "ap_2", "status": "approved"},
+            ],
+            "request_id": "req_x",
+        }
+        return httpx.Response(200, json=body)
+
+    with make_client(handler, default_project_id="proj_42") as client:
+        approvals = client.approvals.list(status="pending")
+
+    assert captured["path"] == "/approvals"
+    assert captured["query"] == {"project_id": "proj_42", "status": "pending"}
+    assert [a.approval_id for a in approvals] == ["ap_1", "ap_2"]
+    assert approvals[1].status is ApprovalStatus.APPROVED
+
+
+def test_approvals_approve_builds_post_and_parses():
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["path"] = request.url.path
+        captured["body"] = json.loads(request.content)
+        captured["has_idem"] = IDEMPOTENCY_KEY_HEADER in request.headers
+        return httpx.Response(
+            200, json={"approval_id": "ap_1", "status": "approved", "reviewer": "bob"}
+        )
+
+    with make_client(handler) as client:
+        approval = client.approvals.approve("ap_1", reviewer="bob", reason="lgtm")
+
+    assert captured["path"] == "/approvals/ap_1/approve"
+    assert captured["body"] == {"reviewer": "bob", "reason": "lgtm"}
+    assert captured["has_idem"] is True  # auto-generated idempotency key
+    assert approval.status is ApprovalStatus.APPROVED
+
+
+# ---------------------------------------------------------------------------
+# executions (server route pending -> 404 today; parsing proven via mocks)
+# ---------------------------------------------------------------------------
+
+
+def test_executions_get_maps_404_to_not_found():
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json=error_body("not_found", "no such execution"))
+
+    with make_client(handler) as client:
+        with pytest.raises(VoscusNotFoundError):
+            client.executions.get("ex_missing")
+
+
+def test_executions_create_targets_action_scoped_endpoint():
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["method"] = request.method
+        captured["path"] = request.url.path
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            201,
+            json={"execution_id": "ex_1", "action_id": "act_1", "status": "pending"},
+        )
+
+    req = ExecutionCreateRequest(executor_type="connector", executor_id="gh1")
+    with make_client(handler, default_project_id="proj_9") as client:
+        execution = client.executions.create("act_1", req)
+
+    assert captured["method"] == "POST"
+    assert captured["path"] == "/actions/act_1/executions"
+    assert captured["body"]["executor_type"] == "connector"
+    assert captured["body"]["project_id"] == "proj_9"  # default applied
+    assert execution.status is ExecutionStatus.PENDING
+
+
+def test_executions_transition_builds_patch_with_verb():
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["method"] = request.method
+        captured["path"] = request.url.path
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200, json={"execution_id": "ex_1", "status": "executing"}
+        )
+
+    with make_client(handler) as client:
+        execution = client.executions.start("ex_1")
+
+    assert captured["method"] == "PATCH"
+    assert captured["path"] == "/executions/ex_1"
+    assert captured["body"] == {"transition": "start"}
+    assert execution.status is ExecutionStatus.EXECUTING
+
+
+def test_executions_complete_serializes_result_payload():
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"execution_id": "ex_1", "status": "succeeded"})
+
+    result = ExecutionResultRequest(succeeded=True, result_summary="done", result_reference="url")
+    with make_client(handler) as client:
+        execution = client.executions.complete("ex_1", result)
+
+    assert captured["body"]["transition"] == "complete"
+    assert captured["body"]["succeeded"] is True
+    assert captured["body"]["result_summary"] == "done"
+    assert execution.status is ExecutionStatus.SUCCEEDED
+
+
+def test_executions_transition_maps_transition_error_code():
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            409, json=error_body("invalid_execution_transition", "cannot start")
+        )
+
+    with make_client(handler) as client:
+        with pytest.raises(VoscusExecutionTransitionError):
+            client.executions.start("ex_1")
+
+
+# ---------------------------------------------------------------------------
+# server-error envelope mapping
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "status,code,expected",
+    [
+        (500, "engine_error", VoscusServerError),
+        (500, "persistence_error", VoscusServerError),
+        (503, "policy_not_loaded", VoscusPolicyNotLoadedError),
+        (503, "api_keys_not_configured", VoscusPolicyNotLoadedError),
+        (429, "rate_limited", VoscusRateLimitError),
+        (409, "idempotency_conflict", VoscusIdempotencyConflictError),
+    ],
+)
+def test_error_envelopes_map_to_typed_exceptions(status, code, expected):
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json=error_body(code, "boom", request_id="req_z"))
+
+    with make_client(handler, max_retries=0) as client:
+        with pytest.raises(expected) as excinfo:
+            client.decisions.evaluate(sample_action())
+    assert excinfo.value.code == code
+    assert excinfo.value.request_id == "req_z"
+    assert excinfo.value.status_code == status
