@@ -16,6 +16,10 @@ connection is only ever used by the thread that created it.
 
 from __future__ import annotations
 
+# Pytest fixtures are passed to tests as same-named parameters — this is the
+# standard pattern, not a genuine shadowing bug.
+# pylint: disable=redefined-outer-name
+
 import threading
 
 import pytest
@@ -40,6 +44,8 @@ def live_base_url(tmp_path):
     db_path = tmp_path / "e2e.db"
 
     class E2EConfig(Config):
+        """Flask config for the live E2E server (tmp DB, test agent key)."""
+
         TESTING = True
         VOSCUS_AGENT_KEYS = {AGENT_KEY: AGENT_ID}
         VOSCUS_ADMIN_KEY = "admin-secret"
@@ -60,7 +66,8 @@ def live_base_url(tmp_path):
             holder["port"] = server.server_port
             ready.set()
             server.serve_forever()
-        except BaseException as exc:  # noqa: BLE001 - surface startup errors to the test
+        except BaseException as exc:  # pylint: disable=broad-exception-caught
+            # Surface any server-startup error to the waiting test thread.
             failure["exc"] = exc
             ready.set()
 

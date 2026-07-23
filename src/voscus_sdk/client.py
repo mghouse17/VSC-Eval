@@ -1,24 +1,32 @@
 """The public entry point: :class:`VoscusClient`.
 
 Constructs the immutable :class:`~voscus_sdk.config.ClientConfig` and the
-:class:`~voscus_sdk.transport.http.HttpTransport`, and exposes the three resource
-namespaces (``decisions``, ``approvals``, ``executions``). The client is a
-context manager that closes the underlying httpx client on exit; its ``__repr__``
-never renders the API key.
+:class:`~voscus_sdk.transport.http.HttpTransport`, and exposes the resource
+namespaces (``decisions``, ``approvals``, ``executions``, plus local-only
+``sessions``/``runs``) together with thin top-level workflow wrappers. The client
+is a context manager that closes the underlying httpx client on exit; its
+``__repr__`` never renders the API key.
 """
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import httpx
 
 from voscus_sdk.config import ClientConfig
 from voscus_sdk.interceptors.base import Interceptor
 from voscus_sdk.logging import logger
+from voscus_sdk.models.approvals import Approval
+from voscus_sdk.models.decisions import EvaluationResponse
+from voscus_sdk.models.executions import Execution, ExecutionStatus
+from voscus_sdk.models.runs import Run, RunStatus
+from voscus_sdk.models.sessions import Session, SessionStatus
 from voscus_sdk.resources.approvals import Approvals
 from voscus_sdk.resources.decisions import Decisions
 from voscus_sdk.resources.executions import Executions
+from voscus_sdk.resources.runs import RunsResource
+from voscus_sdk.resources.sessions import SessionsResource
 from voscus_sdk.transport.http import HttpTransport
 
 __all__ = ["VoscusClient"]
@@ -77,11 +85,116 @@ class VoscusClient:
         self.decisions = Decisions(self._transport, self._config)
         self.approvals = Approvals(self._transport, self._config)
         self.executions = Executions(self._transport, self._config)
+        self.sessions = SessionsResource()  # local-only; no transport
+        self.runs = RunsResource()  # local-only; no transport
 
     @property
     def config(self) -> ClientConfig:
         """The immutable client configuration (api_key never rendered)."""
         return self._config
+
+    # ------------------------------------------------------------------
+    # High-level workflow wrappers.
+    # Each is a THIN convenience forwarder to the canonical resource method —
+    # no validation, dispatch, polling, or state logic lives here.
+    # ------------------------------------------------------------------
+
+    def start_session(
+        self, *, agent_name: str, metadata: Mapping[str, Any] | None = None
+    ) -> Session:
+        """Delegate to :meth:`sessions.start` (local-only correlation object)."""
+        return self.sessions.start(agent_name=agent_name, metadata=metadata)
+
+    def complete_session(
+        self, session: Session, *, status: SessionStatus = SessionStatus.ENDED
+    ) -> Session:
+        """Delegate to :meth:`sessions.complete`."""
+        return self.sessions.complete(session, status=status)
+
+    def start_run(
+        self, *, session: Session, objective: str, metadata: Mapping[str, Any] | None = None
+    ) -> Run:
+        """Delegate to :meth:`runs.start` (local-only correlation object)."""
+        return self.runs.start(session=session, objective=objective, metadata=metadata)
+
+    def complete_run(
+        self, run: Run, *, status: RunStatus, summary: str | None = None
+    ) -> Run:
+        """Delegate to :meth:`runs.complete`."""
+        return self.runs.complete(run, status=status, summary=summary)
+
+    def request_decision(
+        self,
+        action: Mapping[str, Any],
+        *,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> EvaluationResponse:
+        """Delegate to :meth:`decisions.request` (live ``POST /decisions``)."""
+        return self.decisions.request(
+            action, session_id=session_id, run_id=run_id, idempotency_key=idempotency_key
+        )
+
+    def wait_for_approval(
+        self, approval_id: str, *, timeout: float = 300.0, poll_interval: float = 2.0
+    ) -> Approval:
+        """Delegate to :meth:`approvals.wait` (bounded poll; pending route)."""
+        return self.approvals.wait(
+            approval_id, timeout=timeout, poll_interval=poll_interval
+        )
+
+    def report_execution_started(  # pylint: disable=too-many-arguments
+        self,
+        *,
+        action_id: str,
+        decision_id: str,
+        executor_type: str,
+        executor_id: str,
+        approval_id: str | None = None,
+        external_execution_id: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> Execution:
+        """Delegate to :meth:`executions.report_started` (pending route)."""
+        return self.executions.report_started(
+            action_id=action_id,
+            decision_id=decision_id,
+            executor_type=executor_type,
+            executor_id=executor_id,
+            approval_id=approval_id,
+            external_execution_id=external_execution_id,
+            metadata=metadata,
+            idempotency_key=idempotency_key,
+        )
+
+    def report_execution_result(  # pylint: disable=too-many-arguments
+        self,
+        execution_id: str,
+        *,
+        status: ExecutionStatus,
+        result_summary: str | None = None,
+        result_reference: str | None = None,
+        failure_code: str | None = None,
+        failure_summary: str | None = None,
+        cancellation_reason: str | None = None,
+        evidence: Mapping[str, Any] | None = None,
+        result_metadata: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> Execution:
+        """Delegate to :meth:`executions.report_result` (pending route)."""
+        return self.executions.report_result(
+            execution_id,
+            status=status,
+            result_summary=result_summary,
+            result_reference=result_reference,
+            failure_code=failure_code,
+            failure_summary=failure_summary,
+            cancellation_reason=cancellation_reason,
+            evidence=evidence,
+            result_metadata=result_metadata,
+            idempotency_key=idempotency_key,
+        )
 
     def close(self) -> None:
         """Close the underlying HTTP connection pool."""

@@ -20,6 +20,7 @@ from voscus_sdk.models.common import ResponseMeta, as_mapping, parse_datetime, p
 
 __all__ = [
     "ExecutionStatus",
+    "REPORTABLE_EXECUTION_STATUSES",
     "Execution",
     "ExecutionCreateRequest",
     "ExecutionResultRequest",
@@ -41,6 +42,21 @@ class ExecutionStatus(str, Enum):
     CANCELLED = "cancelled"
     TIMED_OUT = "timed_out"
     UNKNOWN = "unknown"
+
+
+# Statuses that report_execution_result may report as a final outcome from EXECUTING.
+# SUCCEEDED/FAILED/CANCELLED are terminal; TIMED_OUT/UNKNOWN are unresolved outcomes
+# a caller may report (the server later reconciles them). Any other ExecutionStatus
+# (PENDING/AUTHORIZED/EXECUTING) is not a reportable result.
+REPORTABLE_EXECUTION_STATUSES: frozenset["ExecutionStatus"] = frozenset(
+    {
+        ExecutionStatus.SUCCEEDED,
+        ExecutionStatus.FAILED,
+        ExecutionStatus.CANCELLED,
+        ExecutionStatus.TIMED_OUT,
+        ExecutionStatus.UNKNOWN,
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +162,7 @@ class ExecutionResultRequest:
     failure_code: str | None = None
     failure_summary: str | None = None
     observed_effects: Mapping[str, Any] | None = None
+    metadata: Mapping[str, Any] | None = None
 
     def to_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"succeeded": self.succeeded}
@@ -161,4 +178,6 @@ class ExecutionResultRequest:
                 payload["failure_summary"] = self.failure_summary
         if self.observed_effects is not None:
             payload["observed_effects"] = dict(self.observed_effects)
+        if self.metadata is not None:
+            payload["metadata"] = dict(self.metadata)
         return payload

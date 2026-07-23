@@ -143,6 +143,19 @@ class EvaluationResponse:  # pylint: disable=too-many-instance-attributes
             meta=meta,
         )
 
+    @property
+    def requires_approval(self) -> bool:
+        """True iff the server's decision is ``ESCALATE`` (needs a human approval).
+
+        A **derived, read-only convenience** accessor over the server's own decision
+        — computed solely as ``decision is DecisionOutcome.ESCALATE``. It is never
+        serialized, transmitted, or persisted, and is not part of the server
+        contract; the SDK never recomputes policy. Note the ``/decisions`` response
+        carries no ``approval_id``, so the caller must supply one to
+        ``wait_for_approval`` out-of-band.
+        """
+        return self.decision is DecisionOutcome.ESCALATE
+
 
 def _require_outcome(value: Any, *, field: str) -> DecisionOutcome:
     outcome = parse_enum(DecisionOutcome, value, field=field, allow_none=False)

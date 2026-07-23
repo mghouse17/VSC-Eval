@@ -13,6 +13,8 @@ import httpx
 
 from voscus_sdk.client import VoscusClient
 from voscus_sdk.config import ClientConfig
+from voscus_sdk.resources.approvals import Approvals
+from voscus_sdk.resources.executions import Executions
 from voscus_sdk.transport.http import HttpTransport
 
 BASE_URL = "https://voscus.test"
@@ -154,3 +156,83 @@ def sample_action() -> dict[str, Any]:
         "target_system": "github",
         "target_resource": "repo:org/project",
     }
+
+
+def approval_body(
+    *, status: str = "pending", approval_id: str = "ap_1", **overrides: Any
+) -> dict[str, Any]:
+    """A canonical Approval response body."""
+    body: dict[str, Any] = {
+        "approval_id": approval_id,
+        "decision_id": "dec_1",
+        "action_id": "act_1",
+        "status": status,
+        "reviewer": None,
+        "requested_at": "2026-07-22T10:00:00Z",
+    }
+    body.update(overrides)
+    return body
+
+
+def execution_body(
+    *, status: str = "executing", execution_id: str = "ex_1", **overrides: Any
+) -> dict[str, Any]:
+    """A canonical Execution response body."""
+    body: dict[str, Any] = {
+        "execution_id": execution_id,
+        "action_id": "act_1",
+        "decision_id": "dec_1",
+        "status": status,
+    }
+    body.update(overrides)
+    return body
+
+
+class FakeClock:
+    """Deterministic monotonic clock + sleeper for polling tests (no real sleep).
+
+    ``time()`` returns the current value; ``sleep(seconds)`` records the delay and
+    advances the clock by exactly that amount — modelling monotonic time so a
+    bounded polling loop terminates deterministically.
+    """
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def time(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def make_approvals(
+    handler: Handler,
+    *,
+    clock: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
+    config: ClientConfig | None = None,
+) -> Any:
+    """An Approvals resource over a MockTransport, with injected clock/sleep."""
+    cfg = config or ClientConfig(api_key=API_KEY, base_url=BASE_URL)
+    # No-op transport sleep so transport-level retries never really sleep in tests.
+    transport = HttpTransport(
+        cfg, transport=httpx.MockTransport(handler), sleep=lambda _d: None
+    )
+    kwargs: dict[str, Any] = {}
+    if clock is not None:
+        kwargs["clock"] = clock
+    if sleep is not None:
+        kwargs["sleep"] = sleep
+    return Approvals(transport, cfg, **kwargs)
+
+
+def make_executions(handler: Handler, *, config: ClientConfig | None = None) -> Any:
+    """An Executions resource over a MockTransport (pending-route fixtures)."""
+    cfg = config or ClientConfig(api_key=API_KEY, base_url=BASE_URL)
+    transport = HttpTransport(
+        cfg, transport=httpx.MockTransport(handler), sleep=lambda _d: None
+    )
+    return Executions(transport, cfg)

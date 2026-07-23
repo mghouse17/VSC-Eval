@@ -28,7 +28,7 @@ from voscus_sdk.transport.retries import RetryPolicy
 
 
 def _policy(**kwargs):
-    defaults = dict(max_retries=2, base_delay=0.25, max_delay=4.0, rng=MaxJitterRng())
+    defaults = {"max_retries": 2, "base_delay": 0.25, "max_delay": 4.0, "rng": MaxJitterRng()}
     defaults.update(kwargs)
     return RetryPolicy(**defaults)
 

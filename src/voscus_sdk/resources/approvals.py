@@ -10,21 +10,56 @@ resource is ready the moment the server route lands. See the support matrix in
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+import math
+import time
+from typing import Any, Callable, Mapping
 from urllib.parse import urlencode
 
+from voscus_sdk.config import ClientConfig
+from voscus_sdk.exceptions import (
+    VoscusApprovalCancelledError,
+    VoscusApprovalExpiredError,
+    VoscusApprovalRejectedError,
+    VoscusApprovalWaitTimeoutError,
+    VoscusConfigError,
+)
 from voscus_sdk.identifiers import generate_idempotency_key
-from voscus_sdk.models.approvals import Approval
+from voscus_sdk.models.approvals import Approval, ApprovalStatus
 from voscus_sdk.resources.base import Resource
+from voscus_sdk.transport.http import HttpTransport
 
 __all__ = ["Approvals"]
 
 
-class Approvals(Resource):
-    """Client for the (future) approvals endpoints.
+def _validate_positive_finite(name: str, value: Any) -> None:
+    """Raise VoscusConfigError unless ``value`` is a positive, finite real number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise VoscusConfigError(f"{name} must be a positive, finite number")
+    if not math.isfinite(value) or value <= 0:
+        raise VoscusConfigError(f"{name} must be a positive, finite number")
 
-    Requires a future server route — see module docstring.
+
+class Approvals(Resource):
+    """Client for the (future) approvals endpoints, plus bounded approval polling.
+
+    Requires a future server route — see module docstring. The monotonic ``clock``
+    and ``sleep`` used by :meth:`wait` are injected via this constructor (an
+    internal test seam), keeping the public ``wait`` signature free of them.
     """
+
+    __slots__ = ("_clock", "_sleep")
+
+    def __init__(
+        self,
+        transport: HttpTransport,
+        config: ClientConfig,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        super().__init__(transport, config)
+        self._clock = clock
+        self._sleep = sleep
 
     def list(
         self,
@@ -56,6 +91,60 @@ class Approvals(Resource):
         """Fetch one approval — ``GET /approvals/{id}`` (future server route)."""
         response = self._transport.request("GET", f"/approvals/{approval_id}")
         return Approval.from_response(response.body, meta=self._meta(response))
+
+    def wait(
+        self,
+        approval_id: str,
+        *,
+        timeout: float = 300.0,
+        poll_interval: float = 2.0,
+    ) -> Approval:
+        """Poll ``GET /approvals/{id}`` until a terminal status or the deadline.
+
+        Option-B contract: **returns the `Approval` only when APPROVED**; a terminal
+        REJECTED/EXPIRED/CANCELLED raises the corresponding typed exception; and the
+        client-side deadline raises :class:`VoscusApprovalWaitTimeoutError` — which is
+        **distinct** from the server-side ``EXPIRED`` status. ``timeout`` and
+        ``poll_interval`` must be positive and finite (no unbounded waiting).
+
+        Bounded, monotonic loop; performs no sleep before the first request, no
+        request once the deadline is known elapsed, and never sleeps past the
+        remaining deadline. (Pending server route — 404 today.)
+        """
+        _validate_positive_finite("timeout", timeout)
+        _validate_positive_finite("poll_interval", poll_interval)
+        started_at = self._clock()
+        deadline = started_at + timeout
+        last_status: ApprovalStatus | None = None
+        while True:
+            approval = self.get(approval_id)  # first read happens before any sleep
+            status = approval.status
+            if status is ApprovalStatus.APPROVED:
+                return approval
+            if status is ApprovalStatus.REJECTED:
+                raise VoscusApprovalRejectedError(
+                    "approval was rejected", approval=approval, approval_id=approval_id
+                )
+            if status is ApprovalStatus.EXPIRED:
+                raise VoscusApprovalExpiredError(
+                    "approval expired (server-side)", approval=approval,
+                    approval_id=approval_id,
+                )
+            if status is ApprovalStatus.CANCELLED:
+                raise VoscusApprovalCancelledError(
+                    "approval was cancelled", approval=approval, approval_id=approval_id
+                )
+            # Non-terminal (PENDING): decide whether to keep waiting.
+            last_status = status
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise VoscusApprovalWaitTimeoutError(
+                    f"approval {approval_id} not resolved within {timeout}s",
+                    approval_id=approval_id,
+                    elapsed=self._clock() - started_at,
+                    last_status=last_status,
+                )
+            self._sleep(min(poll_interval, remaining))
 
     def approve(  # pylint: disable=too-many-arguments
         self,

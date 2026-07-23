@@ -23,6 +23,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from voscus_sdk.exceptions import VoscusValidationError
+from voscus_sdk.logging import logger
 from voscus_sdk.models.decisions import EvaluationResponse
 from voscus_sdk.resources.base import Resource
 
@@ -31,6 +32,39 @@ __all__ = ["Decisions"]
 
 class Decisions(Resource):
     """Client for the live ``/decisions`` and ``/evaluate`` endpoints."""
+
+    def request(
+        self,
+        action: Mapping[str, Any],
+        *,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> EvaluationResponse:
+        """High-level decision request — composes :meth:`create` (``POST /decisions``).
+
+        Returns the server's :class:`EvaluationResponse`; use its derived
+        ``requires_approval`` property (True iff the decision is ESCALATE) to decide
+        whether to wait for an approval.
+
+        ``session_id``/``run_id`` are **correlation-only**: they are attached to the
+        SDK's structured log for this call and are **never** sent to the server
+        (the ``/decisions`` contract accepts only ``{"action": ...}``; unknown
+        top-level and Action fields are rejected). They imply no server-side linkage.
+        """
+        response = self.create(action, idempotency_key=idempotency_key)
+        # Correlation ids are logged ONLY — never transmitted.
+        logger.info(
+            "voscus_sdk.decision_requested",
+            extra={
+                "session_id": session_id,
+                "run_id": run_id,
+                "decision": response.decision.value,
+                "requires_approval": response.requires_approval,
+                "request_id": response.request_id,
+            },
+        )
+        return response
 
     def create(
         self,

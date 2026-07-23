@@ -33,6 +33,11 @@ __all__ = [
     "VoscusExecutionTransitionError",
     "VoscusServerError",
     "VoscusServiceUnavailableError",
+    "VoscusApprovalError",
+    "VoscusApprovalRejectedError",
+    "VoscusApprovalExpiredError",
+    "VoscusApprovalCancelledError",
+    "VoscusApprovalWaitTimeoutError",
     "map_error",
 ]
 
@@ -166,6 +171,74 @@ class VoscusServerError(VoscusAPIError):
 
 class VoscusServiceUnavailableError(VoscusAPIError):
     """502/503/504 — the service is temporarily unavailable (gateway/upstream)."""
+
+
+# ---------------------------------------------------------------------------
+# Approval-wait outcomes (client-side; raised by approvals.wait / wait_for_approval)
+# ---------------------------------------------------------------------------
+# These are NOT envelope-mapped API errors — they represent the terminal outcome
+# of the Option-B approval-wait contract. Payloads are typed ``Any`` to avoid an
+# import cycle with voscus_sdk.models.approvals (which imports this module).
+
+
+class VoscusApprovalError(VoscusError):
+    """Base class for the terminal outcomes of ``wait_for_approval`` (Option B).
+
+    Carries the ``approval_id`` the caller waited on.
+    """
+
+    def __init__(self, message: str, *, approval_id: str | None = None) -> None:
+        super().__init__(message)
+        self.approval_id = approval_id
+
+
+class _VoscusApprovalTerminalError(VoscusApprovalError):
+    """Shared base for a non-approved *terminal* approval status.
+
+    Carries the terminal ``Approval`` model (typed ``Any`` to avoid a cycle).
+    """
+
+    def __init__(
+        self, message: str, *, approval: Any = None, approval_id: str | None = None
+    ) -> None:
+        super().__init__(message, approval_id=approval_id)
+        self.approval = approval
+
+
+class VoscusApprovalRejectedError(_VoscusApprovalTerminalError):
+    """The awaited approval reached terminal status ``REJECTED``."""
+
+
+class VoscusApprovalExpiredError(_VoscusApprovalTerminalError):
+    """The awaited approval reached terminal status ``EXPIRED`` (server-side expiry).
+
+    Distinct from a client-side polling timeout (:class:`VoscusApprovalWaitTimeoutError`).
+    """
+
+
+class VoscusApprovalCancelledError(_VoscusApprovalTerminalError):
+    """The awaited approval reached terminal status ``CANCELLED``."""
+
+
+class VoscusApprovalWaitTimeoutError(VoscusApprovalError):
+    """The client-side polling deadline elapsed before a terminal status.
+
+    A *client* condition — deliberately distinct from the server-side ``EXPIRED``
+    status (:class:`VoscusApprovalExpiredError`). ``last_status`` is the last
+    non-terminal status observed (typed ``Any``); ``elapsed`` is seconds waited.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        approval_id: str | None = None,
+        elapsed: float | None = None,
+        last_status: Any = None,
+    ) -> None:
+        super().__init__(message, approval_id=approval_id)
+        self.elapsed = elapsed
+        self.last_status = last_status
 
 
 # ---------------------------------------------------------------------------

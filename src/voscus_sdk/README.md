@@ -35,18 +35,92 @@ response parsing are implemented and unit-tested against mocked responses — bu
 their **server routes do not exist yet**. Calling them against a live server
 returns `404`, which the SDK raises as `VoscusNotFoundError`.
 
+There is also a **high-level workflow surface**: local-only `sessions`/`runs`
+correlation helpers (no HTTP, no persistence), a live `decisions.request`, and
+pending-route `approvals.wait` / `executions.report_started` /
+`executions.report_result`. Each top-level `client.<verb>` method is a thin wrapper
+that delegates to the canonical resource method below.
+
 | Resource | Method | Intended endpoint | Status |
 |---|---|---|---|
+| `sessions` | `start / complete(…)` — also `client.start_session/complete_session` | *(none — local)* | **Local-only, non-persisted** correlation object |
+| `runs` | `start / complete(…)` — also `client.start_run/complete_run` | *(none — local)* | **Local-only, non-persisted** correlation object |
 | `decisions` | `create(action, *, idempotency_key=None)` | `POST /decisions` | **Live** — evaluates + persists |
 | `decisions` | `evaluate(action)` | `POST /evaluate` | **Live** — preview, no persistence |
-| `approvals` | `list(*, project_id=None, status=None)` | `GET /approvals` | Requires a future server route |
-| `approvals` | `get(approval_id)` | `GET /approvals/{id}` | Requires a future server route |
-| `approvals` | `approve(approval_id, *, reviewer, …)` | `POST /approvals/{id}/approve` | Requires a future server route |
-| `approvals` | `reject(approval_id, *, reviewer, …)` | `POST /approvals/{id}/reject` | Requires a future server route |
-| `executions` | `create(action_id, request)` | `POST /actions/{id}/executions` | Requires a future server route |
-| `executions` | `get(execution_id)` | `GET /executions/{id}` | Requires a future server route |
-| `executions` | `authorize/start/complete/fail/cancel/reconcile(execution_id, …)` | `PATCH /executions/{id}` | Requires a future server route |
-| `executions` | `retry(execution_id)` | `POST /executions/{id}/retry` | Requires a future server route |
+| `decisions` | `request(action, *, session_id=None, run_id=None, …)` — also `client.request_decision` | `POST /decisions` | **Live** — composes `create`; exposes derived `requires_approval` |
+| `approvals` | `wait(approval_id, *, timeout=300.0, poll_interval=2.0)` — also `client.wait_for_approval` | `GET /approvals/{id}` (bounded poll) | Requires a future server route |
+| `approvals` | `list / get / approve / reject(…)` | `GET`/`POST /approvals[...]` | Requires a future server route |
+| `executions` | `report_started(*, action_id, decision_id, executor_type, executor_id, …)` — also `client.report_execution_started` | `POST /actions/{id}/executions` → `PATCH /executions/{id}` ×2 | Requires a future server route |
+| `executions` | `report_result(execution_id, *, status, …)` — also `client.report_execution_result` | `PATCH /executions/{id}` | Requires a future server route |
+| `executions` | `create / get / authorize / start / complete / fail / cancel / confirm_cancelled / mark_timed_out / mark_unknown / reconcile / retry(…)` | `POST`/`GET`/`PATCH /executions[...]` | Requires a future server route |
+
+**Local-only semantics.** `Session`/`Run` ids are client-generated (`sess_…`/`run_…`)
+and never sent to the server; their timestamps are SDK-local convenience metadata,
+**not** authoritative server timestamps, and must not be compared with server
+lifecycle timestamps. `session_id`/`run_id` passed to `request_decision` are
+**correlation-only** — logged, never transmitted (the server accepts no such field).
+
+## End-to-end workflow
+
+The high-level methods compose the lower-level resources. Only `request_decision`
+is live today; approval waiting and execution reporting target **pending server
+routes** (they raise `VoscusNotFoundError` against the current server), and
+sessions/runs are **local-only** correlation helpers.
+
+```python
+from voscus_sdk import (
+    VoscusClient, DecisionOutcome, ExecutionStatus, RunStatus, SessionStatus,
+    VoscusApprovalRejectedError, VoscusApprovalExpiredError,
+    VoscusApprovalCancelledError, VoscusApprovalWaitTimeoutError,
+)
+
+with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as client:
+    # Local-only correlation (no HTTP; ids are client-side only):
+    session = client.start_session(agent_name="claude-code", metadata={"repo": "org/x"})
+    run = client.start_run(session=session, objective="Update repository configuration")
+
+    # Live decision (POST /decisions). session_id/run_id are logged, never sent:
+    decision = client.request_decision(action, session_id=session.session_id,
+                                       run_id=run.run_id)
+
+    if decision.decision is DecisionOutcome.BLOCK:
+        client.complete_run(run, status=RunStatus.CANCELLED, summary="blocked by policy")
+        client.complete_session(session, status=SessionStatus.ENDED)
+        return
+
+    if decision.requires_approval:  # derived: decision is ESCALATE
+        try:
+            # The /decisions response carries no approval_id today — supply it
+            # out-of-band. Client timeout (below) is distinct from server EXPIRED.
+            client.wait_for_approval(approval_id, timeout=300.0, poll_interval=2.0)
+        except (VoscusApprovalRejectedError, VoscusApprovalExpiredError,
+                VoscusApprovalCancelledError, VoscusApprovalWaitTimeoutError) as exc:
+            client.complete_run(run, status=RunStatus.CANCELLED, summary=str(exc))
+            client.complete_session(session, status=SessionStatus.ENDED)
+            return
+
+    # Report execution start (pending route) — server-confirmed EXECUTING:
+    execution = client.report_execution_started(
+        action_id=action_id, decision_id=decision.request_id,
+        executor_type="connector", executor_id="gh1",
+        external_execution_id="tool-call-123",
+    )
+
+    # Report the terminal result (pending route) — status must be terminal:
+    client.report_execution_result(
+        execution.execution_id, status=ExecutionStatus.SUCCEEDED,
+        result_summary="Configuration updated", result_metadata={"commit": "abc123"},
+    )
+
+    client.complete_run(run, status=RunStatus.SUCCEEDED, summary="done")
+    client.complete_session(session, status=SessionStatus.ENDED)
+```
+
+`wait_for_approval` returns the `Approval` **only** when APPROVED; every other
+terminal state raises a typed exception (`…Rejected/…Expired/…Cancelled`), and the
+client-side deadline raises `VoscusApprovalWaitTimeoutError` — **distinct** from the
+server-side `EXPIRED` status. Polling is bounded (positive, finite `timeout`; no
+"wait forever") and uses a monotonic clock.
 
 ## Exceptions
 
@@ -58,6 +132,13 @@ All errors subclass `VoscusError`. Transport failures raise
 `VoscusExecutionTransitionError`, `VoscusServerError`, and
 `VoscusServiceUnavailableError`. Each API error carries `status_code`, `code`,
 and `request_id`.
+
+The approval-wait contract adds a client-side family under
+`VoscusApprovalError(VoscusError)`: `VoscusApprovalRejectedError`,
+`VoscusApprovalExpiredError`, `VoscusApprovalCancelledError` (the terminal
+non-approved statuses, each carrying the `Approval`), and
+`VoscusApprovalWaitTimeoutError` (the client polling deadline — **not** a server
+expiry). Local session/run validation raises `VoscusValidationError`.
 
 ## Retry semantics
 

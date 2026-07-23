@@ -26,7 +26,8 @@ def test_client_exposes_all_resource_namespaces():
 
 def test_client_is_a_context_manager_that_closes_httpx():
     client = make_client(_ok_handler)
-    inner = client._transport._client  # noqa: SLF001 - white-box close check
+    # White-box close check.
+    inner = client._transport._client  # pylint: disable=protected-access
     assert inner.is_closed is False
     with client:
         pass
