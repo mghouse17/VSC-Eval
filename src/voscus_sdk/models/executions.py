@@ -1,11 +1,10 @@
 """Typed models and request payloads for Execution records.
 
 Mirrors the server's canonical Execution shape and eight-valued status
-vocabulary. Like approvals, there is **no live executions HTTP route yet** — the
-models parse mocked responses today and the request models build the payloads a
-future server route will accept ("requires a future server route"). Execution
-state is never computed locally; the SDK only serializes intent and parses
-server results.
+vocabulary. The executions HTTP routes are live (create/get/transitions); these
+models parse the server's responses and build the request payloads the routes
+accept. Execution state is never computed locally; the SDK only serializes intent
+and parses server results.
 """
 
 from __future__ import annotations

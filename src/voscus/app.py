@@ -10,10 +10,12 @@ from werkzeug.exceptions import HTTPException
 from voscus.config import Config
 from voscus.connectors.github import GitHubConnector, GitHubWebhookVerifier
 from voscus.db import DatabaseService, connect_db, initialize_db
+from voscus.db.execution_service import ExecutionService
 from voscus.policy_provider import PolicyProvider
 from voscus.routes.admin import admin_blueprint
 from voscus.routes.decisions import decisions_blueprint
 from voscus.routes.evaluate import evaluate_blueprint, register_completion_logger
+from voscus.routes.executions import executions_blueprint
 from voscus.routes.health import health_blueprint
 from voscus.routes.support import error_response, inject_request_id
 from voscus.routes.webhooks_github import webhooks_github_blueprint
@@ -45,6 +47,10 @@ def create_app(config_object: type[Config] = Config) -> Flask:
     initialize_db(db_conn)
     svc = DatabaseService(db_conn)
     app.config["VOSCUS_DB_SERVICE"] = svc
+    # ExecutionService shares the single process connection (Phase 0 single-worker).
+    # It is the sole owner of execution-state transitions; the executions routes
+    # wrap it and never mutate execution state directly.
+    app.config["VOSCUS_EXECUTION_SERVICE"] = ExecutionService(db_conn)
     atexit.register(svc.close)  # close() is idempotent; safe for reloader
 
     provider = PolicyProvider.from_file(app.config["VOSCUS_POLICY_PATH"])
@@ -67,6 +73,7 @@ def create_app(config_object: type[Config] = Config) -> Flask:
     app.register_blueprint(decisions_blueprint)
     app.register_blueprint(admin_blueprint)
     app.register_blueprint(evaluate_blueprint)
+    app.register_blueprint(executions_blueprint)
     app.register_blueprint(webhooks_github_blueprint)
     register_completion_logger(app)
 

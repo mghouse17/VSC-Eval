@@ -13,6 +13,9 @@ conventions shared across them.
 | `/health` | GET | none | no | Liveness/readiness probe |
 | `/decisions` | POST | agent API key | **yes** | Authenticated, audited evaluation (agent self-report) |
 | `/evaluate` | POST | agent API key | **no** | Unverified preview evaluation |
+| `/actions/{action_id}/executions` | POST | agent API key | **yes** | Create a PENDING execution for an action |
+| `/executions/{execution_id}` | PATCH | agent API key | **yes** | Apply one execution lifecycle transition |
+| `/executions/{execution_id}` | GET | agent API key | no (read) | Fetch one execution record |
 | `/webhooks/github` | POST | GitHub HMAC signature | **yes** | Verified, connector-observed evaluation |
 | `/admin/reload-policy` | POST | admin key | no | Hot-reload the active policy file |
 
@@ -274,6 +277,99 @@ returns `200 duplicate` with no duplicate record. Signature verification proves
 **body authenticity, not freshness**: a richer replay-window (verified-body
 fingerprint + receipt time + a bounded per-configuration dedup window — the
 verifier already exposes `body_fingerprint`) is a Phase 1 follow-up.
+
+---
+
+## Executions
+
+The execution routes expose the canonical execution lifecycle owned by
+`ExecutionService` (the single authoritative state machine). Routes validate
+request structure, agent+action ownership, and cross-resource linkage, then
+delegate every state change to the service — they never fabricate state or
+reproduce the transition matrix. Authentication uses the same agent API key as
+`/decisions`; **ownership** is derived from the target action's `agent_id` (the
+authenticated agent must own the action).
+
+Request IDs are **header-only** (`X-Request-ID`); a body `request_id` is rejected
+as an unknown field. All responses are a flat execution JSON object plus a
+top-level `request_id` (the HTTP envelope id).
+
+### POST /actions/{action_id}/executions — create (201, replay 200)
+
+Creates a `PENDING` execution. Body:
+
+```json
+{ "executor_type": "claude_code", "executor_id": "tool-call-123",
+  "decision_id": "<uuid>", "approval_id": "<uuid|omitted>",
+  "project_id": "<uuid|omitted>", "metadata": { } }
+```
+
+- **Required:** `executor_type`, `executor_id`, `decision_id`. **Optional:**
+  `approval_id`, `project_id`, `metadata`. Any other top-level field → `400 invalid_request`.
+- **Linkage (validated before insert):** `decision.action_id` must equal the path
+  `action_id` (else `409 decision_action_mismatch`); a supplied `approval_id` must
+  belong to the decision (`409 approval_decision_mismatch`); a supplied `project_id`
+  must match the canonical action/decision project when present (`409 project_mismatch`),
+  or, when none exists, must reference an existing project (`404 project_not_found`).
+- **Idempotency:** an `Idempotency-Key` header dedups on `(project_id, key)` — the
+  same key + same request returns the existing execution (**200**, `Location` set);
+  the same key + a materially different request → `409 idempotency_conflict`.
+- **Response:** `201 Created` (new) or `200 OK` (idempotent replay), both with a
+  `Location: /executions/{execution_id}` header and the canonical execution body.
+
+### PATCH /executions/{execution_id} — transition (200)
+
+Applies exactly one transition, selected by the `transition` verb:
+
+```json
+{ "transition": "complete", "succeeded": true,
+  "result_summary": "…", "result_reference": "commit:abc" }
+```
+
+| `transition` | Extra fields | Effect |
+|---|---|---|
+| `authorize` | — | PENDING → AUTHORIZED |
+| `start` | — | AUTHORIZED → EXECUTING |
+| `complete` | `succeeded`(=true), `result_summary?`, `result_reference?`, `observed_effects?` | EXECUTING → SUCCEEDED |
+| `fail` | `succeeded`(=false), `failure_code`, `failure_summary?`, `observed_effects?` | → FAILED |
+| `cancel` | `cancellation_reason?` | PENDING/AUTHORIZED → CANCELLED |
+| `confirm_cancelled` | `cancellation_reason?` | EXECUTING → CANCELLED |
+| `mark_timed_out` | — | EXECUTING → TIMED_OUT |
+| `mark_unknown` | — | EXECUTING → UNKNOWN |
+| `reconcile` | `succeeded`, `result_summary?`/`failure_code?`, `observed_effects?` | TIMED_OUT/UNKNOWN → SUCCEEDED/FAILED |
+
+- The body carries **no** `expected_status`; compare-and-swap is server-owned.
+  `operation`/`expected_status` and any field not listed for the verb → `400 invalid_request`.
+- `succeeded` (sent by the SDK for complete/fail) must corroborate the verb —
+  `complete`+`succeeded=false` or `fail`+`succeeded=true` → `400 invalid_request`.
+- **Transition-time `metadata` is not supported** (metadata is create-only), and
+  `mark_timed_out`/`mark_unknown` accept no result/evidence fields — such fields → `400`.
+- **Idempotency:** transitions are **CAS-protected but not `Idempotency-Key`
+  deduplicated**. A repeated request after a successful but unobserved response may
+  return a transition conflict (`409 invalid_execution_transition` /
+  `409 stale_execution_state`) rather than replaying the original response.
+
+### GET /executions/{execution_id} — read (200)
+
+Returns the canonical execution record only (linkage ids + stored fields). It does
+**not** include the audit trail or expanded related objects. `404 execution_not_found`
+when absent (or not owned by the caller: `403 agent_id_mismatch`).
+
+### Execution error codes
+
+| Status | code | When |
+|---|---|---|
+| 400 | `invalid_request` | malformed/unknown/irrelevant field, contradictory `succeeded`, invalid verb |
+| 404 | `execution_not_found` / `action_not_found` / `decision_not_found` / `approval_not_found` / `project_not_found` | referenced resource absent |
+| 403 | `agent_id_mismatch` | the agent does not own the action |
+| 409 | `decision_action_mismatch` / `approval_decision_mismatch` / `project_mismatch` | incoherent create linkage |
+| 409 | `invalid_execution_transition` | transition not allowed from the current state |
+| 409 | `stale_execution_state` | a compare-and-swap lost (concurrent change) |
+| 409 | `idempotency_conflict` | key reused for a materially different create |
+| 409 | `approval_required` / `approval_expired` | ESCALATE authorization not satisfied |
+| 403 | `execution_not_authorized` | decision disposition forbids execution |
+
+`retry` (`POST /executions/{id}/retry`) is **not implemented** in this repository.
 
 ---
 

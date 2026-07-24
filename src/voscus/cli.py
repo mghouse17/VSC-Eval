@@ -17,6 +17,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from voscus.db.errors import (
     ApprovalError,
@@ -24,6 +25,7 @@ from voscus.db.errors import (
     AuditValidationError,
     DatabaseConfigurationError,
 )
+from voscus.db.execution_service import ExecutionService
 from voscus.db.service import DatabaseService
 from voscus.db.store import DatabaseError, connect_db, is_schema_current
 from voscus.engine.action_schema import ActionValidationError, build_action_from_agent_input
@@ -41,6 +43,9 @@ _log = logging.getLogger("voscus.cli.evaluate")
 EXIT_OK = 0
 EXIT_ENGINE_ERROR = 1
 EXIT_USAGE_ERROR = 2
+# Distinct from EXIT_ENGINE_ERROR so scripts can tell a missing execution
+# (a normal absence) apart from an operational/database failure.
+EXIT_NOT_FOUND = 3
 
 _INVALID_ACTION_MESSAGE = "error: invalid action JSON"
 
@@ -479,7 +484,117 @@ def _cmd_audit_log(  # pylint: disable=too-many-locals,too-many-return-statement
     return EXIT_OK
 
 
-def build_parser() -> argparse.ArgumentParser:
+# ---------------------------------------------------------------------------
+# executions (read-only inspection)
+# ---------------------------------------------------------------------------
+
+# Internal/sensitive columns never surfaced by the CLI: request_id and
+# request_fingerprint (tracing internals) and idempotency_key.
+_EXECUTION_CLI_FIELDS = (
+    "execution_id", "status", "action_id", "decision_id", "approval_id", "project_id",
+    "session_id", "run_id", "executor_type", "executor_id", "attempt_number",
+    "retry_of_execution_id", "created_at", "authorized_at", "started_at", "completed_at",
+    "timed_out_at", "unknown_at", "cancelled_at", "last_reconciliation_attempt_at",
+    "result_summary", "result_reference", "failure_code", "failure_summary",
+    "cancellation_reason",
+)
+
+
+def _execution_to_cli_dict(execution: Any, *, show_metadata: bool) -> dict[str, Any]:
+    """Stable, safe JSON key set for an execution record.
+
+    metadata/observed_effects are omitted entirely unless show_metadata is set
+    (never emitted as null/{} implying emptiness) because they may carry
+    caller-supplied values.
+    """
+    d = execution.to_dict()
+    record = {key: d[key] for key in _EXECUTION_CLI_FIELDS}
+    if show_metadata:
+        record["metadata"] = d["metadata"]
+        record["observed_effects"] = d["observed_effects"]
+    return record
+
+
+def _print_execution_human(execution: Any, *, show_metadata: bool) -> None:
+    d = execution.to_dict()
+
+    def cell(value: Any) -> str:
+        return "-" if value is None else _sanitize_table_cell(str(value))
+
+    lines = [
+        f"Execution:   {cell(d['execution_id'])}",
+        f"Status:      {cell(d['status'])}",
+        f"Action:      {cell(d['action_id'])}",
+        f"Decision:    {cell(d['decision_id'])}",
+        f"Approval:    {cell(d['approval_id'])}",
+        f"Project:     {cell(d['project_id'])}",
+        f"Executor:    {cell(d['executor_type'])} / {cell(d['executor_id'])}",
+        f"Attempt:     {cell(d['attempt_number'])}",
+        f"Retry of:    {cell(d['retry_of_execution_id'])}",
+        f"Created:     {cell(d['created_at'])}",
+        f"Authorized:  {cell(d['authorized_at'])}",
+        f"Started:     {cell(d['started_at'])}",
+        f"Completed:   {cell(d['completed_at'])}",
+    ]
+    for label, key in (
+        ("Result:     ", "result_summary"), ("Result ref: ", "result_reference"),
+        ("Failure:    ", "failure_code"), ("Failure msg:", "failure_summary"),
+        ("Cancelled:  ", "cancellation_reason"),
+    ):
+        if d[key] is not None:
+            lines.append(f"{label} {cell(d[key])}")
+    if show_metadata:
+        lines.append(
+            f"Metadata:    {_sanitize_table_cell(json.dumps(d['metadata'], sort_keys=True))}"
+        )
+        lines.append(
+            "Observed:    "
+            + _sanitize_table_cell(json.dumps(d["observed_effects"], sort_keys=True))
+        )
+    print("\n".join(lines))
+
+
+def _cmd_executions_get(args: argparse.Namespace) -> int:
+    try:
+        UUID(args.execution_id)
+    except (ValueError, TypeError, AttributeError):
+        print("error: invalid execution id", file=sys.stderr)
+        return EXIT_USAGE_ERROR
+
+    try:
+        # Inspection performs no writes — open genuinely read-only (SQLite mode=ro).
+        svc = _open_db_service(_resolve_db_path(args.db), read_only=True)
+    except DatabaseConfigurationError:
+        print("error: database is not available", file=sys.stderr)
+        return EXIT_ENGINE_ERROR
+
+    try:
+        try:
+            execution = ExecutionService(svc.connection).get_execution(args.execution_id)
+        except (DatabaseError, sqlite3.Error):
+            print("error: database operation failed", file=sys.stderr)
+            return EXIT_ENGINE_ERROR
+        except Exception:  # pylint: disable=broad-except
+            print("error: internal error", file=sys.stderr)
+            return EXIT_ENGINE_ERROR
+    finally:
+        svc.close()
+
+    if execution is None:
+        print("error: execution not found", file=sys.stderr)
+        return EXIT_NOT_FOUND
+
+    if args.json:
+        print(json.dumps(
+            _execution_to_cli_dict(execution, show_metadata=args.show_metadata),
+            indent=2, sort_keys=True,
+        ))
+    else:
+        _print_execution_human(execution, show_metadata=args.show_metadata)
+    return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-locals
     parser = argparse.ArgumentParser(prog="voscus", description="Voscus Core command-line tools")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -579,6 +694,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Database path (default: $VOSCUS_DB_PATH or data/voscus.db)",
     )
     log_parser.set_defaults(func=_cmd_audit_log)
+
+    executions_parser = subparsers.add_parser(
+        "executions", help="Inspect execution records (read-only)"
+    )
+    executions_subparsers = executions_parser.add_subparsers(
+        dest="executions_command", required=True
+    )
+    get_parser = executions_subparsers.add_parser("get", help="Show one execution by id")
+    get_parser.add_argument("execution_id", metavar="ID", help="Execution ID (UUID)")
+    get_parser.add_argument(
+        "--db", metavar="PATH", default=None,
+        help="Database path (default: $VOSCUS_DB_PATH or data/voscus.db)",
+    )
+    get_parser.add_argument("--json", action="store_true", help="Print the result as JSON")
+    get_parser.add_argument(
+        "--show-metadata", dest="show_metadata", action="store_true",
+        help="Include execution metadata and observed_effects (may contain sensitive values)",
+    )
+    get_parser.set_defaults(func=_cmd_executions_get)
 
     return parser
 

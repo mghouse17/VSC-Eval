@@ -29,17 +29,19 @@ with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as 
 
 ## Support matrix
 
-`decisions` is end-to-end functional against today's server. The `approvals` and
-`executions` resources are **client contract complete** — request building and
-response parsing are implemented and unit-tested against mocked responses — but
-their **server routes do not exist yet**. Calling them against a live server
-returns `404`, which the SDK raises as `VoscusNotFoundError`.
+`decisions` and `executions` are end-to-end functional against today's server —
+the one exception is `executions.retry` (`POST /executions/{id}/retry`), whose
+server route is not implemented yet. The `approvals` resource is **client contract
+complete** — request building and response parsing are implemented and unit-tested
+against mocked responses — but its **server routes do not exist yet**. Calling a
+pending route against a live server returns `404`, which the SDK raises as
+`VoscusNotFoundError`.
 
 There is also a **high-level workflow surface**: local-only `sessions`/`runs`
-correlation helpers (no HTTP, no persistence), a live `decisions.request`, and
-pending-route `approvals.wait` / `executions.report_started` /
-`executions.report_result`. Each top-level `client.<verb>` method is a thin wrapper
-that delegates to the canonical resource method below.
+correlation helpers (no HTTP, no persistence), a live `decisions.request`, live
+`executions.report_started` / `executions.report_result`, and pending-route
+`approvals.wait`. Each top-level `client.<verb>` method is a thin wrapper that
+delegates to the canonical resource method below.
 
 | Resource | Method | Intended endpoint | Status |
 |---|---|---|---|
@@ -50,9 +52,19 @@ that delegates to the canonical resource method below.
 | `decisions` | `request(action, *, session_id=None, run_id=None, …)` — also `client.request_decision` | `POST /decisions` | **Live** — composes `create`; exposes derived `requires_approval` |
 | `approvals` | `wait(approval_id, *, timeout=300.0, poll_interval=2.0)` — also `client.wait_for_approval` | `GET /approvals/{id}` (bounded poll) | Requires a future server route |
 | `approvals` | `list / get / approve / reject(…)` | `GET`/`POST /approvals[...]` | Requires a future server route |
-| `executions` | `report_started(*, action_id, decision_id, executor_type, executor_id, …)` — also `client.report_execution_started` | `POST /actions/{id}/executions` → `PATCH /executions/{id}` ×2 | Requires a future server route |
-| `executions` | `report_result(execution_id, *, status, …)` — also `client.report_execution_result` | `PATCH /executions/{id}` | Requires a future server route |
-| `executions` | `create / get / authorize / start / complete / fail / cancel / confirm_cancelled / mark_timed_out / mark_unknown / reconcile / retry(…)` | `POST`/`GET`/`PATCH /executions[...]` | Requires a future server route |
+| `executions` | `report_started(*, action_id, decision_id, executor_type, executor_id, …)` — also `client.report_execution_started` | `POST /actions/{id}/executions` → `PATCH /executions/{id}` ×2 | **Live** — composes create→authorize→start |
+| `executions` | `report_result(execution_id, *, status, …)` — also `client.report_execution_result` | `PATCH /executions/{id}` | **Live** — dispatches the terminal transition |
+| `executions` | `create / get / authorize / start / complete / fail / cancel / confirm_cancelled / mark_timed_out / mark_unknown / reconcile(…)` | `POST /actions/{id}/executions`, `GET`/`PATCH /executions/{id}` | **Live** |
+| `executions` | `retry(execution_id, …)` | `POST /executions/{id}/retry` | Requires a future server route |
+
+**Execution route limitations (server v0.1).** Transition `PATCH`es are
+CAS-protected but **not** deduplicated by `Idempotency-Key`: a repeated request
+after a successful but unobserved response may return a transition conflict rather
+than replaying the original response. Transition-time `metadata` is not stored
+(execution metadata is create-only), and `mark_timed_out` / `mark_unknown` accept
+no result/evidence fields — so `report_result(…, result_metadata=…)` and evidence
+on the timed-out/unknown transitions are not yet server-supported. Request IDs on
+these routes are header-only (`X-Request-ID`); a body `request_id` is rejected.
 
 **Local-only semantics.** `Session`/`Run` ids are client-generated (`sess_…`/`run_…`)
 and never sent to the server; their timestamps are SDK-local convenience metadata,
@@ -62,10 +74,11 @@ lifecycle timestamps. `session_id`/`run_id` passed to `request_decision` are
 
 ## End-to-end workflow
 
-The high-level methods compose the lower-level resources. Only `request_decision`
-is live today; approval waiting and execution reporting target **pending server
-routes** (they raise `VoscusNotFoundError` against the current server), and
-sessions/runs are **local-only** correlation helpers.
+The high-level methods compose the lower-level resources. `request_decision` and
+execution reporting (`report_execution_started` / `report_execution_result`) are
+live; approval waiting still targets a **pending server route** (it raises
+`VoscusNotFoundError` against the current server), and sessions/runs are
+**local-only** correlation helpers.
 
 ```python
 from voscus_sdk import (
@@ -99,14 +112,14 @@ with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as 
             client.complete_session(session, status=SessionStatus.ENDED)
             return
 
-    # Report execution start (pending route) — server-confirmed EXECUTING:
+    # Report execution start (live) — server-confirmed EXECUTING:
     execution = client.report_execution_started(
         action_id=action_id, decision_id=decision.request_id,
         executor_type="connector", executor_id="gh1",
         external_execution_id="tool-call-123",
     )
 
-    # Report the terminal result (pending route) — status must be terminal:
+    # Report the terminal result (live) — status must be terminal:
     client.report_execution_result(
         execution.execution_id, status=ExecutionStatus.SUCCEEDED,
         result_summary="Configuration updated", result_metadata={"commit": "abc123"},
@@ -187,8 +200,9 @@ voscus_sdk = ["py.typed"]
 
 ## Notes
 
-- `default_project_id` is applied to the (future) approvals/executions resources.
-  It is intentionally **not** attached to `/decisions` or `/evaluate` payloads:
+- `default_project_id` is applied to the live `executions` resource (and the
+  future `approvals` resource). It is intentionally **not** attached to
+  `/decisions` or `/evaluate` payloads:
   the Phase-0 engine `Action` schema has no `project_id` field and rejects unknown
   fields, so injecting it would produce `invalid_action`.
 - This is v0.1: synchronous only. An async client is out of scope.

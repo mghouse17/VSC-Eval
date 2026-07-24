@@ -25,7 +25,7 @@ import pytest
 
 from tests.factories import make_action, make_policy_set
 from voscus.db.audit_hash import verify_audit_chain
-from voscus.db.errors import ExecutionTransitionError
+from voscus.db.errors import ExecutionStaleStateError, ExecutionTransitionError
 from voscus.db.execution_service import ExecutionService
 from voscus.db.service import DatabaseService
 from voscus.db.store import connect_db, initialize_db
@@ -133,6 +133,36 @@ def test_cas_two_connection_stale_transition_rejected(tmp_path):
         assert len(accepted) == 1
         assert len(rejected) == 1
         assert verify_audit_chain(conn).valid is True
+
+    conn1.close()
+    conn2.close()
+
+
+def test_cas_loser_raises_typed_stale_state_error(tmp_path):
+    """The deterministic CAS loser raises ExecutionStaleStateError carrying the
+    stable ``stale_execution_state`` code — so the HTTP mapper can distinguish it
+    from an ordinary invalid transition WITHOUT parsing the message. Still a
+    subclass of ExecutionTransitionError (backward compatible)."""
+    # pylint: disable=protected-access
+    db_path = tmp_path / "cas_typed.db"
+    conn1 = connect_db(str(db_path))
+    initialize_db(conn1)
+    conn1.execute("PRAGMA busy_timeout = 10000")
+    esvc1 = ExecutionService(conn1)
+    execution_id = _seed_authorized(conn1)
+
+    conn2 = connect_db(str(db_path))
+    conn2.execute("PRAGMA busy_timeout = 10000")
+    esvc2 = ExecutionService(conn2)
+
+    stale = esvc2._load_or_raise(execution_id)
+    esvc1.start_execution(execution_id, now=WINNER_NOW)
+    target = esvc2._with_changes(stale, status=ExecutionStatus.EXECUTING, started_at=STALE_NOW)
+
+    with pytest.raises(ExecutionStaleStateError) as exc_info:
+        esvc2._persist_transition(stale, target, actor="worker-2", request_id="w2")
+    assert exc_info.value.code == "stale_execution_state"
+    assert isinstance(exc_info.value, ExecutionTransitionError)
 
     conn1.close()
     conn2.close()

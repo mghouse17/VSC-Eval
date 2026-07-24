@@ -22,6 +22,7 @@ __all__ = [
     "ApprovalDatabaseConfigurationError",
     "AuditValidationError",
     "ExecutionTransitionError",
+    "ExecutionStaleStateError",
     "ExecutionServiceError",
     "ExecutionNotFoundError",
     "ExecutionNotAuthorizedError",
@@ -127,3 +128,16 @@ class IdempotencyConflictError(ExecutionServiceError):
     from a materially different request (different request fingerprint)."""
 
     code = "idempotency_conflict"
+
+
+class ExecutionStaleStateError(ExecutionTransitionError):
+    """A compare-and-swap lost: the execution still exists but its persisted
+    status changed between load and update, so the transition was rejected.
+
+    A subclass of ExecutionTransitionError (which covers matrix-invalid
+    transitions) carrying a distinct stable ``code``, so the HTTP layer can map
+    stale-state conflicts separately from ordinary invalid transitions WITHOUT
+    inspecting the exception message. A committed rejection audit is written
+    before this is raised (see ExecutionService._handle_stale)."""
+
+    code = "stale_execution_state"

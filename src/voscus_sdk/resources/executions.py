@@ -1,31 +1,31 @@
-"""Executions resource — client contract complete, **server route pending**.
+"""Executions resource.
 
-Maps each execution lifecycle operation to its *intended* REST endpoint:
+Maps each execution lifecycle operation to its REST endpoint:
 
-- ``create``   -> ``POST /actions/{action_id}/executions``
-- ``get``      -> ``GET  /executions/{execution_id}``
+- ``create``   -> ``POST /actions/{action_id}/executions``   (live)
+- ``get``      -> ``GET  /executions/{execution_id}``          (live)
 - transitions  -> ``PATCH /executions/{execution_id}`` with a ``transition`` verb
   (``authorize``/``start``/``complete``/``fail``/``cancel``/``confirm_cancelled``/
-  ``mark_timed_out``/``mark_unknown``/``reconcile``)
-- ``retry``    -> ``POST /executions/{execution_id}/retry``
+  ``mark_timed_out``/``mark_unknown``/``reconcile``)                 (live)
+- ``retry``    -> ``POST /executions/{execution_id}/retry``    (server route pending — 404)
 
 Two high-level helpers compose these primitives:
 
 - ``report_started`` -> ``create`` → ``authorize`` → ``start`` (returns the
-  server-confirmed EXECUTING execution; never fabricated). Pending-route guarantee:
-  the SDK only constructs/sends the requests and maps responses — server-side keyed
-  create dedup, CAS transitions, repeated-target-state, and stale-state behavior are
-  FUTURE server contracts. There is **no rollback** on partial progress.
+  server-confirmed EXECUTING execution; never fabricated). There is **no rollback**
+  on partial progress; any partial state is server-visible and resolved via the
+  canonical lifecycle.
 - ``report_result`` -> dispatches a terminal ``ExecutionStatus`` to the matching
   transition (SUCCEEDED→complete, FAILED→fail, CANCELLED→confirm_cancelled,
   TIMED_OUT→mark_timed_out, UNKNOWN→mark_unknown).
 
-None of these routes exist on today's server, so live calls return ``404`` and
-raise :class:`~voscus_sdk.exceptions.VoscusNotFoundError`. Execution *state* is
-never computed locally — the SDK only serializes intent and parses the server's
-result. All mutating calls carry an idempotency key (auto-generated when the
-caller does not supply one) so they are safely retryable. See the support matrix
-in ``src/voscus_sdk/README.md``.
+Execution *state* is never computed locally — the SDK only serializes intent and
+parses the server's result. All mutating calls carry an idempotency key
+(auto-generated when the caller does not supply one). **Create is deduplicated by
+key** (``(project_id, idempotency_key)``); transition ``PATCH``es are CAS-protected
+but **not** key-deduplicated, so a repeated transition after a committed-but-unobserved
+response may return a transition conflict rather than replaying. See the support
+matrix and route limitations in ``src/voscus_sdk/README.md``.
 """
 
 from __future__ import annotations
@@ -97,7 +97,7 @@ class Executions(Resource):
         *,
         idempotency_key: str | None = None,
     ) -> Execution:
-        """Create an Execution — ``POST /actions/{id}/executions`` (future route)."""
+        """Create an Execution — ``POST /actions/{id}/executions`` (live route)."""
         payload = request.to_payload()
         if "project_id" not in payload and self._config.default_project_id is not None:
             payload["project_id"] = self._config.default_project_id
@@ -110,16 +110,16 @@ class Executions(Resource):
         return Execution.from_response(response.body, meta=self._meta(response))
 
     def get(self, execution_id: str) -> Execution:
-        """Fetch an Execution — ``GET /executions/{id}`` (future server route)."""
+        """Fetch an Execution — ``GET /executions/{id}`` (live route)."""
         response = self._transport.request("GET", f"/executions/{execution_id}")
         return Execution.from_response(response.body, meta=self._meta(response))
 
     def authorize(self, execution_id: str, *, idempotency_key: str | None = None) -> Execution:
-        """Authorize a PENDING execution (future server route)."""
+        """Authorize a PENDING execution (live route)."""
         return self._transition(execution_id, "authorize", {}, idempotency_key)
 
     def start(self, execution_id: str, *, idempotency_key: str | None = None) -> Execution:
-        """Mark an AUTHORIZED execution as EXECUTING (future server route)."""
+        """Mark an AUTHORIZED execution as EXECUTING (live route)."""
         return self._transition(execution_id, "start", {}, idempotency_key)
 
     def complete(
@@ -129,7 +129,7 @@ class Executions(Resource):
         *,
         idempotency_key: str | None = None,
     ) -> Execution:
-        """Report a successful terminal outcome (future server route)."""
+        """Report a successful terminal outcome (live route)."""
         return self._transition(execution_id, "complete", result.to_payload(), idempotency_key)
 
     def fail(
@@ -140,7 +140,7 @@ class Executions(Resource):
         failure_summary: str | None = None,
         idempotency_key: str | None = None,
     ) -> Execution:
-        """Report a failed terminal outcome (future server route)."""
+        """Report a failed terminal outcome (live route)."""
         result = ExecutionResultRequest(
             succeeded=False, failure_code=failure_code, failure_summary=failure_summary
         )
@@ -153,7 +153,7 @@ class Executions(Resource):
         cancellation_reason: str | None = None,
         idempotency_key: str | None = None,
     ) -> Execution:
-        """Confirm a cancellation (future server route)."""
+        """Confirm a cancellation (live route)."""
         body: dict[str, Any] = {}
         if cancellation_reason is not None:
             body["cancellation_reason"] = cancellation_reason
@@ -168,7 +168,7 @@ class Executions(Resource):
         failure_code: str | None = None,
         idempotency_key: str | None = None,
     ) -> Execution:
-        """Resolve a TIMED_OUT/UNKNOWN execution (future server route)."""
+        """Resolve a TIMED_OUT/UNKNOWN execution (live route)."""
         result = ExecutionResultRequest(
             succeeded=succeeded, result_summary=result_summary, failure_code=failure_code
         )
@@ -191,11 +191,11 @@ class Executions(Resource):
         return self._transition(execution_id, "confirm_cancelled", body, idempotency_key)
 
     def mark_timed_out(self, execution_id: str, *, idempotency_key: str | None = None) -> Execution:
-        """Report an EXECUTING execution as TIMED_OUT (future server route)."""
+        """Report an EXECUTING execution as TIMED_OUT (live route)."""
         return self._transition(execution_id, "mark_timed_out", {}, idempotency_key)
 
     def mark_unknown(self, execution_id: str, *, idempotency_key: str | None = None) -> Execution:
-        """Report an EXECUTING execution as UNKNOWN (future server route)."""
+        """Report an EXECUTING execution as UNKNOWN (live route)."""
         return self._transition(execution_id, "mark_unknown", {}, idempotency_key)
 
     def report_started(  # pylint: disable=too-many-arguments
@@ -220,7 +220,7 @@ class Executions(Resource):
 
         **No rollback:** if authorize or start fails after create, the SDK does not
         undo prior steps; any partial progress is server-visible and resolved via the
-        canonical execution lifecycle. Pending route — 404 today.
+        canonical execution lifecycle.
         """
         merged_metadata = _merge_external_execution_id(metadata, external_execution_id)
         request = ExecutionCreateRequest(
@@ -258,8 +258,9 @@ class Executions(Resource):
         FAILED result requires ``failure_code``. Dispatch → the matching transition
         (SUCCEEDED→complete, FAILED→fail, CANCELLED→confirm_cancelled,
         TIMED_OUT→mark_timed_out, UNKNOWN→mark_unknown). ``evidence`` →
-        ``observed_effects``; ``result_metadata`` → ``metadata``. Returned state is
-        always the server's. Pending route — 404 today.
+        ``observed_effects``; ``result_metadata`` → ``metadata`` (the latter is not
+        stored server-side for terminal transitions today — see the SDK README route
+        limitations). Returned state is always the server's.
         """
         if not isinstance(status, ExecutionStatus):
             raise VoscusValidationError("status must be an ExecutionStatus member")
@@ -287,7 +288,7 @@ class Executions(Resource):
         )
 
     def retry(self, execution_id: str, *, idempotency_key: str | None = None) -> Execution:
-        """Seed a new Execution from a FAILED/CANCELLED one (future server route)."""
+        """Seed a new Execution from a FAILED/CANCELLED one (server route pending — 404)."""
         response = self._transport.request(
             "POST",
             f"/executions/{execution_id}/retry",

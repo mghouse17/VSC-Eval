@@ -17,6 +17,7 @@ second state machine.
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Mapping
 
@@ -26,6 +27,7 @@ from voscus.db.errors import (
     ApprovalRequiredError,
     ExecutionNotAuthorizedError,
     ExecutionNotFoundError,
+    ExecutionStaleStateError,
     IdempotencyConflictError,
     ReauthorizationRequiredError,
 )
@@ -59,6 +61,21 @@ _TRANSITION_FIELDS = (
     "result_reference", "failure_code", "failure_summary", "cancellation_reason",
     "observed_effects",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionCreationResult:
+    """Result of a create/create-retry attempt.
+
+    ``replayed`` is True when an idempotency key matched an existing execution
+    (identical request fingerprint) and that stored execution was returned
+    instead of a fresh insert. The HTTP layer uses this to distinguish a new
+    creation (201) from an idempotent replay (200) WITHOUT re-querying or
+    inspecting timestamps.
+    """
+
+    execution: Execution
+    replayed: bool
 
 
 class _StaleCas(Exception):
@@ -96,12 +113,42 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
         metadata: Mapping[str, Any] | None = None,
         actor: str = "system",
     ) -> Execution:
-        """Create a new PENDING Execution.
+        """Create a new PENDING Execution, returning the stored Execution.
+
+        Backward-compatible thin wrapper over create_execution_checked() that
+        discards the replay flag — existing callers keep their Execution return.
+        Use create_execution_checked() when the new-vs-replay distinction matters
+        (e.g. the HTTP layer choosing 201 vs 200).
+        """
+        return self.create_execution_checked(
+            action_id=action_id, decision_id=decision_id, executor_type=executor_type,
+            executor_id=executor_id, request_id=request_id, approval_id=approval_id,
+            project_id=project_id, session_id=session_id, run_id=run_id,
+            idempotency_key=idempotency_key, metadata=metadata, actor=actor,
+        ).execution
+
+    def create_execution_checked(  # pylint: disable=too-many-arguments,too-many-locals
+        self,
+        *,
+        action_id: str,
+        decision_id: str,
+        executor_type: str,
+        executor_id: str,
+        request_id: str,
+        approval_id: str | None = None,
+        project_id: str | None = None,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        idempotency_key: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        actor: str = "system",
+    ) -> ExecutionCreationResult:
+        """Create a new PENDING Execution and report whether it was replayed.
 
         The server computes request_fingerprint (it is never a caller input).
         When idempotency_key is set, a duplicate insert is resolved against
         (project_id, idempotency_key): an identical request returns the existing
-        Execution (replay); a materially different one raises
+        Execution with ``replayed=True``; a materially different one raises
         IdempotencyConflictError. An IntegrityError with no matching key row is
         unrelated and is re-raised unchanged.
         """
@@ -119,11 +166,18 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
             request_id=request_id, request_fingerprint=fingerprint, idempotency_key=idempotency_key,
             attempt_number=1, metadata=dict(metadata) if metadata is not None else {},
         )
-        return self._insert_with_idempotency(execution, fingerprint, actor)
+        stored, replayed = self._insert_with_idempotency(execution, fingerprint, actor)
+        return ExecutionCreationResult(execution=stored, replayed=replayed)
 
     def _insert_with_idempotency(
         self, execution: Execution, fingerprint: str, actor: str
-    ) -> Execution:
+    ) -> tuple[Execution, bool]:
+        """Insert the execution, or return the existing idempotent match.
+
+        Returns (execution, replayed): (fresh_execution, False) on a new insert,
+        (existing_execution, True) when the (project_id, idempotency_key) already
+        maps to an identical request fingerprint.
+        """
         try:
             with self._conn:
                 domain_store.insert_execution(self._conn, execution)
@@ -146,8 +200,8 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
                     f"idempotency_key already maps to a different request "
                     f"(execution {existing.execution_id!r})"
                 ) from None
-            return existing
-        return execution
+            return existing, True
+        return execution, False
 
     # ------------------------------------------------------------------
     # Authorization and lifecycle transitions
@@ -386,7 +440,7 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
             retry_of_execution_id=previous.execution_id, attempt_number=previous.attempt_number + 1,
             metadata=dict(metadata) if metadata is not None else {},
         )
-        return self._insert_with_idempotency(retry, fingerprint, actor)
+        return self._insert_with_idempotency(retry, fingerprint, actor)[0]
 
     # ------------------------------------------------------------------
     # Reads
@@ -593,7 +647,7 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
             ) from None
         self._commit_rejection(latest, target_status, actor=actor,
                                request_id=request_id, reason_code="stale_state")
-        raise ExecutionTransitionError(
+        raise ExecutionStaleStateError(
             f"execution {current.execution_id!r} is no longer {current.status.value!r} "
             f"(now {latest.status.value!r}); transition rejected"
         ) from None
