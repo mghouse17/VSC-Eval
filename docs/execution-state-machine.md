@@ -13,9 +13,10 @@ of a Voscus **Execution** — the record of an actual attempt to carry out an
 authorized Action. It prevents invalid state changes, enforces authorization
 before any external side effect, blocks denied/unapproved actions, supports
 timeout and unknown-result reconciliation, and makes retries create new records
-rather than resetting old ones. It is the backend the upcoming Phase 1 execution
-HTTP API, Python SDK, and guarded executors will call — they must call this one
-service and never introduce a second state machine.
+rather than resetting old ones. It is the backend the execution HTTP API
+(`src/voscus/routes/executions.py`, live) and the Python SDK execution resource
+call today, and that guarded executors will call in future — they must all call
+this one service and never introduce a second state machine.
 
 Side-effect **bypass** prevention is complete only once filesystem, shell, Git,
 and GitHub access route exclusively through the trusted execution paths this
@@ -258,11 +259,13 @@ hashed column is introduced and the hash protocol is unchanged.
 
 ## 14. API error codes
 
-Each service error carries a stable `code` for the future HTTP API / SDK:
+Each service error carries a stable `code`. The HTTP layer maps errors to these
+codes **by exception type / `.code` only** — never by parsing the message text:
 
 | Error | Code |
 |---|---|
 | `ExecutionTransitionError` | `invalid_execution_transition` |
+| `ExecutionStaleStateError` | `stale_execution_state` |
 | `ExecutionNotFoundError` | `execution_not_found` |
 | `ExecutionNotAuthorizedError` | `execution_not_authorized` |
 | `ApprovalRequiredError` | `approval_required` |
@@ -270,12 +273,42 @@ Each service error carries a stable `code` for the future HTTP API / SDK:
 | `ReauthorizationRequiredError` | `reauthorization_required` |
 | `IdempotencyConflictError` | `idempotency_conflict` |
 
-Future API mapping (the service backs these; the routes/SDK are separate tasks):
-`POST /actions/{action_id}/executions` → `create_execution`;
-`PATCH /executions/{execution_id}` → the appropriate transition op;
-`GET /executions/{execution_id}` → `get_execution`;
-SDK `report_execution_started`/`report_execution_result` → `start_execution` /
-`complete_execution`/`fail_execution`.
+`ExecutionStaleStateError` is a **subclass** of `ExecutionTransitionError` (so callers
+catching the parent still catch it) carrying a distinct `code`. It is raised only when a
+compare-and-swap loses against a still-present row (a concurrent change); a matrix-invalid
+transition keeps raising the base `ExecutionTransitionError`. A vanished row raises
+`ExecutionNotFoundError`.
+
+### Live HTTP API mapping
+
+The routes (`src/voscus/routes/executions.py`) are **live** and wrap this service —
+they never reproduce the transition matrix. Full HTTP contract in `docs/api.md`.
+
+- `POST /actions/{action_id}/executions` → `create_execution` (idempotency-keyed;
+  201 new / 200 idempotent replay). The route selects new-vs-replay from the
+  service-owned `ExecutionCreationResult.replayed` flag, never by inference.
+- `GET /executions/{execution_id}` → `get_execution`.
+- `PATCH /executions/{execution_id}` → one transition, selected by the `transition`
+  verb in the body (no client `expected_status`; compare-and-swap is server-owned):
+
+  | `transition` | Service method |
+  |---|---|
+  | `authorize` | `authorize_execution` |
+  | `start` | `start_execution` |
+  | `complete` | `complete_execution` |
+  | `fail` | `fail_execution` |
+  | `cancel` | `cancel_execution` |
+  | `confirm_cancelled` | `confirm_execution_cancelled` (`confirmed_by_executor=True`) |
+  | `mark_timed_out` | `mark_execution_timed_out` |
+  | `mark_unknown` | `mark_execution_unknown` |
+  | `reconcile` | `reconcile_execution` |
+
+Request IDs on these routes are **header-only** (`X-Request-ID`); a body `request_id`
+is rejected. SDK `report_execution_started` composes `create`→`authorize`→`start`;
+`report_execution_result` dispatches the terminal status to `complete`/`fail`/
+`confirm_cancelled`/`mark_timed_out`/`mark_unknown`. **`retry`
+(`POST /executions/{id}/retry`) remains a pending server route** (404 today);
+`create_retry` exists on the service but is not yet HTTP-exposed.
 
 ## 15. Request IDs
 

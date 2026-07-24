@@ -226,7 +226,10 @@ Append-only chronological event trail for all governance activity.
 
 **Allowed `event_type` values:**
 `action_recorded`, `decision_recorded`, `escalation_created`, `escalation_resolved`,
-`policy_reloaded`, `human_review_recorded`
+`policy_reloaded`, `human_review_recorded`, and (widened by migration
+`009_audit_execution_events.sql`) the execution lifecycle events
+`execution_recorded`, `execution_transitioned`, `execution_transition_rejected`,
+`execution_reconciliation_attempted`.
 
 **`human_review` expected shape** (documented, not structurally enforced):
 
@@ -238,6 +241,59 @@ Append-only chronological event trail for all governance activity.
   "timestamp": "2026-06-12T15:10:43+00:00"
 }
 ```
+
+### `executions`
+
+Canonical execution attempts — the record of trying to carry out an authorized
+Action. Added by migration `008_executions.sql` (Phase 1; the table predates the
+HTTP surface). `ExecutionService` (`src/voscus/db/execution_service.py`) is the
+**sole writer**; the execution routes (`src/voscus/routes/executions.py`) and
+`voscus executions get` never issue raw execution SQL. Every status change is a
+compare-and-swap (`UPDATE ... WHERE execution_id = ? AND status = ?`) committed
+atomically with its audit event.
+
+| Column | Type | Notes |
+|---|---|---|
+| `execution_id` | TEXT PK | UUIDv7 string |
+| `schema_version` | TEXT | DEFAULT `'1.0'` |
+| `action_id` | TEXT NOT NULL FK→actions | the executed action (ownership is derived from `actions.agent_id`) |
+| `decision_id` | TEXT NOT NULL FK→decisions | authorizing decision |
+| `approval_id` | TEXT FK→escalations | nullable; required only for an ESCALATE decision |
+| `project_id` | TEXT FK→projects | nullable |
+| `session_id` | TEXT FK→sessions | nullable |
+| `run_id` | TEXT FK→runs | nullable |
+| `status` | TEXT | DEFAULT `'pending'`; CHECK: `pending`, `authorized`, `executing`, `succeeded`, `failed`, `cancelled`, `timed_out`, `unknown` |
+| `executor_type` | TEXT NOT NULL | e.g. `claude_code`, `connector` |
+| `executor_id` | TEXT NOT NULL | executor-supplied binding |
+| `request_id` | TEXT NOT NULL | traceability only (never an idempotency key) |
+| `request_fingerprint` | TEXT NOT NULL | server-computed; backs idempotency dedup |
+| `idempotency_key` | TEXT | nullable; scoped uniqueness (see below) |
+| `retry_of_execution_id` | TEXT FK→executions | nullable; retry lineage (self-reference) |
+| `attempt_number` | INTEGER | DEFAULT 1; CHECK `>= 1` |
+| `authorized_at` / `started_at` / `completed_at` | TEXT | nullable lifecycle timestamps (ISO 8601 UTC) |
+| `timed_out_at` / `unknown_at` / `cancelled_at` | TEXT | nullable lifecycle timestamps |
+| `last_reconciliation_attempt_at` | TEXT | nullable; stamped on each reconcile |
+| `result_summary` / `result_reference` | TEXT | nullable; success outcome |
+| `failure_code` / `failure_summary` | TEXT | nullable; failure outcome |
+| `cancellation_reason` | TEXT | nullable |
+| `observed_effects_json` | TEXT | nullable JSON |
+| `metadata_json` | TEXT | DEFAULT `'{}'`; caller metadata (≤ 16 KiB, enforced by the domain model) |
+| `created_at` | TEXT | DEFAULT `CURRENT_TIMESTAMP` — trusted server ingestion time |
+
+**Foreign keys:** `action_id`→actions, `decision_id`→decisions,
+`approval_id`→escalations, `project_id`→projects, `session_id`→sessions,
+`run_id`→runs, `retry_of_execution_id`→executions (self).
+
+**Idempotency uniqueness** is scoped to `(project_id, idempotency_key)` via the
+partial-unique index `idx_executions_project_idempotency_key ON
+(COALESCE(project_id, ''), idempotency_key) WHERE idempotency_key IS NOT NULL` —
+NULL keys are not indexed, and `project_id` is COALESCE'd to `''` because SQLite
+treats NULLs as distinct in a UNIQUE index.
+
+**Audit events.** Execution lifecycle events are appended to `audit_log`
+(`event_type` widened by migration `009_audit_execution_events.sql`):
+`execution_recorded`, `execution_transitioned`, `execution_transition_rejected`,
+`execution_reconciliation_attempted` — same append-only hash chain as every other event.
 
 ---
 
@@ -262,6 +318,15 @@ Append-only chronological event trail for all governance activity.
 | `idx_audit_event_type` | audit_log | event_type |
 | `idx_audit_actor_id` | audit_log | actor_id |
 | `idx_audit_created_at` | audit_log | created_at |
+| `idx_executions_action_id` | executions | action_id |
+| `idx_executions_decision_id` | executions | decision_id |
+| `idx_executions_approval_id` | executions | approval_id |
+| `idx_executions_project_id` | executions | project_id |
+| `idx_executions_status` | executions | status |
+| `idx_executions_run_id` | executions | run_id |
+| `idx_executions_request_id` | executions | request_id |
+| `idx_executions_retry_of` | executions | retry_of_execution_id |
+| `idx_executions_project_idempotency_key` | executions | `COALESCE(project_id,'')`, idempotency_key (partial UNIQUE) |
 
 ---
 
