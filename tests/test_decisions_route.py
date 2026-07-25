@@ -7,6 +7,7 @@ import pytest
 from tests.factories import make_action_dict
 from voscus.app import create_app
 from voscus.config import Config
+from voscus.db import domain_store
 from voscus.engine.action_schema import Action
 from voscus.engine.policy_engine import PolicyValidationError
 
@@ -404,3 +405,65 @@ def test_decisions_route_replayed_body_creates_distinct_actions():
     ids = [r["action_id"] for r in conn.execute("SELECT action_id FROM actions").fetchall()]
     assert len(ids) == 2
     assert len(set(ids)) == 2  # two distinct server-assigned ids
+
+
+# Actions crafted against policies/examples.yaml to reach each decision outcome.
+_OUTCOME_ACTIONS = {
+    "ALLOW": {"action_type": "code_write", "target_system": "github",
+              "target_resource": "repo:org/project", "payload": {}},
+    "WARN": {"action_type": "data_access", "target_system": "banking"},
+    "ESCALATE": {"action_type": "permission_grant", "target_system": "cloud"},
+    "BLOCK": {"action_type": "code_write", "target_system": "github",
+              "payload": {"raw_action": "force_push", "branch": "main"}},
+}
+
+
+def test_decisions_response_includes_persisted_ids():
+    """POST /decisions returns the server-assigned action_id/decision_id, and they
+    match the persisted records (sourced from the service, never fabricated)."""
+    app = create_app(DecisionTestConfig)
+    client = app.test_client()
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+
+    resp = client.post("/decisions", json=_valid_payload(), headers=_headers())
+
+    assert resp.status_code == 200
+    body = resp.get_json()
+    action_id, decision_id = body["action_id"], body["decision_id"]
+    assert isinstance(action_id, str) and action_id
+    assert isinstance(decision_id, str) and decision_id
+    loaded = domain_store.load_decision(conn, decision_id)
+    assert loaded is not None
+    assert loaded.action_id == action_id
+
+
+@pytest.mark.parametrize("outcome", ["ALLOW", "WARN", "ESCALATE", "BLOCK"])
+def test_decisions_returns_ids_for_every_outcome(outcome):
+    """action_id/decision_id are returned regardless of the decision outcome."""
+    app = create_app(DecisionTestConfig)
+    client = app.test_client()
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+
+    action = make_action_dict(agent_id="test-agent", **_OUTCOME_ACTIONS[outcome])
+    resp = client.post("/decisions", json={"action": action}, headers=_headers())
+
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["decision"] == outcome
+    assert body["action_id"] and body["decision_id"]
+    loaded = domain_store.load_decision(conn, body["decision_id"])
+    assert loaded is not None
+    assert loaded.action_id == body["action_id"]
+
+
+def test_decisions_response_preserves_request_id_and_existing_fields():
+    """Adding the ids does not disturb request_id or the existing decision envelope."""
+    app = create_app(DecisionTestConfig)
+    client = app.test_client()
+    resp = client.post(
+        "/decisions", json=_valid_payload(), headers={**_headers(), "X-Request-ID": "req-xyz"}
+    )
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["request_id"] == "req-xyz"
+    assert "decision" in body and "blast_radius" in body and "rich_explanation" in body

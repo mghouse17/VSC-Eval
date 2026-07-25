@@ -200,6 +200,11 @@ voscus_sdk = ["py.typed"]
 
 ## Notes
 
+- `decisions.create` (`POST /decisions`) returns the server-assigned
+  `EvaluationResponse.action_id` and `EvaluationResponse.decision_id`, so the
+  decision → execution handoff needs no out-of-band lookup: pass them straight to
+  `executions.create(action_id, ExecutionCreateRequest(decision_id=…, …))`. They are
+  `None` on `decisions.evaluate` (`POST /evaluate` is preview — nothing is persisted).
 - `default_project_id` is applied to the live `executions` resource (and the
   future `approvals` resource). It is intentionally **not** attached to
   `/decisions` or `/evaluate` payloads:

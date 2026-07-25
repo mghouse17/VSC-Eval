@@ -31,6 +31,7 @@ from voscus.config import Config
 from voscus_sdk import VoscusClient
 from voscus_sdk.exceptions import VoscusAuthenticationError
 from voscus_sdk.models.decisions import DecisionOutcome
+from voscus_sdk.models.executions import ExecutionCreateRequest, ExecutionStatus
 
 pytestmark = pytest.mark.integration
 
@@ -108,6 +109,36 @@ def test_create_persists_and_echoes_request_id(live_base_url):
     assert result.request_id
     # The Bearer header the SDK sent authenticated end-to-end (200, not 401/403).
     assert result.meta.status_code == 200
+
+
+def test_create_returns_persisted_ids_over_http(live_base_url):
+    """POST /decisions returns the server-assigned action_id/decision_id, enabling
+    the decision -> execution handoff without any out-of-band lookup."""
+    action = make_action_dict(agent_id=AGENT_ID)
+    with _client(live_base_url) as client:
+        result = client.decisions.create(action)
+        # Both ids are present and usable to create an execution.
+        assert result.action_id
+        assert result.decision_id
+        execution = client.executions.create(
+            result.action_id,
+            ExecutionCreateRequest(
+                executor_type="claude_code", executor_id="e2e-tool",
+                decision_id=result.decision_id,
+            ),
+        )
+    assert execution.action_id == result.action_id
+    assert execution.decision_id == result.decision_id
+    assert execution.status is ExecutionStatus.PENDING
+
+
+def test_evaluate_omits_persisted_ids(live_base_url):
+    """POST /evaluate is preview-only (no persistence), so it exposes no ids."""
+    action = make_action_dict(agent_id=AGENT_ID)
+    with _client(live_base_url) as client:
+        result = client.decisions.evaluate(action)
+    assert result.action_id is None
+    assert result.decision_id is None
 
 
 def test_bad_api_key_raises_authentication_error(live_base_url):

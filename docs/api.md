@@ -226,6 +226,21 @@ record — including for GitHub webhook automation — use `POST /decisions` (ag
 self-report) or `POST /webhooks/github` (verified, connector-observed), not
 `/evaluate`.
 
+Because `/decisions` persists, its 200 response additionally carries the
+server-assigned identifiers of the stored records:
+
+```json
+{ "decision": "ALLOW", "…": "…", "action_id": "<uuid>", "decision_id": "<uuid>",
+  "request_id": "req_…" }
+```
+
+`action_id` and `decision_id` are taken directly from the persist result (never
+re-queried or fabricated) and are returned for **every** outcome
+(ALLOW/WARN/ESCALATE/BLOCK). Use them to create an execution
+(`POST /actions/{action_id}/executions`) without any out-of-band lookup.
+`/evaluate` responses do **not** include these fields (nothing is persisted, so
+there is no `decision_id`).
+
 ---
 
 ## POST /webhooks/github

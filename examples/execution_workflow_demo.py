@@ -16,20 +16,17 @@ Scenarios:
 
 Run:  ./.venv/Scripts/python examples/execution_workflow_demo.py
 
-NOTE — current API limitation (bridged for this demo only):
-The live ``POST /decisions`` response returns the decision outcome and a
-``request_id`` but NOT the persisted ``action_id`` / ``decision_id`` that creating
-an execution requires. A production deployment would expose these in the decision
-response; here the demo correlates them from the server's audit log by
-``request_id`` (see ``_lookup_ids`` — the only step that is not a plain API call).
-Everything else goes through the real SDK client over HTTP.
+The decision -> execution handoff is fully API-driven: ``POST /decisions`` returns
+the server-assigned ``action_id`` and ``decision_id`` (parsed onto
+``EvaluationResponse``), which the demo passes straight to
+``POST /actions/{action_id}/executions``. Every step goes through the real SDK
+client over HTTP; only the final operator-view step uses the shipped
+``voscus executions get`` CLI (a legitimate read-only database tool).
 """
 
 from __future__ import annotations
 
-import json
 import logging
-import sqlite3
 import sys
 import tempfile
 import threading
@@ -48,7 +45,6 @@ from werkzeug.serving import make_server  # noqa: E402
 from voscus import cli  # noqa: E402
 from voscus.app import create_app  # noqa: E402
 from voscus.config import Config  # noqa: E402
-from voscus.db.store import connect_db  # noqa: E402
 from voscus_sdk import VoscusClient  # noqa: E402
 from voscus_sdk.exceptions import VoscusExecutionTransitionError  # noqa: E402
 from voscus_sdk.identifiers import generate_idempotency_key  # noqa: E402
@@ -118,29 +114,14 @@ def _start_server(db_path: Path):
     return holder["server"], thread, f"http://127.0.0.1:{holder['port']}"
 
 
-def _lookup_ids(conn: sqlite3.Connection, request_id: str) -> tuple[str, str]:
-    """Bridge the current API gap: correlate a decision's persisted action_id /
-    decision_id from the audit log by request_id. A real deployment would return
-    these directly in the /decisions response; this is the only non-API step."""
-    rows = conn.execute(
-        "SELECT action_id, decision_id, metadata_json FROM audit_log "
-        "WHERE event_type = 'decision_recorded'"
-    ).fetchall()
-    for row in rows:
-        meta = json.loads(row["metadata_json"]) if row["metadata_json"] else {}
-        if isinstance(meta, dict) and meta.get("request_id") == request_id:
-            return row["action_id"], row["decision_id"]
-    raise RuntimeError(f"no persisted decision found for request_id {request_id!r}")
-
-
 def _step(label: str, detail: str = "") -> None:
     print(f"  {label:<20} {detail}".rstrip())
 
 
-def _submit_and_prepare(client: VoscusClient, conn: sqlite3.Connection,
-                        target: str, goal: str) -> tuple[str, str]:
-    """Submit an action, print the decision, and resolve its ids. Returns
-    (action_id, decision_id). Raises if the decision would block execution."""
+def _submit_and_prepare(client: VoscusClient, target: str, goal: str) -> tuple[str, str]:
+    """Submit an action and return its server-assigned (action_id, decision_id),
+    taken straight from the decision response. Raises if the decision would block
+    execution, or if the ids are unexpectedly absent."""
     decision = client.decisions.create(_action(target, goal))
     _step("decision", f"{decision.decision.value}  (request_id={decision.request_id})")
     if decision.decision.value in ("BLOCK", "ESCALATE"):
@@ -148,9 +129,11 @@ def _submit_and_prepare(client: VoscusClient, conn: sqlite3.Connection,
             f"decision {decision.decision.value} cannot proceed to a simple execution "
             "(BLOCK = denied; ESCALATE = needs a human approval first)"
         )
-    action_id, decision_id = _lookup_ids(conn, decision.request_id)
-    _step("resolved ids", f"action={action_id}  decision={decision_id}  [via DB -- API gap]")
-    return action_id, decision_id
+    if not decision.action_id or not decision.decision_id:
+        raise RuntimeError("decision response did not include action_id/decision_id")
+    _step("resolved ids",
+          f"action={decision.action_id}  decision={decision.decision_id}  [via API]")
+    return decision.action_id, decision.decision_id
 
 
 def _create_authorize_start(client: VoscusClient, action_id: str, decision_id: str) -> str:
@@ -169,10 +152,10 @@ def _create_authorize_start(client: VoscusClient, action_id: str, decision_id: s
     return execution.execution_id
 
 
-def run_success(client: VoscusClient, conn: sqlite3.Connection) -> str:
+def run_success(client: VoscusClient) -> str:
     print("\n=== Run 1: successful execution ===")
     action_id, decision_id = _submit_and_prepare(
-        client, conn, "repo:org/demo/pull/1", "Update the README"
+        client, "repo:org/demo/pull/1", "Update the README"
     )
     execution_id = _create_authorize_start(client, action_id, decision_id)
     execution = client.executions.complete(
@@ -187,10 +170,10 @@ def run_success(client: VoscusClient, conn: sqlite3.Connection) -> str:
     return execution_id
 
 
-def run_failure(client: VoscusClient, conn: sqlite3.Connection) -> None:
+def run_failure(client: VoscusClient) -> None:
     print("\n=== Run 2: failed execution ===")
     action_id, decision_id = _submit_and_prepare(
-        client, conn, "repo:org/demo/pull/2", "Bump a dependency"
+        client, "repo:org/demo/pull/2", "Bump a dependency"
     )
     execution_id = _create_authorize_start(client, action_id, decision_id)
     execution = client.executions.fail(
@@ -202,12 +185,12 @@ def run_failure(client: VoscusClient, conn: sqlite3.Connection) -> None:
     _step("final (GET)", f"{final.status.value}  failure_code={final.failure_code!r}")
 
 
-def run_idempotency(client: VoscusClient, conn: sqlite3.Connection) -> None:
+def run_idempotency(client: VoscusClient) -> None:
     """Show that create is idempotent: the same Idempotency-Key replays the original
     execution (201 the first time, 200 on replay) instead of making a duplicate."""
     print("\n=== Run 3: idempotent create (safe retries) ===")
     action_id, decision_id = _submit_and_prepare(
-        client, conn, "repo:org/demo/pull/3", "Rename a module"
+        client, "repo:org/demo/pull/3", "Rename a module"
     )
     request = ExecutionCreateRequest(
         executor_type="claude_code", executor_id="demo-tool", decision_id=decision_id
@@ -220,12 +203,12 @@ def run_idempotency(client: VoscusClient, conn: sqlite3.Connection) -> None:
     _step("same execution?", "yes" if replay.execution_id == first.execution_id else "NO")
 
 
-def run_guardrail(client: VoscusClient, conn: sqlite3.Connection) -> None:
+def run_guardrail(client: VoscusClient) -> None:
     """Show the state machine rejecting an illegal transition: completing a PENDING
     execution skips authorize+start, so the server refuses it with a typed 409."""
     print("\n=== Run 4: state-machine guardrail (invalid transition rejected) ===")
     action_id, decision_id = _submit_and_prepare(
-        client, conn, "repo:org/demo/pull/4", "Delete a branch"
+        client, "repo:org/demo/pull/4", "Delete a branch"
     )
     execution = client.executions.create(
         action_id,
@@ -260,17 +243,15 @@ def main() -> int:
     # exits, which would otherwise make the temp-dir delete raise.
     with tempfile.TemporaryDirectory(prefix="voscus-demo-", ignore_cleanup_errors=True) as tmp_dir:
         db_path = Path(tmp_dir) / "demo.db"
-        server = thread = conn = None
+        server = thread = None
         try:
             server, thread, base_url = _start_server(db_path)
             print(f"Live Voscus server running at {base_url}")
-            # Read-only bridge connection for the /decisions id gap (see module docstring).
-            conn = connect_db(str(db_path), existing_only=True, read_only=True)
             with VoscusClient(api_key=DEMO_KEY, base_url=base_url, max_retries=0) as client:
-                success_id = run_success(client, conn)
-                run_failure(client, conn)
-                run_idempotency(client, conn)
-                run_guardrail(client, conn)
+                success_id = run_success(client)
+                run_failure(client)
+                run_idempotency(client)
+                run_guardrail(client)
                 inspect_via_cli(db_path, success_id)
             print("\nDemo complete -- execution workflow verified end-to-end over "
                   "the live API + SDK.")
@@ -279,8 +260,6 @@ def main() -> int:
             print(f"\nDemo FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
         finally:
-            if conn is not None:
-                conn.close()
             if server is not None:
                 server.shutdown()
             if thread is not None:

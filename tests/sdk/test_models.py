@@ -33,6 +33,22 @@ def test_require_approval_decision_is_rejected():
         EvaluationResponse.from_response(body, meta=_meta(body))
 
 
+def test_evaluation_response_parses_persisted_ids():
+    """POST /decisions returns action_id/decision_id; the model exposes them."""
+    body = evaluation_body(action_id="act-123", decision_id="dec-456")
+    parsed = EvaluationResponse.from_response(body, meta=_meta(body))
+    assert parsed.action_id == "act-123"
+    assert parsed.decision_id == "dec-456"
+
+
+def test_evaluation_response_ids_are_none_when_absent():
+    """POST /evaluate (preview, no persistence) omits the ids; they parse as None."""
+    body = evaluation_body()
+    parsed = EvaluationResponse.from_response(body, meta=_meta(body))
+    assert parsed.action_id is None
+    assert parsed.decision_id is None
+
+
 def test_unknown_execution_status_is_rejected():
     with pytest.raises(VoscusValidationError):
         parse_enum(ExecutionStatus, "levitating", field="status")

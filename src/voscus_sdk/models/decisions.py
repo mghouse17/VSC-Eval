@@ -117,6 +117,11 @@ class EvaluationResponse:  # pylint: disable=too-many-instance-attributes
     facts_source: str | None
     request_id: str | None
     meta: ResponseMeta
+    # Server-assigned identifiers of the persisted records. Present on
+    # ``POST /decisions`` (which persists); ``None`` on ``POST /evaluate`` (preview,
+    # no persistence). Use them to create an execution without any out-of-band lookup.
+    action_id: str | None = None
+    decision_id: str | None = None
 
     @classmethod
     def from_response(cls, body: Any, *, meta: ResponseMeta) -> "EvaluationResponse":
@@ -141,6 +146,8 @@ class EvaluationResponse:  # pylint: disable=too-many-instance-attributes
             facts_source=data.get("facts_source"),
             request_id=data.get("request_id") or meta.request_id,
             meta=meta,
+            action_id=data.get("action_id"),
+            decision_id=data.get("decision_id"),
         )
 
     @property

@@ -128,8 +128,10 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
         )
     try:
         # The complete EvaluationResult carries its own facts_source — the audit
-        # record and the API response are derived from the same object.
-        svc.persist_evaluation(
+        # record and the API response are derived from the same object. The
+        # server-assigned action_id/decision_id are returned to the caller so the
+        # decision -> execution handoff is fully API-driven (no client DB access).
+        action_id, decision_id, _escalation_id = svc.persist_evaluation(
             action=action,
             evaluation=result,
             request_id=request_id,
@@ -149,5 +151,7 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
         )
 
     response_body = result.to_dict()
+    response_body["action_id"] = action_id
+    response_body["decision_id"] = decision_id
     response_body["request_id"] = request_id
     return jsonify(response_body), 200
