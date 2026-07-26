@@ -1,8 +1,15 @@
 # Voscus Core
 
-AI Agent Oversight Platform, Phase 0.
+**Runtime Trust Infrastructure for Autonomous Agents** — the oversight and enforcement layer
+that evaluates an autonomous coding agent's actions **before** they execute and decides
+ALLOW / WARN / REQUIRE_APPROVAL / BLOCK.
 
-This repository contains the initial Flask service scaffold and universal action schema for Week 1 infrastructure work.
+**Status:** Phase 0 (core decision engine) is complete; Phase 1 (runtime enforcement) is in
+progress. This repository currently provides the Flask service, canonical Action schema,
+deterministic policy/risk/blast-radius engines, the tamper-evident audit chain, the GitHub
+webhook connector, the typed Python SDK (`voscus_sdk`), and the execution API + state machine
++ CLI inspection. See [../Documentation/voscus_master_summary.md](../Documentation/voscus_master_summary.md)
+for the current strategy and phase plan (mirrors Notion, July 2026).
 
 ## Quick Start
 
