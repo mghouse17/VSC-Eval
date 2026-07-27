@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from voscus.capabilities import ActorIdentity  # re-exported for back-compat
 from voscus.guarded_files.errors import InvalidRequestError
 
 __all__ = [
@@ -154,27 +155,8 @@ class AuditOutcome(str, Enum):
     STATE_UNKNOWN = "mutation_state_unknown"
 
 
-@dataclass(frozen=True, kw_only=True)
-class ActorIdentity:
-    """Normalized internal identity for an actor or approver (C10).
-
-    The agent-facing surface cannot fabricate an approver by passing a bare
-    string: approver capabilities are minted only through the trusted
-    ``authorize`` path, which stamps a validated ActorIdentity.
-    """
-
-    actor_type: str
-    actor_id: str
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.actor_type, str) or not self.actor_type.strip():
-            raise InvalidRequestError(detail="actor_type must be a non-empty string")
-        if not isinstance(self.actor_id, str) or not self.actor_id.strip():
-            raise InvalidRequestError(detail="actor_id must be a non-empty string")
-
-    def to_dict(self) -> dict[str, str]:
-        """Return a JSON-compatible representation."""
-        return {"actor_type": self.actor_type, "actor_id": self.actor_id}
+# ActorIdentity now lives in voscus.capabilities (shared) and is re-exported at
+# the top of this module for backward compatibility.
 
 
 @dataclass(frozen=True, kw_only=True)

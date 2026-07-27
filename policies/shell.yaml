@@ -1,0 +1,85 @@
+schema_version: "0.2.0"
+policy_version: "2026.07.27"
+name: "guarded-shell-policy"
+source: "voscus-guarded-shell"
+
+# Guarded shell governance policy.
+#
+# Loaded independently of the server's active policy by the guarded shell
+# capability via its own PolicyProvider. Rules match the canonical Action
+# produced by the shell normalizer:
+#   target_system == "shell"
+#   payload.requested.<field>  -> untrusted caller intent
+#   payload.observed.<field>   -> independently derived facts
+#
+# These graduated rules are backed by two independent layers that cannot be
+# weakened here: (1) structural preflight rejections (raw shell strings, shell/
+# inline/interactive interpreter modes, privilege escalation, workspace escape,
+# .git/.voscus mutation, dangerous environment loaders, destructive commands,
+# invalid stdin, missing/untrusted executables) run before evaluation; and (2)
+# engine floors force a minimum of ESCALATE for data_mutate actions and for
+# verified secret detection.
+
+# NOTE: privilege escalation and catastrophic destructive commands are enforced
+# STRUCTURALLY in preflight (they never reach policy evaluation), which is
+# stronger than a policy rule. They are intentionally NOT duplicated here as
+# unreachable hard_blocks.
+
+hard_blocks:
+  - id: "shell-block-protected-voscus"
+    description: "Block commands whose declared paths touch protected Voscus state."
+    conditions:
+      target_system: "shell"
+      payload.observed.protected_voscus: true
+    reason: "Protected .git and .voscus state must not be targeted by shell commands."
+
+require_approval:
+  - id: "shell-approval-untrusted-executable"
+    description: "Require approval for a resolvable but untrusted executable."
+    conditions:
+      target_system: "shell"
+      payload.observed.executable_trusted: false
+    reason: "Executables not on the allowlist require human review."
+
+  - id: "shell-approval-network"
+    description: "Require approval for commands declaring network access."
+    conditions:
+      target_system: "shell"
+      payload.observed.network_required: true
+    reason: "Network access requires human review."
+
+  - id: "shell-approval-filesystem-mutation"
+    description: "Require approval for commands declaring filesystem interaction."
+    conditions:
+      target_system: "shell"
+      payload.observed.filesystem_mutation: true
+    reason: "Declared filesystem interaction requires human review."
+
+  - id: "shell-approval-git-sensitive"
+    description: "Require approval for commands touching tracked/repository state."
+    conditions:
+      target_system: "shell"
+      payload.observed.git_sensitive: true
+    reason: "Commands affecting Git-tracked state require human review."
+
+  - id: "shell-approval-sensitive-path"
+    description: "Require approval for commands with sensitive declared paths."
+    conditions:
+      target_system: "shell"
+      payload.observed.sensitive: true
+    reason: "Sensitive declared paths require human review."
+
+  - id: "shell-approval-interpreter-script"
+    description: "Require approval for interpreter script/module execution."
+    conditions:
+      target_system: "shell"
+      payload.observed.interpreter_script: true
+    reason: "Interpreter script/module execution can hide side effects; requires review."
+
+warn:
+  - id: "shell-warn-build"
+    description: "Warn on trusted build/test/lint/format commands."
+    conditions:
+      target_system: "shell"
+      payload.observed.category: "build"
+    reason: "Build/test/lint/format commands should be visible in the audit log."

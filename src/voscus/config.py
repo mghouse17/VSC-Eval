@@ -106,3 +106,50 @@ class Config:
     VOSCUS_FILES_MAX_CAPABILITY_TTL_SECONDS: int = _int_from_env(
         "VOSCUS_FILES_MAX_CAPABILITY_TTL_SECONDS", 1800  # 30 minutes
     )
+
+    # --- Guarded shell capability (optional in-process feature) ---
+    # Reuses VOSCUS_WORKSPACE_ROOT. Unset workspace root ⇒ capability unavailable.
+    VOSCUS_SHELL_POLICY_PATH = os.getenv(
+        "VOSCUS_SHELL_POLICY_PATH", str(Path("policies/shell.yaml"))
+    )
+    # Comma-separated allowlist entries: "canonical/path" or "canonical/path=sha256".
+    # A basename is only a lookup request, never trust evidence.
+    VOSCUS_SHELL_ALLOWED_EXECUTABLES = os.getenv("VOSCUS_SHELL_ALLOWED_EXECUTABLES", "")
+    VOSCUS_SHELL_REQUIRE_ALLOWLISTED: bool = _bool_from_env(
+        "VOSCUS_SHELL_REQUIRE_ALLOWLISTED", False
+    )
+    VOSCUS_SHELL_ALLOW_ROOT: bool = _bool_from_env("VOSCUS_SHELL_ALLOW_ROOT", False)
+    VOSCUS_SHELL_DEFAULT_TIMEOUT_SECONDS: int = _int_from_env(
+        "VOSCUS_SHELL_DEFAULT_TIMEOUT_SECONDS", 30
+    )
+    VOSCUS_SHELL_MAX_TIMEOUT_SECONDS: int = _int_from_env(
+        "VOSCUS_SHELL_MAX_TIMEOUT_SECONDS", 900  # 15 minutes
+    )
+    VOSCUS_SHELL_IDLE_TIMEOUT_SECONDS: int = _int_from_env(
+        "VOSCUS_SHELL_IDLE_TIMEOUT_SECONDS", 120
+    )
+    VOSCUS_SHELL_MAX_OUTPUT_BYTES: int = _int_from_env(
+        "VOSCUS_SHELL_MAX_OUTPUT_BYTES", 1_048_576  # 1 MiB retained per stream
+    )
+    VOSCUS_SHELL_MAX_STDIN_BYTES: int = _int_from_env(
+        "VOSCUS_SHELL_MAX_STDIN_BYTES", 1_048_576  # 1 MiB
+    )
+    # Env var NAMES allowed into the child environment (comma-separated); the
+    # child env is built from this allowlist, never inherited wholesale.
+    VOSCUS_SHELL_ENV_ALLOWLIST = os.getenv("VOSCUS_SHELL_ENV_ALLOWLIST", "")
+    VOSCUS_SHELL_MAX_HASH_BYTES: int = _int_from_env(
+        "VOSCUS_SHELL_MAX_HASH_BYTES", 104_857_600  # 100 MiB
+    )
+    VOSCUS_SHELL_MAX_DRIFT_ENTRIES: int = _int_from_env(
+        "VOSCUS_SHELL_MAX_DRIFT_ENTRIES", 10_000
+    )
+    VOSCUS_SHELL_CAPABILITY_TTL_SECONDS: int = _int_from_env(
+        "VOSCUS_SHELL_CAPABILITY_TTL_SECONDS", 300
+    )
+    VOSCUS_SHELL_MAX_CAPABILITY_TTL_SECONDS: int = _int_from_env(
+        "VOSCUS_SHELL_MAX_CAPABILITY_TTL_SECONDS", 1800
+    )
+    # Server key for secret HMAC binding. No default: when guarded shell is
+    # enabled and secret bindings may be processed, a stable >=32-byte key is
+    # required or GuardedShellConfig init fails closed. Never emitted.
+    VOSCUS_SHELL_HMAC_KEY = os.getenv("VOSCUS_SHELL_HMAC_KEY")

@@ -13,6 +13,12 @@ never part of the sanitized public surface.
 
 from __future__ import annotations
 
+from voscus.capabilities import (
+    CapabilityAlreadyUsedError,
+    CapabilityExpiredError,
+    CapabilityMismatchError,
+)
+
 __all__ = [
     "GuardedFilesystemError",
     "WorkspaceEscapeError",
@@ -189,21 +195,27 @@ class AuthorizationRequiredError(GuardedFilesystemError):
         super().__init__(public_message, detail=detail)
 
 
-class AuthorizationMismatchError(GuardedFilesystemError):
-    """A capability does not match the operation being executed."""
+class AuthorizationMismatchError(CapabilityMismatchError, GuardedFilesystemError):
+    """A capability does not match the operation being executed.
+
+    Multiply-inherits the shared ``CapabilityMismatchError`` (so the shared
+    ``CapabilityRegistry`` raises it) AND ``GuardedFilesystemError`` (so the
+    existing guarded-files exception contract — codes, catchability, isinstance —
+    is preserved exactly).
+    """
 
     code = "authorization_mismatch"
     _default_message = "The authorization does not match this operation."
 
 
-class AuthorizationExpiredError(GuardedFilesystemError):
+class AuthorizationExpiredError(CapabilityExpiredError, GuardedFilesystemError):
     """A capability's time-to-live has elapsed."""
 
     code = "authorization_expired"
     _default_message = "The authorization has expired."
 
 
-class AuthorizationAlreadyUsedError(GuardedFilesystemError):
+class AuthorizationAlreadyUsedError(CapabilityAlreadyUsedError, GuardedFilesystemError):
     """A single-use capability was already claimed or consumed."""
 
     code = "authorization_already_used"

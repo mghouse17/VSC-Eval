@@ -102,6 +102,22 @@ blocks Voscus startup. See
 [docs/guarded-filesystem.md](docs/guarded-filesystem.md) for the threat model,
 guarantees, configuration, failure codes, and limitations.
 
+## Guarded Shell
+
+The optional in-process guarded shell capability (`voscus.guarded_shell`)
+mediates execution of external programs through the same policy/decision pipeline
+and audit chain. It is **argv-only** (`shell=False`; raw shell strings and
+`bash -c`/`python -c`/interactive interpreters are blocked), establishes
+executable trust by canonical path + hash (never basename), classifies interpreter
+modes, builds a minimal allowlisted environment with keyed-HMAC secret bindings,
+binds each run to request + assessment fingerprints and a single-use capability,
+revalidates immediately before spawn, contains the process tree with verified
+termination on timeout, bounds and redacts output, and observes bounded
+filesystem drift. It reuses the shared execution-capability mechanism
+(`voscus.capabilities`, shared with guarded files) and the guarded-filesystem path
+assessors. Enabled by `VOSCUS_WORKSPACE_ROOT` + `VOSCUS_SHELL_HMAC_KEY`; fails
+closed when unconfigured. See [docs/guarded-shell.md](docs/guarded-shell.md).
+
 ## CLI
 
 `python -m voscus evaluate --action-json action.json` locally preview-evaluates
