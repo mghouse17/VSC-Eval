@@ -118,6 +118,24 @@ filesystem drift. It reuses the shared execution-capability mechanism
 assessors. Enabled by `VOSCUS_WORKSPACE_ROOT` + `VOSCUS_SHELL_HMAC_KEY`; fails
 closed when unconfigured. See [docs/guarded-shell.md](docs/guarded-shell.md).
 
+## Agent Runtime
+
+The optional in-process agent runtime (`voscus.agent_runtime`) wires the
+`guarded_files` and `guarded_shell` connectors into one governed execution loop:
+for every guarded operation it evaluates and **persists** the decision before any
+side effect, respects it (`ALLOW`/`WARN` execute automatically, `ESCALATE` waits
+for a human approval, `BLOCK` aborts), reports the execution through the existing
+`ExecutionService` lifecycle, and links decision → approval → execution → result
+in the shared tamper-evident audit chain. It reuses all existing infrastructure —
+no second decision engine, approval system, execution engine, or audit pipeline —
+and, being server-side, never imports `voscus_sdk`. Capability issuance stays with
+the connectors; the runtime only coordinates. Run
+`python examples/agent_runtime_demo.py` for an end-to-end walkthrough (a normal
+edit alongside a destructive command that is escalated and rejected). See
+[docs/agent-runtime.md](docs/agent-runtime.md) for the run sequence, approval
+mechanism, linkage/audit traversal, reconciliation semantics, and failure
+vocabulary.
+
 ## CLI
 
 `python -m voscus evaluate --action-json action.json` locally preview-evaluates
