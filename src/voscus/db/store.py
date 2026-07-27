@@ -41,6 +41,15 @@ _VALID_EVENT_TYPE: frozenset[str] = frozenset({
     "execution_transitioned",
     "execution_transition_rejected",
     "execution_reconciliation_attempted",
+    # Guarded filesystem events (migration 010). Kept in sync with the
+    # audit_log event_type CHECK constraint.
+    "guarded_fs_preflight_rejected",
+    "guarded_fs_evaluated",
+    "guarded_fs_blocked",
+    "guarded_fs_authorization_required",
+    "guarded_fs_execution_started",
+    "guarded_fs_executed",
+    "guarded_fs_failed",
 })
 
 

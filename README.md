@@ -87,6 +87,21 @@ persists an audited decision — the only path that produces connector-observed
 decisions. See [docs/connectors/github.md](docs/connectors/github.md) for the
 event mapping and trust model and [docs/api.md](docs/api.md) for the route.
 
+## Guarded Filesystem
+
+The optional in-process guarded filesystem capability (`voscus.guarded_files`)
+mediates agent/connector `read/write/delete/mkdir/rename/move` actions through
+the same policy/decision pipeline and tamper-evident audit chain. Each operation
+passes side-effect-free preflight (workspace containment, symlink/special-file
+rejection, `.git`/`.voscus` protection, split Git-state inspection, categorized
+sensitivity, bounded impact, reversibility), is bound to request **and**
+assessment fingerprints, is revalidated immediately before execution (TOCTOU),
+and is executed with atomic, no-clobber, recoverable primitives. Enabled by
+setting `VOSCUS_WORKSPACE_ROOT`; it fails closed when unconfigured and never
+blocks Voscus startup. See
+[docs/guarded-filesystem.md](docs/guarded-filesystem.md) for the threat model,
+guarantees, configuration, failure codes, and limitations.
+
 ## CLI
 
 `python -m voscus evaluate --action-json action.json` locally preview-evaluates

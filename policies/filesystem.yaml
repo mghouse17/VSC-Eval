@@ -1,0 +1,106 @@
+schema_version: "0.2.0"
+policy_version: "2026.07.25"
+name: "guarded-filesystem-policy"
+source: "voscus-guarded-files"
+
+# Guarded filesystem governance policy.
+#
+# Loaded independently of the server's active policy (VOSCUS_POLICY_PATH) by the
+# guarded filesystem capability via its own PolicyProvider. Rules match the
+# canonical Action produced by the filesystem normalizer:
+#   target_system == "filesystem"
+#   payload.requested.<field>  -> untrusted caller intent
+#   payload.observed.<field>   -> independently derived facts
+#
+# These rules are the graduated layer. Two independent layers back them up and
+# cannot be weakened here: (1) structural preflight rejections (workspace escape,
+# symlink/special files, .git/.voscus mutation, credential reads, root deletion,
+# truncated impact, ...) happen before evaluation; (2) engine floors force a
+# minimum of ESCALATE for data_mutate actions and for verified secret detection.
+
+hard_blocks:
+  - id: "fs-block-truncated-impact"
+    description: "Block filesystem operations whose impact could not be fully assessed."
+    conditions:
+      target_system: "filesystem"
+      payload.observed.impact_truncated: true
+    reason: "An operation whose blast radius cannot be bounded must not proceed."
+
+  - id: "fs-block-protected-voscus"
+    description: "Block mutation of Voscus-protected version-control or state paths."
+    conditions:
+      target_system: "filesystem"
+      payload.observed.protected_voscus: true
+    reason: "Protected .git and .voscus state must never be mutated by an agent."
+
+require_approval:
+  - id: "fs-approval-overwrite"
+    description: "Require approval for any explicit overwrite."
+    conditions:
+      target_system: "filesystem"
+      payload.requested.overwrite: true
+    reason: "Overwriting existing content is destructive and requires human review."
+
+  - id: "fs-approval-delete"
+    description: "Require approval for any delete."
+    conditions:
+      target_system: "filesystem"
+      payload.requested.operation: "delete"
+    reason: "Deleting filesystem entries is destructive and requires human review."
+
+  - id: "fs-approval-recursive"
+    description: "Require approval for recursive operations."
+    conditions:
+      target_system: "filesystem"
+      payload.requested.recursive: true
+    reason: "Recursive operations affect many entries and require human review."
+
+  - id: "fs-approval-git-tracked"
+    description: "Require approval when mutating a Git-tracked path."
+    conditions:
+      target_system: "filesystem"
+      payload.observed.source_git_tracked: true
+    reason: "Modifying a Git-tracked file can rewrite recorded history and needs sign-off."
+
+  - id: "fs-approval-git-sensitive-mutation"
+    description: "Require approval for mutations touching tracked or unknown Git state."
+    conditions:
+      target_system: "filesystem"
+      payload.observed.git_sensitive_mutation: true
+    reason: "Mutations affecting tracked or unknown Git state require human review."
+
+  - id: "fs-approval-sensitive-path"
+    description: "Require approval for operations on sensitive paths."
+    conditions:
+      target_system: "filesystem"
+      payload.observed.sensitive: true
+    reason: "Sensitive paths (policy, database, credential-adjacent) require human review."
+
+  - id: "fs-approval-multiple-entries"
+    description: "Require approval when an operation affects more than one entry."
+    conditions:
+      target_system: "filesystem"
+      payload.observed.multiple_entries: true
+    reason: "Operations affecting multiple filesystem entries require human review."
+
+warn:
+  - id: "fs-warn-new-write"
+    description: "Warn on creating a new file."
+    conditions:
+      target_system: "filesystem"
+      payload.requested.operation: "write"
+    reason: "File writes should be visible in the audit log."
+
+  - id: "fs-warn-mkdir"
+    description: "Warn on directory creation."
+    conditions:
+      target_system: "filesystem"
+      payload.requested.operation: "mkdir"
+    reason: "Directory creation should be visible in the audit log."
+
+  - id: "fs-warn-read"
+    description: "Warn on filesystem reads."
+    conditions:
+      target_system: "filesystem"
+      payload.requested.operation: "read"
+    reason: "Filesystem reads should be visible in the audit log."
