@@ -175,6 +175,15 @@ construction; full direct-network blocking requires deployment-level egress
 controls.** Run `python examples/github_gateway_demo.py` for a seven-scenario
 walkthrough. See [docs/github-gateway.md](docs/github-gateway.md).
 
+The separate `examples/github_gateway_real_demo.py` exercises the same gateway
+against a deliberately public, disposable repository. It is resumable and
+fail-closed: repository creation requires an exact interactive confirmation,
+existing remote state is reused only when its identity and contents match, and
+repository deletion is never automatic. The real demo currently requires a public
+repository because the gateway cannot inspect private repositories. See
+[Real public-repository demo](docs/github-gateway.md#real-public-repository-demo)
+for setup, permissions, operator modes, and cleanup.
+
 ## CLI
 
 `python -m voscus evaluate --action-json action.json` locally preview-evaluates

@@ -162,6 +162,113 @@ feature branch (ESCALATE → approved → deleted + verified), production workfl
 release object). Prints the id set, decision, execution status, GitHub status +
 request-id, safe result, and confirms the audit chain is valid.
 
+## Real public-repository demo
+
+`examples/github_gateway_real_demo.py` is a separate, opt-in real-network demo.
+The fake demo and regular tests remain deterministic and never require GitHub
+credentials. The real demo currently supports **public repositories only** because
+the gateway cannot inspect private repositories.
+
+### Authentication and configuration
+
+Use an authenticated `gh` session with permission to create/administer the
+disposable repository. The gateway credential is read only from
+`VOSCUS_GITHUB_TOKEN`; never pass it on a command line or store it in a file. A
+fine-grained gateway token needs repository-scoped **Contents** and **Pull
+requests** read/write access. The `gh` identity needs repository administration
+access to configure branch protection.
+
+Set:
+
+```
+VOSCUS_DEMO_GITHUB_OWNER=<owner>
+VOSCUS_DEMO_GITHUB_REPOSITORY=voscus-github-gateway-demo
+VOSCUS_GITHUB_TOKEN=<gateway-only token>
+VOSCUS_GITHUB_ALLOWED_REPOSITORIES=<owner>/voscus-github-gateway-demo
+VOSCUS_GITHUB_PROTECTED_BRANCHES=main
+```
+
+`VOSCUS_DEMO_GITHUB_FEATURE_BRANCH` optionally replaces the default
+`codex/demo-change`. The repository name is intentionally fixed so the script
+cannot be pointed at an existing project.
+
+If `gh auth status` fails or the gateway token/configuration is absent, the script
+stops before inspecting or changing a repository. Repository creation prints:
+
+```
+Owner: <owner>
+Repository: voscus-github-gateway-demo
+Visibility: public
+Purpose: disposable Voscus GitHub Gateway demonstration
+```
+
+Creation proceeds only after the operator types `CREATE PUBLIC DEMO`. There is no
+environment override for this confirmation.
+
+### Disposable identity and recovery
+
+The public repository has an exact disposable description and
+`voscus-github-gateway-demo` topic. Its only permitted files are the known README
+and harmless `demo-change.txt`; neither contains Voscus source, credentials,
+internal documentation, or private project data. `main` protection is enforced for
+administrators, requires pull requests with zero GitHub reviewers, and disables
+force pushes and deletion.
+
+Before each setup mutation, the script re-reads repository identity, visibility,
+topics, trees/content, branches, matching PRs, merge state, and protection. Missing
+matching resources are added one at a time. Matching partial state is reused.
+Unexpected or ambiguous state aborts without mutation. A matching merged PR is
+reported as already complete and never causes an automatic replacement PR.
+
+The ignored database
+`data/github_gateway_real_demo_<owner>.db` preserves decisions, approvals,
+executions, audit events, and deterministic idempotency keys across crashes. If
+that database is lost, remote discovery still prevents a duplicate PR or merge;
+the script reports that local audit proof is unavailable and does not claim a
+fully verified success.
+
+### Operator modes and running
+
+Interactive mode performs the rejected and approved merge scenarios in sequence:
+
+```
+python examples/github_gateway_real_demo.py
+```
+
+The prompt belongs only to this CLI. It calls
+`DatabaseService.resolve_approval(...)`, after which the existing gateway waiter
+resumes. No demo interaction exists in production gateway or approval code.
+
+For repeatable two-step operation:
+
+```
+VOSCUS_DEMO_OPERATOR_ACTION=reject python examples/github_gateway_real_demo.py
+VOSCUS_DEMO_OPERATOR_ACTION=approve python examples/github_gateway_real_demo.py
+```
+
+The `reject` run records the unforwarded escalation and exits. The `approve` run
+requires the same database and persisted prior rejection evidence. Values other
+than `approve` or `reject` fail closed. Use `--setup-only` to converge and verify
+the disposable repository without running governed actions; repository creation
+still requires the exact confirmation.
+
+The output includes only safe request/action/decision/approval/execution IDs,
+status codes, GitHub request IDs, the PR number, and a canonical GitHub PR URL. It
+proves zero merge-endpoint calls for rejection, one for approval, idempotent
+replays, same-key/different-request conflict, audit-chain validity, token absence
+from console/database/audit data, and exactly one transport close.
+
+`gh` is used only for initial administration and read verification. Governed PR
+creation and merging always use `GitHubGateway`. Credential isolation is
+guaranteed by the gateway; preventing arbitrary host-level network access requires
+deployment egress controls.
+
+### Cleanup
+
+The demo never deletes the repository, branches, PRs, or local audit database.
+Deletion of the public repository must be performed separately and only after a
+new, explicit operator confirmation.
+
 ## Limitations
 
 - In-process; only the seven typed operations above (no arbitrary API/GraphQL/webhooks
