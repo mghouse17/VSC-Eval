@@ -59,6 +59,15 @@ _VALID_EVENT_TYPE: frozenset[str] = frozenset({
     "guarded_shell_execution_started",
     "guarded_shell_executed",
     "guarded_shell_failed",
+    # Guarded git events (migration 012). Kept in sync with the audit_log
+    # event_type CHECK constraint.
+    "guarded_git_preflight_rejected",
+    "guarded_git_evaluated",
+    "guarded_git_blocked",
+    "guarded_git_authorization_required",
+    "guarded_git_execution_started",
+    "guarded_git_executed",
+    "guarded_git_failed",
 })
 
 

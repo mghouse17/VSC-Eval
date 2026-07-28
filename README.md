@@ -136,6 +136,25 @@ edit alongside a destructive command that is escalated and rejected). See
 mechanism, linkage/audit traversal, reconciliation semantics, and failure
 vocabulary.
 
+## Guarded Git
+
+The optional in-process guarded git capability (`voscus.guarded_git`) mediates
+`git commit` and `git push` through the same policy/decision pipeline, execution
+lifecycle, approval workflow, and audit chain, driven end-to-end by the agent
+runtime. It is a **local** connector that independently detects **force pushes**,
+**non-fast-forward / history rewrites**, and **protected-branch** pushes — never
+trusting the caller's `--force` flag — using a bounded, read-only `git ls-remote`
+to observe the true remote tip (fail closed to ESCALATE when unverifiable).
+`--force-with-lease` is validated against the trusted observed OID (never
+downgraded to `--force`); commit authorization binds to the approved staged tree
+(re-verified before execution and confirmed by the post-commit tree + parent);
+single-use capabilities are consumed after claim; and git runs with `shell=False`,
+a fixed trusted binary, a validated argv, and controlled (disabled) hooks. Enabled
+by `VOSCUS_WORKSPACE_ROOT`; fails closed when unconfigured. Run
+`python examples/guarded_git_demo.py` for a walkthrough (normal commit + push
+alongside a force push to a protected branch being escalated and rejected). See
+[docs/guarded-git.md](docs/guarded-git.md).
+
 ## CLI
 
 `python -m voscus evaluate --action-json action.json` locally preview-evaluates

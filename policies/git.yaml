@@ -1,0 +1,100 @@
+schema_version: "0.2.0"
+policy_version: "2026.07.27"
+name: "guarded-git-policy"
+source: "voscus-guarded-git"
+
+# Guarded git governance policy.
+#
+# Loaded independently of the server's active policy by the guarded git
+# capability via its own PolicyProvider. Rules match the canonical Action
+# produced by the git normalizer:
+#   target_system == "git"
+#   payload.requested.<field>  -> untrusted caller intent
+#   payload.observed.<field>   -> independently derived facts
+#
+# BLOCK-worthy conditions (corrupt/invalid repository, repository escape,
+# unsupported operation, invalid arguments, detached HEAD, empty commit, remote
+# not configured, force-with-lease mismatch) are enforced STRUCTURALLY in
+# preflight (fail-closed, stronger than a policy rule) and are intentionally NOT
+# duplicated here as unreachable hard_blocks.
+
+hard_blocks: []
+
+require_approval:
+  - id: "git-approval-protected-branch"
+    description: "Require approval for pushes to a protected branch."
+    conditions:
+      target_system: "git"
+      payload.observed.protected_branch: true
+    reason: "Pushing to a protected branch requires human review."
+
+  - id: "git-approval-force"
+    description: "Require approval when the push declares force intent."
+    conditions:
+      target_system: "git"
+      payload.observed.force_intent: true
+    reason: "Force pushes can overwrite remote history and require human review."
+
+  - id: "git-approval-non-fast-forward"
+    description: "Require approval for a non-fast-forward push (history rewrite)."
+    conditions:
+      target_system: "git"
+      payload.observed.non_fast_forward: true
+    reason: "Non-fast-forward pushes rewrite remote history and require human review."
+
+  - id: "git-approval-history-rewrite"
+    description: "Require approval for operations that rewrite history (amend)."
+    conditions:
+      target_system: "git"
+      payload.observed.history_rewrite: true
+    reason: "Rewriting commit history requires human review."
+
+  - id: "git-approval-lease-unknown"
+    description: "Require approval when a force-with-lease expectation is unverifiable."
+    conditions:
+      target_system: "git"
+      payload.observed.lease_unknown: true
+    reason: "An unverifiable force-with-lease expectation requires human review."
+
+  - id: "git-approval-remote-unverified"
+    description: "Require approval when the remote state cannot be verified."
+    conditions:
+      target_system: "git"
+      payload.observed.remote_unverified: true
+    reason: "Unverifiable remote state requires human review (fail closed)."
+
+warn:
+  - id: "git-warn-large-commit"
+    description: "Warn on commits changing many files."
+    conditions:
+      target_system: "git"
+      payload.observed.large_commit: true
+    reason: "Large commits should be visible in the audit log."
+
+  - id: "git-warn-large-push"
+    description: "Warn on pushes carrying many commits."
+    conditions:
+      target_system: "git"
+      payload.observed.large_push: true
+    reason: "Large pushes should be visible in the audit log."
+
+  - id: "git-warn-sensitive-files"
+    description: "Warn on commits touching sensitive paths."
+    conditions:
+      target_system: "git"
+      payload.observed.sensitive_files: true
+    reason: "Commits touching sensitive paths should be visible in the audit log."
+
+  - id: "git-warn-binary"
+    description: "Warn on commits adding binary content."
+    conditions:
+      target_system: "git"
+      payload.observed.binary_present: true
+    reason: "Binary content should be visible in the audit log."
+
+  - id: "git-warn-new-branch"
+    description: "Warn on pushes that create a new remote branch."
+    conditions:
+      target_system: "git"
+      payload.observed.new_branch: true
+    reason: "Creating a new remote branch should be visible in the audit log."

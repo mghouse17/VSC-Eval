@@ -153,3 +153,37 @@ class Config:
     # enabled and secret bindings may be processed, a stable >=32-byte key is
     # required or GuardedShellConfig init fails closed. Never emitted.
     VOSCUS_SHELL_HMAC_KEY = os.getenv("VOSCUS_SHELL_HMAC_KEY")
+
+    # --- Guarded git capability -------------------------------------------------
+    # Reuses VOSCUS_WORKSPACE_ROOT. Unset workspace root => capability unavailable.
+    VOSCUS_GIT_POLICY_PATH = os.getenv(
+        "VOSCUS_GIT_POLICY_PATH", str(Path("policies/git.yaml"))
+    )
+    # Comma-separated canonical protected refs (glob-matched), e.g.
+    # "refs/heads/main,refs/heads/release/*".
+    VOSCUS_GIT_PROTECTED_BRANCHES = os.getenv(
+        "VOSCUS_GIT_PROTECTED_BRANCHES", "refs/heads/main,refs/heads/master"
+    )
+    # Comma-separated allowlist of remote NAMES a push may target (never raw URLs).
+    VOSCUS_GIT_REMOTE_NAMES = os.getenv("VOSCUS_GIT_REMOTE_NAMES", "origin")
+    VOSCUS_GIT_LS_REMOTE_TIMEOUT_SECONDS: int = _int_from_env(
+        "VOSCUS_GIT_LS_REMOTE_TIMEOUT_SECONDS", 15
+    )
+    VOSCUS_GIT_COMMAND_TIMEOUT_SECONDS: int = _int_from_env(
+        "VOSCUS_GIT_COMMAND_TIMEOUT_SECONDS", 120
+    )
+    VOSCUS_GIT_MAX_OUTPUT_BYTES: int = _int_from_env(
+        "VOSCUS_GIT_MAX_OUTPUT_BYTES", 1_048_576  # 1 MiB retained per stream
+    )
+    VOSCUS_GIT_LARGE_COMMIT_FILES: int = _int_from_env(
+        "VOSCUS_GIT_LARGE_COMMIT_FILES", 100
+    )
+    VOSCUS_GIT_LARGE_PUSH_COMMITS: int = _int_from_env(
+        "VOSCUS_GIT_LARGE_PUSH_COMMITS", 50
+    )
+    VOSCUS_GIT_CAPABILITY_TTL_SECONDS: int = _int_from_env(
+        "VOSCUS_GIT_CAPABILITY_TTL_SECONDS", 300  # 5 minutes
+    )
+    VOSCUS_GIT_MAX_CAPABILITY_TTL_SECONDS: int = _int_from_env(
+        "VOSCUS_GIT_MAX_CAPABILITY_TTL_SECONDS", 1800  # 30 minutes
+    )
