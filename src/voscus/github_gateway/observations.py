@@ -1,0 +1,314 @@
+"""Independent, trusted GitHub observation per operation (D6, D11, R2).
+
+Reads the security-relevant GitHub state via authorized gateway inspection (GETs),
+derives the policy risk signals, and captures the **expected remote state** the
+capability binds and the executor re-reads before mutating. Raw content and secret
+workflow inputs never enter the observation — only digests/metadata (R2).
+Unverifiable security-relevant state sets ``status_unknown`` (fail closed).
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any, Mapping
+
+from voscus.github_gateway.client import GitHubApiResponse, GitHubClient
+from voscus.github_gateway.config import GitHubGatewayConfig
+from voscus.github_gateway.models import (
+    CreatePullRequest,
+    CreateRelease,
+    DeleteBranch,
+    GitHubOperation,
+    GitHubRequest,
+    MergePullRequest,
+    TriggerWorkflow,
+    UpdatePullRequest,
+    UpdateRepositoryContent,
+)
+from voscus.guarded_files.sensitivity import classify
+
+__all__ = ["GitHubObservation", "observe", "content_digest", "stale_reason"]
+
+_SENSITIVE_CONFIG_PREFIXES = (".github/workflows/", ".github/", ".voscus/")
+# ``classify`` only reads ``.protected_paths``; a minimal stand-in avoids
+# constructing a filesystem config (no workspace/filesystem access occurs).
+_SENSITIVITY_CONFIG = SimpleNamespace(protected_paths=())
+
+
+@dataclass(frozen=True, kw_only=True)
+# pylint: disable=too-many-instance-attributes
+class GitHubObservation:
+    """Trusted, independently observed facts for one gateway operation."""
+
+    operation: GitHubOperation
+    repository: str
+    resource: str
+    signals: dict[str, Any] = field(default_factory=dict)     # policy inputs
+    expected_remote: dict[str, Any] = field(default_factory=dict)  # bound + re-read
+    requested: dict[str, Any] = field(default_factory=dict)   # safe caller intent
+    warnings: tuple[str, ...] = ()
+
+    def to_metadata(self) -> dict[str, Any]:
+        return {
+            "operation": self.operation.value,
+            "repository": self.repository,
+            "resource": self.resource,
+            "signals": self.signals,
+            "expected_remote": self.expected_remote,
+        }
+
+
+def content_digest(content: bytes) -> dict[str, Any]:
+    """Return only safe digest/metadata for repository content (never the bytes)."""
+    return {
+        "content_sha256": hashlib.sha256(content).hexdigest(),
+        "content_size": len(content),
+        "content_type": "binary" if b"\x00" in content else "text",
+    }
+
+
+def _input_digests(inputs: Mapping[str, str]) -> dict[str, str]:
+    """Redacted per-input digests (names + value digests only; never raw values)."""
+    return {
+        name: hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:16]
+        for name, value in sorted(inputs.items())
+    }
+
+
+def _read(response: GitHubApiResponse) -> tuple[Any, bool, bool]:
+    """Return (data, exists, unknown). 200 → (json, True, False); 404 → (None, False,
+    False); anything else → (None, False, True) fail closed."""
+    if response.ok:
+        return response.json, True, False
+    if response.status_code == 404:
+        return None, False, False
+    return None, False, True
+
+
+def observe(
+    request: GitHubRequest, config: GitHubGatewayConfig, client: GitHubClient
+) -> GitHubObservation:
+    """Dispatch to the per-operation observer."""
+    handlers = {
+        GitHubOperation.CREATE_PULL_REQUEST: _observe_create_pr,
+        GitHubOperation.UPDATE_PULL_REQUEST: _observe_update_pr,
+        GitHubOperation.MERGE_PULL_REQUEST: _observe_merge_pr,
+        GitHubOperation.DELETE_BRANCH: _observe_delete_branch,
+        GitHubOperation.UPDATE_REPOSITORY_CONTENT: _observe_content,
+        GitHubOperation.TRIGGER_WORKFLOW: _observe_workflow,
+        GitHubOperation.CREATE_RELEASE: _observe_release,
+    }
+    return handlers[request.operation](request, config, client)
+
+
+def _repo(request: GitHubRequest) -> str:
+    return f"{request.owner}/{request.repository}"
+
+
+def _observe_create_pr(
+    request: CreatePullRequest, config: GitHubGatewayConfig, _client: GitHubClient
+) -> GitHubObservation:
+    protected = config.is_protected_branch(request.base)
+    cross_repo = ":" in request.head  # "owner:branch" denotes a fork head
+    signals = {
+        "operation": "create_pull_request",
+        "protected_base": protected,
+        "cross_repo_head": cross_repo,
+        "draft": request.draft,
+        "status_unknown": False,
+    }
+    return GitHubObservation(
+        operation=request.operation, repository=_repo(request),
+        resource=f"pull:{request.head}->{request.base}", signals=signals,
+        requested={"title_present": bool(request.title), "draft": request.draft},
+        expected_remote={"base": request.base},
+    )
+
+
+def _observe_update_pr(
+    request: UpdatePullRequest, config: GitHubGatewayConfig, client: GitHubClient
+) -> GitHubObservation:
+    data, exists, unknown = _read(client.get_pull_request(
+        request.owner, request.repository, request.pull_number
+    ))
+    pr = data if isinstance(data, dict) else {}
+    changing_base = request.base is not None
+    closing = request.state == "closed"
+    reopening = request.state == "open" and pr.get("state") == "closed"
+    signals = {
+        "operation": "update_pull_request",
+        "base_change": changing_base,
+        "pr_closing": closing,
+        "pr_reopening": reopening,
+        "protected_base": config.is_protected_branch(request.base) if changing_base else False,
+        "status_unknown": unknown or not exists,
+    }
+    return GitHubObservation(
+        operation=request.operation, repository=_repo(request),
+        resource=f"pull/{request.pull_number}", signals=signals,
+        requested={"fields": sorted(
+            k for k in ("title", "body", "state", "base")
+            if getattr(request, k) is not None
+        )},
+        expected_remote={"pull_number": request.pull_number},
+    )
+
+
+def _observe_merge_pr(
+    request: MergePullRequest, config: GitHubGatewayConfig, client: GitHubClient
+) -> GitHubObservation:
+    data, exists, unknown = _read(client.get_pull_request(
+        request.owner, request.repository, request.pull_number
+    ))
+    pr = data if isinstance(data, dict) else {}
+    head = pr.get("head", {}) if isinstance(pr.get("head"), dict) else {}
+    base = pr.get("base", {}) if isinstance(pr.get("base"), dict) else {}
+    observed_head_sha = head.get("sha")
+    base_ref = base.get("ref")
+    signals = {
+        "operation": "merge_pull_request",
+        "protected_base": config.is_protected_branch(base_ref) if base_ref else False,
+        "not_mergeable": pr.get("mergeable") is False,
+        "draft": bool(pr.get("draft")),
+        "head_sha_stale": observed_head_sha != request.expected_head_sha,
+        "status_unknown": unknown or not exists,
+    }
+    return GitHubObservation(
+        operation=request.operation, repository=_repo(request),
+        resource=f"pull/{request.pull_number}", signals=signals,
+        requested={"merge_method": request.merge_method,
+                   "expected_head_sha": request.expected_head_sha},
+        expected_remote={"observed_head_sha": observed_head_sha,
+                         "base_protected": signals["protected_base"]},
+    )
+
+
+def _observe_delete_branch(
+    request: DeleteBranch, config: GitHubGatewayConfig, client: GitHubClient
+) -> GitHubObservation:
+    data, exists, unknown = _read(client.get_branch(
+        request.owner, request.repository, request.branch
+    ))
+    branch = data if isinstance(data, dict) else {}
+    commit = branch.get("commit", {}) if isinstance(branch.get("commit"), dict) else {}
+    observed_sha = commit.get("sha")
+    repo_data, _re, repo_unknown = _read(client.get_repository(request.owner, request.repository))
+    default_branch = repo_data.get("default_branch") if isinstance(repo_data, dict) else None
+    signals = {
+        "operation": "delete_branch",
+        "protected_branch": config.is_protected_branch(request.branch),
+        "default_branch": request.branch == default_branch,
+        "sha_stale": observed_sha != request.expected_sha,
+        "status_unknown": unknown or repo_unknown or not exists,
+    }
+    return GitHubObservation(
+        operation=request.operation, repository=_repo(request),
+        resource=f"branch/{request.branch}", signals=signals,
+        requested={"branch": request.branch, "expected_sha": request.expected_sha},
+        expected_remote={"observed_branch_sha": observed_sha,
+                         "default_branch": signals["default_branch"]},
+    )
+
+
+def _observe_content(
+    request: UpdateRepositoryContent, config: GitHubGatewayConfig, client: GitHubClient
+) -> GitHubObservation:
+    data, exists, unknown = _read(client.get_content(
+        request.owner, request.repository, request.path, request.branch
+    ))
+    current = data if isinstance(data, dict) else {}
+    observed_blob_sha = current.get("sha")
+    sensitivity = classify(request.path, _SENSITIVITY_CONFIG).sensitive
+    config_path = any(request.path.startswith(p) for p in _SENSITIVE_CONFIG_PREFIXES)
+    digest = content_digest(request.content)
+    content_stale = (
+        (request.expected_sha is not None and observed_blob_sha != request.expected_sha)
+        or (request.expected_sha is None and exists)
+    )
+    signals = {
+        "operation": "update_repository_content",
+        "protected_branch": config.is_protected_branch(request.branch),
+        "sensitive_path": bool(sensitivity),
+        "config_path": config_path,
+        "overwrite": exists,
+        "binary_content": digest["content_type"] == "binary",
+        "content_stale": content_stale,
+        "status_unknown": unknown,
+    }
+    return GitHubObservation(
+        operation=request.operation, repository=_repo(request),
+        resource=f"contents/{request.path}",
+        signals=signals,
+        requested={"path": request.path, "branch": request.branch, **digest},
+        expected_remote={"observed_blob_sha": observed_blob_sha,
+                         "content_sha256": digest["content_sha256"]},
+    )
+
+
+def _observe_workflow(
+    request: TriggerWorkflow, config: GitHubGatewayConfig, client: GitHubClient
+) -> GitHubObservation:
+    data, exists, unknown = _read(client.get_workflow(
+        request.owner, request.repository, request.workflow_id
+    ))
+    workflow = data if isinstance(data, dict) else {}
+    name = str(workflow.get("name", "")).lower()
+    production = any(token in name for token in ("deploy", "release", "prod", "production"))
+    signals = {
+        "operation": "trigger_workflow",
+        "deployment_workflow": production,
+        "protected_ref": config.is_protected_branch(request.ref),
+        "status_unknown": unknown or not exists,
+    }
+    return GitHubObservation(
+        operation=request.operation, repository=_repo(request),
+        resource=f"workflow/{request.workflow_id}", signals=signals,
+        requested={"workflow_id": request.workflow_id, "ref": request.ref,
+                   "input_names": sorted(request.inputs.keys()),
+                   "input_digests": _input_digests(request.inputs)},
+        expected_remote={"workflow_id": request.workflow_id},
+    )
+
+
+def _observe_release(
+    request: CreateRelease, config: GitHubGatewayConfig, client: GitHubClient
+) -> GitHubObservation:
+    _data, exists, unknown = _read(client.get_release_by_tag(
+        request.owner, request.repository, request.tag_name
+    ))
+    public = not request.draft and not request.prerelease
+    signals = {
+        "operation": "create_release",
+        "public_release": public,
+        "prerelease": request.prerelease,
+        "draft_release": request.draft,
+        "protected_tag": config.is_protected_tag(request.tag_name),
+        "duplicate_release": exists,
+        "status_unknown": unknown,
+    }
+    return GitHubObservation(
+        operation=request.operation, repository=_repo(request),
+        resource=f"release/{request.tag_name}", signals=signals,
+        requested={"tag_name": request.tag_name, "target_commitish": request.target_commitish,
+                   "draft": request.draft, "prerelease": request.prerelease},
+        expected_remote={"tag_exists": exists},
+    )
+
+
+def stale_reason(observation: GitHubObservation) -> str | None:
+    """Return a lease-drift reason if the caller's expected state no longer holds.
+
+    Used by the executor's pre-forward revalidation (in addition to the assessment
+    fingerprint) so a broken caller lease never forwards.
+    """
+    signals = observation.signals
+    for key in ("head_sha_stale", "sha_stale", "content_stale"):
+        if signals.get(key):
+            return key
+    if observation.operation is GitHubOperation.CREATE_RELEASE and signals.get(
+        "duplicate_release"
+    ):
+        return "duplicate_release"
+    return None

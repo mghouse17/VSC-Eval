@@ -1,0 +1,156 @@
+schema_version: "0.2.0"
+policy_version: "2026.07.27"
+name: "github-gateway-policy"
+source: "voscus-github-gateway"
+
+# GitHub gateway governance policy.
+#
+# Loaded independently by the gateway via its own PolicyProvider. Rules match the
+# canonical Action produced by the gateway normalizer:
+#   target_system == "github"
+#   payload.requested.<field>  -> untrusted caller intent
+#   payload.observed.<field>   -> independently derived GitHub facts
+#
+# Structural BLOCK-worthy conditions (malformed repository/refs, non-allowlisted
+# repository/workflow, oversized content, missing expected SHA for an overwrite,
+# duplicate release) are enforced in preflight (fail closed) and are NOT duplicated
+# here. Precedence is hard_blocks > require_approval > warn > allow.
+
+hard_blocks:
+  - id: "github-block-default-branch-delete"
+    description: "Never delete the default branch."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "delete_branch"
+      payload.observed.default_branch: true
+    reason: "Deleting the default branch is not permitted."
+
+  - id: "github-block-protected-branch-delete"
+    description: "Never delete a protected branch."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "delete_branch"
+      payload.observed.protected_branch: true
+    reason: "Deleting a protected branch is not permitted."
+
+require_approval:
+  - id: "github-approval-status-unknown"
+    description: "Escalate when security-relevant GitHub state could not be verified."
+    conditions:
+      target_system: "github"
+      payload.observed.status_unknown: true
+    reason: "Unverifiable GitHub state requires human review (fail closed)."
+
+  - id: "github-approval-merge-protected-base"
+    description: "Escalate merges into a protected base branch."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "merge_pull_request"
+      payload.observed.protected_base: true
+    reason: "Merging into a protected branch requires human review."
+
+  - id: "github-approval-not-mergeable"
+    description: "Escalate merges GitHub reports as not mergeable."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "merge_pull_request"
+      payload.observed.not_mergeable: true
+    reason: "Merging a non-mergeable pull request requires human review."
+
+  - id: "github-approval-branch-delete"
+    description: "Escalate ordinary remote branch deletion."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "delete_branch"
+    reason: "Deleting a remote branch requires human review."
+
+  - id: "github-approval-base-change"
+    description: "Escalate changing a pull request's base branch."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "update_pull_request"
+      payload.observed.base_change: true
+    reason: "Changing a pull request base branch requires human review."
+
+  - id: "github-approval-content-protected-branch"
+    description: "Escalate content updates on a protected branch."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "update_repository_content"
+      payload.observed.protected_branch: true
+    reason: "Updating content on a protected branch requires human review."
+
+  - id: "github-approval-content-sensitive"
+    description: "Escalate content updates on a sensitive path."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "update_repository_content"
+      payload.observed.sensitive_path: true
+    reason: "Updating a sensitive path requires human review."
+
+  - id: "github-approval-content-config"
+    description: "Escalate content updates under CI/workflow/Voscus configuration."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "update_repository_content"
+      payload.observed.config_path: true
+    reason: "Updating workflow/CI/configuration paths requires human review."
+
+  - id: "github-approval-deployment-workflow"
+    description: "Escalate deployment/production workflow dispatch."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "trigger_workflow"
+      payload.observed.deployment_workflow: true
+    reason: "Dispatching a deployment/production workflow requires human review."
+
+  - id: "github-approval-public-release"
+    description: "Escalate creating a public release."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "create_release"
+      payload.observed.public_release: true
+    reason: "Creating a public release requires human review."
+
+warn:
+  - id: "github-warn-create-pull-request"
+    description: "Warn on pull request creation."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "create_pull_request"
+    reason: "Pull request creation should be visible in the audit log."
+
+  - id: "github-warn-merge-pull-request"
+    description: "Warn on non-protected merges."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "merge_pull_request"
+    reason: "Merging a pull request should be visible in the audit log."
+
+  - id: "github-warn-update-pull-request"
+    description: "Warn on pull request metadata updates."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "update_pull_request"
+    reason: "Pull request updates should be visible in the audit log."
+
+  - id: "github-warn-content-update"
+    description: "Warn on ordinary repository content updates."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "update_repository_content"
+    reason: "Repository content updates should be visible in the audit log."
+
+  - id: "github-warn-workflow-dispatch"
+    description: "Warn on ordinary workflow dispatch."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "trigger_workflow"
+    reason: "Workflow dispatch should be visible in the audit log."
+
+  - id: "github-warn-release-nonpublic"
+    description: "Warn on draft/prerelease creation."
+    conditions:
+      target_system: "github"
+      payload.observed.operation: "create_release"
+    reason: "Release creation should be visible in the audit log."

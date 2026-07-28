@@ -1,3 +1,8 @@
 Flask==3.0.3
 gunicorn==22.0.0
 PyYAML==6.0.2
+# Shared outbound HTTP transport (voscus.transport). Confined to that package —
+# outbound connectors (e.g. the GitHub gateway) depend only on the HttpTransport
+# abstraction, never on httpx directly. The SDK (voscus_sdk) also uses httpx; this
+# promotes it to a declared server runtime dependency.
+httpx==0.28.1

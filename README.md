@@ -155,6 +155,26 @@ by `VOSCUS_WORKSPACE_ROOT`; fails closed when unconfigured. Run
 alongside a force push to a protected branch being escalated and rejected). See
 [docs/guarded-git.md](docs/guarded-git.md).
 
+## GitHub Gateway
+
+The optional GitHub gateway (`voscus.github_gateway`) is the **exclusive credential +
+API boundary** for governed GitHub operations: agents hold **no** GitHub token and
+submit **typed** requests (create/update/merge PR, delete branch, update content,
+dispatch workflow, create release), which the gateway normalizes, independently
+observes, evaluates through the existing decision engine, and forwards **only when
+authorized** (ALLOW/WARN automatically, ESCALATE after operator approval, BLOCK
+never), returning the real upstream result. Security-critical remote state is
+revalidated immediately before any mutation (stale ⇒ reject); single-use capabilities
+are consumed after claim; idempotent retries never double-mutate (an atomic ledger
+claim is the authority); raw content and secret workflow inputs are never persisted
+(only digests); and the token never appears in logs, audit, results, or exceptions.
+It reuses the shared audit chain and is built on `voscus.transport` (the server's
+single injectable `httpx`-backed transport — see [docs/transport.md](docs/transport.md))
+so it never imports `httpx` directly. **Credential isolation is guaranteed by
+construction; full direct-network blocking requires deployment-level egress
+controls.** Run `python examples/github_gateway_demo.py` for a seven-scenario
+walkthrough. See [docs/github-gateway.md](docs/github-gateway.md).
+
 ## CLI
 
 `python -m voscus evaluate --action-json action.json` locally preview-evaluates

@@ -68,6 +68,16 @@ _VALID_EVENT_TYPE: frozenset[str] = frozenset({
     "guarded_git_execution_started",
     "guarded_git_executed",
     "guarded_git_failed",
+    # GitHub gateway events (migration 013). Kept in sync with the audit_log
+    # event_type CHECK constraint.
+    "github_gateway_preflight_rejected",
+    "github_gateway_evaluated",
+    "github_gateway_blocked",
+    "github_gateway_authorization_required",
+    "github_gateway_execution_started",
+    "github_gateway_forwarded",
+    "github_gateway_succeeded",
+    "github_gateway_failed",
 })
 
 

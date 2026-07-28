@@ -187,3 +187,36 @@ class Config:
     VOSCUS_GIT_MAX_CAPABILITY_TTL_SECONDS: int = _int_from_env(
         "VOSCUS_GIT_MAX_CAPABILITY_TTL_SECONDS", 1800  # 30 minutes
     )
+
+    # --- GitHub gateway (optional outbound credential boundary) -----------------
+    # The gateway is the sole holder of the GitHub token. No default: absent means
+    # the gateway is unavailable and GitHubGatewayConfig.from_config fails closed.
+    # Never serialized, logged, audited, or returned.
+    VOSCUS_GITHUB_TOKEN = os.getenv("VOSCUS_GITHUB_TOKEN")
+    VOSCUS_GITHUB_API_BASE = os.getenv("VOSCUS_GITHUB_API_BASE", "https://api.github.com")
+    # Comma-separated owner/repository allowlist (the only repositories the gateway
+    # may operate on).
+    VOSCUS_GITHUB_ALLOWED_REPOSITORIES = os.getenv("VOSCUS_GITHUB_ALLOWED_REPOSITORIES", "")
+    VOSCUS_GITHUB_POLICY_PATH = os.getenv(
+        "VOSCUS_GITHUB_POLICY_PATH", str(Path("policies/github.yaml"))
+    )
+    # Comma-separated protected branch names and protected tag glob patterns.
+    VOSCUS_GITHUB_PROTECTED_BRANCHES = os.getenv(
+        "VOSCUS_GITHUB_PROTECTED_BRANCHES", "main,master"
+    )
+    VOSCUS_GITHUB_PROTECTED_TAGS = os.getenv("VOSCUS_GITHUB_PROTECTED_TAGS", "v*")
+    # Comma-separated allowlist of workflow file names/ids that may be dispatched.
+    VOSCUS_GITHUB_ALLOWED_WORKFLOWS = os.getenv("VOSCUS_GITHUB_ALLOWED_WORKFLOWS", "")
+    VOSCUS_GITHUB_TIMEOUT_SECONDS: int = _int_from_env("VOSCUS_GITHUB_TIMEOUT_SECONDS", 30)
+    VOSCUS_GITHUB_MAX_RESPONSE_BYTES: int = _int_from_env(
+        "VOSCUS_GITHUB_MAX_RESPONSE_BYTES", 10_485_760  # 10 MiB
+    )
+    VOSCUS_GITHUB_MAX_CONTENT_BYTES: int = _int_from_env(
+        "VOSCUS_GITHUB_MAX_CONTENT_BYTES", 1_048_576  # 1 MiB of repository content
+    )
+    VOSCUS_GITHUB_CAPABILITY_TTL_SECONDS: int = _int_from_env(
+        "VOSCUS_GITHUB_CAPABILITY_TTL_SECONDS", 300  # 5 minutes
+    )
+    VOSCUS_GITHUB_MAX_CAPABILITY_TTL_SECONDS: int = _int_from_env(
+        "VOSCUS_GITHUB_MAX_CAPABILITY_TTL_SECONDS", 1800  # 30 minutes
+    )
