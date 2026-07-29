@@ -10,6 +10,7 @@ repository-state uncertainty is unrecoverable and raises ``CorruptRepositoryErro
 from __future__ import annotations
 
 from voscus.guarded_files.sensitivity import classify
+from voscus.observers import ObserverLimits, TrustedObserverService
 from voscus.guarded_git.config import GuardedGitConfig, canonicalize_ref
 from voscus.guarded_git.errors import CorruptRepositoryError, InvalidGitArgumentError
 from voscus.guarded_git.models import (
@@ -25,7 +26,7 @@ from voscus.guarded_git.repository import GitRepositoryInspector
 __all__ = ["observe_commit", "observe_push"]
 
 
-def observe_commit(
+def observe_commit(  # pylint: disable=too-many-locals
     request: GitCommitRequest,
     config: GuardedGitConfig,
     inspector: GitRepositoryInspector,
@@ -53,6 +54,16 @@ def observe_commit(
     sensitive_files = tuple(
         p for p in summary.paths if classify(p, config.files_config).sensitive
     )
+    # Trusted content observation: scan the actual staged diff before the commit.
+    diff_text, diff_truncated = inspector.staged_diff_text(repo_root)
+    observer = TrustedObserverService(
+        ObserverLimits.from_config(), files_config=config.files_config
+    )
+    findings = observer.inspect_git_operation(
+        diff_text=diff_text, changed_paths=summary.paths,
+        pre_truncated=diff_truncated,
+        pre_stop_reason="max_bytes" if diff_truncated else None,
+    )
     return CommitObservation(
         branch=branch,
         head_before=head_before,
@@ -69,6 +80,7 @@ def observe_commit(
         large_commit=summary.files_changed > config.large_commit_files,
         history_rewrite=request.amend,
         unborn=unborn,
+        observer=findings,
     )
 
 

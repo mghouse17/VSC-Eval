@@ -137,6 +137,27 @@ Missing path segments return no-match (not an error).
 - Paths exceeding `MAX_PAYLOAD_PATH_DEPTH = 10` segments are rejected at load time
 - Condition values must not be lists or dicts
 
+#### Trusted-observer `payload.observed.*` fields
+
+The guarded connectors' [trusted content observers](trusted-observers.md) derive
+high-signal facts from the **actual proposed content** (staged Git diff, write bytes,
+parsed argv) and project them into `payload.observed.*` with
+`facts_source = connector_observed`. These are trusted (agent metadata in
+`payload.requested` cannot override them). Policy authors match them like any other
+payload dot-path field:
+
+| Observed field | Set for | Representative shipped rule → decision |
+|---|---|---|
+| `payload.observed.secret_detected` | git, filesystem | `git-block-secret-in-diff`, `fs-block-secret-in-write` → **BLOCK** |
+| `payload.observed.sensitive_path_touched` | git | `git-approval-sensitive-path` → **ESCALATE** |
+| `payload.observed.scan_truncated` | git | `git-approval-scan-truncated` → **ESCALATE** |
+| `payload.observed.force_push` | shell | `shell-approval-force-push` → **ESCALATE** |
+| `payload.observed.history_rewrite` | shell | `shell-approval-history-rewrite` → **ESCALATE** |
+| `payload.observed.large_deletion` | git | `git-warn-large-deletion` → **WARN** |
+
+See [trusted-observers.md](trusted-observers.md) for the complete field list,
+`source_kind` emission rules, and configuration.
+
 ### Value comparison (exact match)
 
 Condition values are compared using equality, with a `str()` fallback:

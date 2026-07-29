@@ -76,6 +76,20 @@ require_approval:
       payload.observed.interpreter_script: true
     reason: "Interpreter script/module execution can hide side effects; requires review."
 
+  - id: "shell-approval-force-push"
+    description: "Require approval for a shell git force push (observed from argv)."
+    conditions:
+      target_system: "shell"
+      payload.observed.force_push: true
+    reason: "A force push can overwrite remote history and requires human review."
+
+  - id: "shell-approval-history-rewrite"
+    description: "Require approval for a shell git history rewrite (observed from argv)."
+    conditions:
+      target_system: "shell"
+      payload.observed.history_rewrite: true
+    reason: "Rewriting git history requires human review."
+
 warn:
   - id: "shell-warn-build"
     description: "Warn on trusted build/test/lint/format commands."

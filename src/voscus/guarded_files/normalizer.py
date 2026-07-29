@@ -24,6 +24,7 @@ from voscus.engine.action_schema import (
 )
 from voscus.engine.connector_observation import ConnectorObservation
 from voscus.engine.types import ReversibilityDifficulty
+from voscus.observers import ObserverLimits, TrustedObserverService
 from voscus.guarded_files.models import (
     FilesystemOperation,
     FilesystemPreflightAssessment,
@@ -222,20 +223,31 @@ def build_action_and_observation(
     target_files = (
         (src.workspace_relative,) if src.workspace_relative else None
     )
-    observation = ConnectorObservation(
-        source=_CONNECTOR_SOURCE,
-        is_reversible=is_reversible,
-        environment="local",
+    observation_kwargs: dict = {
+        "source": _CONNECTOR_SOURCE,
+        "is_reversible": is_reversible,
+        "environment": "local",
         # Secret-implying sensitivity maps to the engine security floor.
-        secrets_detected=(
-            True if assessment.source_sensitivity.is_secret else None
+        "secrets_detected": True if assessment.source_sensitivity.is_secret else None,
+        "target_files": target_files,
+        "files_changed_complete": not assessment.impact.traversal_truncated,
+        "critical": (
+            True if (assessment.source_git.tracked_descendant_count > 0) else None
         ),
-        target_files=target_files,
-        files_changed_complete=not assessment.impact.traversal_truncated,
-        critical=(
-            True
-            if (assessment.source_git.tracked_descendant_count > 0)
-            else None
-        ),
-    )
+    }
+    # Trusted content observation: scan the exact bytes a write would persist.
+    if request.operation is FilesystemOperation.WRITE and request.content is not None:
+        findings = TrustedObserverService(
+            ObserverLimits.from_config()
+        ).inspect_file_write(path=resource, content=request.content)
+        payload["observed"].update(findings.to_observed_payload())
+        projected = findings.observation_kwargs()
+        if projected.get("secrets_detected"):
+            observation_kwargs["secrets_detected"] = True
+        if projected.get("critical"):
+            observation_kwargs["critical"] = True
+        observation_kwargs["files_changed_complete"] = (
+            observation_kwargs["files_changed_complete"] and not findings.scan_truncated
+        )
+    observation = ConnectorObservation(**observation_kwargs)
     return action, observation

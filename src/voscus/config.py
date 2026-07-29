@@ -220,3 +220,28 @@ class Config:
     VOSCUS_GITHUB_MAX_CAPABILITY_TTL_SECONDS: int = _int_from_env(
         "VOSCUS_GITHUB_MAX_CAPABILITY_TTL_SECONDS", 1800  # 30 minutes
     )
+
+    # --- Trusted content observers (bounded pre-execution content inspection) ---
+    # Scan bounds (fail closed on any limit hit) + magnitude thresholds. The
+    # high-entropy heuristic is OFF by default (explicit patterns are always on).
+    VOSCUS_OBSERVER_MAX_FILES: int = _int_from_env("VOSCUS_OBSERVER_MAX_FILES", 1000)
+    VOSCUS_OBSERVER_MAX_BYTES_PER_FILE: int = _int_from_env(
+        "VOSCUS_OBSERVER_MAX_BYTES_PER_FILE", 1_048_576  # 1 MiB
+    )
+    VOSCUS_OBSERVER_MAX_TOTAL_BYTES: int = _int_from_env(
+        "VOSCUS_OBSERVER_MAX_TOTAL_BYTES", 5_242_880  # 5 MiB
+    )
+    VOSCUS_OBSERVER_MAX_DIFF_LINES: int = _int_from_env(
+        "VOSCUS_OBSERVER_MAX_DIFF_LINES", 50_000
+    )
+    VOSCUS_OBSERVER_MAX_MATCHES: int = _int_from_env("VOSCUS_OBSERVER_MAX_MATCHES", 100)
+    VOSCUS_OBSERVER_TIMEOUT_MS: int = _int_from_env("VOSCUS_OBSERVER_TIMEOUT_MS", 2000)
+    VOSCUS_OBSERVER_ENABLE_ENTROPY: bool = _bool_from_env(
+        "VOSCUS_OBSERVER_ENABLE_ENTROPY", False
+    )
+    VOSCUS_OBSERVER_LARGE_CHANGE_LINES: int = _int_from_env(
+        "VOSCUS_OBSERVER_LARGE_CHANGE_LINES", 500
+    )
+    VOSCUS_OBSERVER_LARGE_DELETION_LINES: int = _int_from_env(
+        "VOSCUS_OBSERVER_LARGE_DELETION_LINES", 100
+    )

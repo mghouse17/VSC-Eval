@@ -148,10 +148,12 @@ def test_large_commit_warns(tmp_path: Path):
     assert _decide(connector, GitCommitRequest(message="big")) == "WARN"
 
 
-def test_sensitive_commit_warns(tmp_path: Path):
+def test_sensitive_commit_escalates(tmp_path: Path):
+    # The trusted content observer strengthens sensitive-path commits from WARN to
+    # ESCALATE (a `.env` file is a sensitive path; sensitive_path_touched → ESCALATE).
     work, _bare = make_repo(tmp_path)
-    stage(work, ".env", "SECRET=1\n")
-    assert _decide(make_connector(work), GitCommitRequest(message="secrets")) == "WARN"
+    stage(work, ".env", "SETTING=1\n")  # no credential value — sensitive PATH, not secret
+    assert _decide(make_connector(work), GitCommitRequest(message="settings")) == "ESCALATE"
 
 
 def test_binary_commit_warns(tmp_path: Path):

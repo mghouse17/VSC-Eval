@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from voscus.observers.models import TrustedObserverFindings
+
 __all__ = [
     "GitOperation",
     "GitCommitRequest",
@@ -105,9 +107,10 @@ class CommitObservation:
     large_commit: bool
     history_rewrite: bool            # amend
     unborn: bool
+    observer: TrustedObserverFindings | None = None  # trusted staged-diff findings
 
     def to_metadata(self) -> dict[str, Any]:
-        return {
+        metadata = {
             "branch": self.branch,
             "head_before": self.head_before,
             "staged_tree_oid": self.staged_tree_oid,
@@ -119,6 +122,9 @@ class CommitObservation:
             "large_commit": self.large_commit,
             "history_rewrite": self.history_rewrite,
         }
+        if self.observer is not None:
+            metadata["observer"] = self.observer.to_audit_metadata()
+        return metadata
 
 
 @dataclass(frozen=True, kw_only=True)

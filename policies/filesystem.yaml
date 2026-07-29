@@ -33,6 +33,13 @@ hard_blocks:
       payload.observed.protected_voscus: true
     reason: "Protected .git and .voscus state must never be mutated by an agent."
 
+  - id: "fs-block-secret-in-write"
+    description: "Block a write whose proposed bytes contain a detected credential."
+    conditions:
+      target_system: "filesystem"
+      payload.observed.secret_detected: true
+    reason: "The content being written contains a credential pattern; the write is blocked."
+
 require_approval:
   - id: "fs-approval-overwrite"
     description: "Require approval for any explicit overwrite."

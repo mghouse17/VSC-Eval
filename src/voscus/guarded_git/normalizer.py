@@ -57,6 +57,17 @@ def _build_commit(assessment: GitPreflightAssessment) -> tuple[Action, Connector
         "binary_present": obs.binary_files > 0,
         "new_branch": False,
     }
+    observation_kwargs: dict = {
+        "source": _CONNECTOR_SOURCE,
+        "is_reversible": True,
+        "environment": "local",
+        "target_files": obs.sensitive_files[:_MAX_TARGET_FILES] or None,
+        "critical": True if obs.history_rewrite else None,
+    }
+    # Project the single authoritative trusted findings once into both channels.
+    if obs.observer is not None:
+        observed.update(obs.observer.to_observed_payload())
+        observation_kwargs.update(obs.observer.observation_kwargs())
     payload = {
         "event_source": _CONNECTOR_SOURCE,
         "requested": {
@@ -67,13 +78,7 @@ def _build_commit(assessment: GitPreflightAssessment) -> tuple[Action, Connector
         "observed": observed,
     }
     action = _action(assessment, resource, payload, is_reversible=True)
-    observation = ConnectorObservation(
-        source=_CONNECTOR_SOURCE,
-        is_reversible=True,
-        environment="local",
-        target_files=obs.sensitive_files[:_MAX_TARGET_FILES] or None,
-        critical=True if obs.history_rewrite else None,
-    )
+    observation = ConnectorObservation(**observation_kwargs)
     return action, observation
 
 

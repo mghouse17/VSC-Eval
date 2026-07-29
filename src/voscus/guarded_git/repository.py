@@ -192,6 +192,20 @@ class GitRepositoryInspector:
             paths=paths,
         )
 
+    def staged_diff_text(self, repo_root: str) -> tuple[str, bool]:
+        """Return the staged unified diff text + a fail-closed truncation flag.
+
+        Machine-readable ``--unified=0 --no-color`` output. On any git error or an
+        over-limit response (the runner caps output), returns ("", True) so the
+        observer treats the scan as incomplete rather than fully safe.
+        """
+        result = self._runner(
+            ["diff", "--cached", "--unified=0", "--no-color", "--find-renames"], repo_root
+        )
+        if not result.available or result.error or result.returncode != 0:
+            return "", True
+        return result.stdout, False
+
     # --- remote state ----------------------------------------------------------
     def remote_url(self, repo_root: str, remote: str) -> tuple[str | None, bool]:
         """Resolve a configured remote's URL. Return (url, unknown)."""

@@ -155,6 +155,24 @@ by `VOSCUS_WORKSPACE_ROOT`; fails closed when unconfigured. Run
 alongside a force push to a protected branch being escalated and rejected). See
 [docs/guarded-git.md](docs/guarded-git.md).
 
+## Trusted Content Observers
+
+The trusted content observers (`voscus.observers`) are a narrow, high-signal layer
+that inspects the **actual proposed content** of a guarded operation — the staged
+Git diff, the bytes about to be written, the parsed shell command — **before it
+executes**, and folds derived risk facts (credential detection, sensitive paths,
+diff magnitude, force-push / history-rewrite) into the connectors' **existing**
+`ConnectorObservation` / `payload.observed` seam (`facts_source = connector_observed`)
+so the existing policy engine decides. It adds **no** second policy/risk/execution/
+audit system: the observer **reports facts, policy decides**. Secret **values** are
+never persisted, logged, audited, or put in exceptions — findings carry only
+booleans, type names, counts, and digests, bounded and fail-closed. The headline: an
+agent proposing a commit whose real staged diff contains a credential is **BLOCKed
+before the commit executes**. Run `python examples/trusted_observer_demo.py` for a
+walkthrough (planted credential → BLOCK/not-executed, CI-workflow change → ESCALATE,
+benign edit → ALLOW, large deletion → WARN, audit chain verified). See
+[docs/trusted-observers.md](docs/trusted-observers.md).
+
 ## GitHub Gateway
 
 The optional GitHub gateway (`voscus.github_gateway`) is the **exclusive credential +

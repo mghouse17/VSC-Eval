@@ -15,6 +15,7 @@ from voscus.engine.action_schema import (
     ActionReversibility,
 )
 from voscus.engine.connector_observation import ConnectorObservation
+from voscus.observers import ObserverLimits, TrustedObserverService
 from voscus.guarded_shell.models import ShellPreflightAssessment
 
 __all__ = ["build_action_and_observation"]
@@ -91,12 +92,24 @@ def build_action_and_observation(
         f.workspace_relative for f in assessment.declared_path_facts
         if f.workspace_relative
     )
-    observation = ConnectorObservation(
-        source=_CONNECTOR_SOURCE,
-        is_reversible=is_reversible,
-        environment="local",
-        secrets_detected=True if assessment.secrets_present else None,
-        target_files=target_files or None,
-        critical=True if assessment.git_sensitive else None,
+    observation_kwargs: dict = {
+        "source": _CONNECTOR_SOURCE,
+        "is_reversible": is_reversible,
+        "environment": "local",
+        "secrets_detected": True if assessment.secrets_present else None,
+        "target_files": target_files or None,
+        "critical": True if assessment.git_sensitive else None,
+    }
+    # Trusted observation: derive force-push / history-rewrite / permission facts
+    # from the parsed canonical command (never re-splitting raw shell text).
+    declared = [f.workspace_relative for f in assessment.declared_path_facts
+                if f.workspace_relative]
+    findings = TrustedObserverService(ObserverLimits.from_config()).inspect_shell_command(
+        executable=exe.resolved_path or request.executable,
+        argv=request.arguments, declared_paths=declared,
     )
+    payload["observed"].update(findings.to_observed_payload())
+    if findings.observation_kwargs().get("permission_escalation"):
+        observation_kwargs["permission_escalation"] = True
+    observation = ConnectorObservation(**observation_kwargs)
     return action, observation

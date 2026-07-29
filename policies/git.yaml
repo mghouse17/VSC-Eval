@@ -18,9 +18,29 @@ source: "voscus-guarded-git"
 # preflight (fail-closed, stronger than a policy rule) and are intentionally NOT
 # duplicated here as unreachable hard_blocks.
 
-hard_blocks: []
+hard_blocks:
+  - id: "git-block-secret-in-diff"
+    description: "Block a commit whose staged diff contains a detected credential."
+    conditions:
+      target_system: "git"
+      payload.observed.secret_detected: true
+    reason: "The staged diff contains a credential pattern; the commit is blocked."
 
 require_approval:
+  - id: "git-approval-sensitive-path"
+    description: "Escalate commits touching sensitive (CI/deploy/infra/secret) paths."
+    conditions:
+      target_system: "git"
+      payload.observed.sensitive_path_touched: true
+    reason: "Committing to a sensitive path (CI/deploy/infra) requires human review."
+
+  - id: "git-approval-scan-truncated"
+    description: "Escalate when the content scan could not complete (fail closed)."
+    conditions:
+      target_system: "git"
+      payload.observed.scan_truncated: true
+    reason: "The content scan was incomplete; the commit requires human review."
+
   - id: "git-approval-protected-branch"
     description: "Require approval for pushes to a protected branch."
     conditions:
@@ -98,3 +118,10 @@ warn:
       target_system: "git"
       payload.observed.new_branch: true
     reason: "Creating a new remote branch should be visible in the audit log."
+
+  - id: "git-warn-large-deletion"
+    description: "Warn on commits deleting a large number of lines."
+    conditions:
+      target_system: "git"
+      payload.observed.large_deletion: true
+    reason: "Large deletions should be visible in the audit log."
