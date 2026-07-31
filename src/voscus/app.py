@@ -13,6 +13,7 @@ from voscus.db import DatabaseService, connect_db, initialize_db
 from voscus.db.execution_service import ExecutionService
 from voscus.policy_provider import PolicyProvider
 from voscus.routes.admin import admin_blueprint
+from voscus.routes.approvals import approvals_blueprint
 from voscus.routes.decisions import decisions_blueprint
 from voscus.routes.evaluate import evaluate_blueprint, register_completion_logger
 from voscus.routes.executions import executions_blueprint
@@ -45,7 +46,11 @@ def create_app(config_object: type[Config] = Config) -> Flask:
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     db_conn = connect_db(db_path)
     initialize_db(db_conn)
-    svc = DatabaseService(db_conn)
+    # Opt-in approval TTL: escalations created through this service are stamped with
+    # expires_at only when VOSCUS_APPROVAL_TTL_SECONDS is set (else unchanged).
+    svc = DatabaseService(
+        db_conn, approval_ttl_seconds=app.config.get("VOSCUS_APPROVAL_TTL_SECONDS")
+    )
     app.config["VOSCUS_DB_SERVICE"] = svc
     # ExecutionService shares the single process connection (Phase 0 single-worker).
     # It is the sole owner of execution-state transitions; the executions routes
@@ -72,6 +77,7 @@ def create_app(config_object: type[Config] = Config) -> Flask:
     app.register_blueprint(health_blueprint)
     app.register_blueprint(decisions_blueprint)
     app.register_blueprint(admin_blueprint)
+    app.register_blueprint(approvals_blueprint)
     app.register_blueprint(evaluate_blueprint)
     app.register_blueprint(executions_blueprint)
     app.register_blueprint(webhooks_github_blueprint)

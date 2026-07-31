@@ -1,11 +1,10 @@
-"""Approvals resource — client contract complete, **server route pending**.
+"""Approvals resource — list, get, wait, approve, reject, cancel.
 
-Every method here targets the *intended* approvals REST endpoint. No such route
-exists on today's server, so against a live Voscus these calls return ``404`` and
-the SDK raises :class:`~voscus_sdk.exceptions.VoscusNotFoundError`. The request
-shapes and response parsing are exercised by mocked-response unit tests, so the
-resource is ready the moment the server route lands. See the support matrix in
-``src/voscus_sdk/README.md``.
+Targets the operator Approval Lifecycle API (``/approvals``) served by
+``voscus.routes.approvals``. Approve/reject/cancel resolve a pending approval through
+the server's audited compare-and-swap; ``wait`` polls ``GET /approvals/{id}`` under the
+bounded Option-B contract. Request shapes and response parsing are exercised by
+mocked-response unit tests.
 """
 
 from __future__ import annotations
@@ -61,23 +60,40 @@ class Approvals(Resource):
         self._clock = clock
         self._sleep = sleep
 
-    def list(
+    def list(  # pylint: disable=too-many-arguments,too-many-locals
         self,
         *,
         project_id: str | None = None,
         status: str | None = None,
+        agent: str | None = None,
+        action_type: str | None = None,
+        decision: str | None = None,
+        repository: str | None = None,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
     ) -> list[Approval]:
-        """List approvals — ``GET /approvals`` (requires a future server route).
+        """List approvals — ``GET /approvals`` (newest first).
 
-        Falls back to the client's ``default_project_id`` when ``project_id`` is
-        not given.
+        Filters mirror the server (status, agent, action_type, decision, repository,
+        created_after/before) with keyset ``cursor`` pagination. Falls back to the
+        client's ``default_project_id`` when ``project_id`` is not given.
         """
         params: dict[str, str] = {}
         effective_project = project_id or self._config.default_project_id
         if effective_project is not None:
             params["project_id"] = effective_project
-        if status is not None:
-            params["status"] = status
+        for key, value in (
+            ("status", status), ("agent", agent), ("action_type", action_type),
+            ("decision", decision), ("repository", repository),
+            ("created_after", created_after), ("created_before", created_before),
+            ("cursor", cursor),
+        ):
+            if value is not None:
+                params[key] = value
+        if limit is not None:
+            params["limit"] = str(limit)
         path = "/approvals" + _query(params)
         response = self._transport.request("GET", path)
         meta = self._meta(response)
@@ -170,9 +186,28 @@ class Approvals(Resource):
         reason: str | None = None,
         idempotency_key: str | None = None,
     ) -> Approval:
-        """Reject — ``POST /approvals/{id}/reject`` (future server route)."""
+        """Reject — ``POST /approvals/{id}/reject``."""
         return self._decide(
             approval_id, "reject",
+            reviewer=reviewer, reason=reason, conditions=None,
+            idempotency_key=idempotency_key,
+        )
+
+    def cancel(
+        self,
+        approval_id: str,
+        *,
+        reviewer: str,
+        reason: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> Approval:
+        """Cancel — ``POST /approvals/{id}/cancel``.
+
+        Operator-initiated cancellation of the review (distinct from reject, timeout,
+        and expiry). A cancelled approval is terminal and never executes.
+        """
+        return self._decide(
+            approval_id, "cancel",
             reviewer=reviewer, reason=reason, conditions=None,
             idempotency_key=idempotency_key,
         )

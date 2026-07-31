@@ -136,6 +136,23 @@ edit alongside a destructive command that is escalated and rejected). See
 mechanism, linkage/audit traversal, reconciliation semantics, and failure
 vocabulary.
 
+## Approval Lifecycle API
+
+The Approval Lifecycle API (`GET/POST /approvals…`) is the operator interface for
+reviewing high-risk actions before they execute. It is a **read-only governance
+projection** over the existing approval lifecycle — it never evaluates policy or
+recomputes risk; it lists and inspects pending approvals with rich, deterministic
+governance context (human summary, matched rules, risk dimensions, blast radius,
+repository context, expiration, and immutable history) and resolves them through the
+existing compare-and-swap + audit chain, so a blocked `AgentRuntime` resumes only after
+approval and rejected/cancelled/expired approvals never execute. Exactly one terminal
+outcome is possible per approval. Expiration is opt-in via `VOSCUS_APPROVAL_TTL_SECONDS`
+(off by default, enforced lazily on the server clock). Operator-authenticated
+(`X-Voscus-Admin-Key`); the `voscus_sdk` approvals resource covers
+`list/get/wait/approve/reject/cancel`. Run `python examples/approval_demo.py` for an
+end-to-end walkthrough (approve resumes execution; reject prevents it). See
+[docs/approvals.md](docs/approvals.md).
+
 ## Guarded Git
 
 The optional in-process guarded git capability (`voscus.guarded_git`) mediates

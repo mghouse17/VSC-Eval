@@ -11,6 +11,22 @@ def _int_from_env(name: str, default: int) -> int:
     return int(raw)
 
 
+def _optional_positive_int_from_env(name: str) -> int | None:
+    """Parse an optional positive-int env var; absent -> None (feature disabled).
+
+    Fails loudly at import for a non-integer or non-positive value, matching
+    _int_from_env's strictness. Used by opt-in numeric features that must stay
+    fully inert when unset.
+    """
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    value = int(raw)
+    if value < 1:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
 def _bool_from_env(name: str, default: bool) -> bool:
     """Parse a boolean env var, raising ValueError on an unrecognised value.
 
@@ -67,6 +83,13 @@ class Config:
     VOSCUS_GITHUB_WEBHOOK_SECRET = os.getenv("VOSCUS_GITHUB_WEBHOOK_SECRET")
     VOSCUS_DB_PATH = os.getenv("VOSCUS_DB_PATH", "data/voscus.db")
     MAX_CONTENT_LENGTH = _int_from_env("VOSCUS_MAX_CONTENT_LENGTH", 1_048_576)
+    # --- Approval expiration (opt-in) -------------------------------------------
+    # Unset (default) => approvals never expire (expires_at stays NULL), preserving
+    # today's behavior exactly. A positive int stamps expires_at = created_at + TTL
+    # at escalation creation; expiry is then enforced lazily (no background worker).
+    VOSCUS_APPROVAL_TTL_SECONDS: int | None = _optional_positive_int_from_env(
+        "VOSCUS_APPROVAL_TTL_SECONDS"
+    )
     VOSCUS_WORKERS: int = _int_from_env("VOSCUS_WORKERS", 1)
     JSON_SORT_KEYS = False
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -24,6 +24,19 @@ from voscus.engine.decision_engine import DecisionResult
 from voscus.engine.explanation_engine import Explanation
 
 _MIGRATIONS_DIR = Path(__file__).parent / "migrations"
+
+# Canonical stored-timestamp format (matches SQLite CURRENT_TIMESTAMP and the
+# audit_log created_at format). Approval expiry stamps + compares expires_at in
+# this format so string ordering is correct and lexicographically comparable.
+_TS_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
+def _format_ts(value: datetime) -> str:
+    """Render a datetime as the canonical UTC stored-timestamp string."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).strftime(_TS_FORMAT)
+
 
 _VALID_URGENCY: frozenset[str] = frozenset({"low", "medium", "high", "critical"})
 _VALID_RESOLVE_STATUS: frozenset[str] = frozenset({"approved", "rejected", "cancelled"})
@@ -78,6 +91,9 @@ _VALID_EVENT_TYPE: frozenset[str] = frozenset({
     "github_gateway_forwarded",
     "github_gateway_succeeded",
     "github_gateway_failed",
+    # Approval expiry event (migration 015). Kept in sync with the audit_log
+    # event_type CHECK constraint. Emitted by the lazy expiration sweep.
+    "approval_expired",
 })
 
 
@@ -350,24 +366,49 @@ def create_escalation(
     decision_id: str,
     role: str,
     urgency: str,
+    *,
+    ttl_seconds: int | None = None,
 ) -> str:
     """Insert a pending escalation and emit an escalation_created audit event.
 
     Returns the generated escalation_id. Caller owns the transaction.
     Raises DatabaseError for invalid urgency; sqlite3.IntegrityError for FK violations.
+
+    When ``ttl_seconds`` is a positive int the row is stamped with an explicit
+    ``created_at`` and ``expires_at = created_at + ttl_seconds`` (both in the
+    canonical UTC format) so the approval expires under the lazy sweep. When it is
+    None the INSERT is byte-for-byte the original (DB-default ``created_at``,
+    ``expires_at`` NULL) so approvals never expire — preserving today's behavior.
     """
     if urgency not in _VALID_URGENCY:
         raise DatabaseError(
             f"urgency must be one of {sorted(_VALID_URGENCY)!r}, got {urgency!r}"
         )
+    if ttl_seconds is not None and (isinstance(ttl_seconds, bool) or ttl_seconds < 1):
+        raise DatabaseError(f"ttl_seconds must be a positive integer or None, got {ttl_seconds!r}")
     escalation_id = str(uuid4())
-    conn.execute(
-        """
-        INSERT INTO escalations (escalation_id, decision_id, role, urgency, status)
-        VALUES (?, ?, ?, ?, 'pending')
-        """,
-        (escalation_id, decision_id, role, urgency),
-    )
+    if ttl_seconds is None:
+        conn.execute(
+            """
+            INSERT INTO escalations (escalation_id, decision_id, role, urgency, status)
+            VALUES (?, ?, ?, ?, 'pending')
+            """,
+            (escalation_id, decision_id, role, urgency),
+        )
+    else:
+        created = datetime.now(timezone.utc)
+        conn.execute(
+            """
+            INSERT INTO escalations
+                (escalation_id, decision_id, role, urgency, status, created_at, expires_at)
+            VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (
+                escalation_id, decision_id, role, urgency,
+                _format_ts(created),
+                _format_ts(created + timedelta(seconds=ttl_seconds)),
+            ),
+        )
     row = conn.execute(
         "SELECT action_id FROM decisions WHERE decision_id = ?",
         (decision_id,),
@@ -468,6 +509,70 @@ def resolve_escalation(
                 f"escalation {escalation_id!r} resolved but its audit event could not be recorded"
             )
     return audit_id
+
+
+def expire_escalation_if_due(
+    conn: sqlite3.Connection,
+    escalation_id: str,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Lazily transition a due pending escalation to 'expired' (CAS, single winner).
+
+    Returns True iff THIS call performed the expiry transition. Only a pending row
+    whose ``expires_at`` is set and has passed is affected; rows without an
+    ``expires_at`` (TTL disabled) never expire. The conditional UPDATE (``WHERE
+    status='pending'``) is the sole arbiter of the expire-vs-resolve race — a
+    concurrent resolver/expirer that loses simply gets rowcount 0 and this returns
+    False. On a winning transition an ``approval_expired`` audit event is appended
+    inside the SAME transaction; if that audit write fails the transition rolls back
+    (fail-closed). Caller owns the transaction.
+    """
+    now = now or datetime.now(timezone.utc)
+    now_str = _format_ts(now)
+    lookup = conn.execute(
+        """
+        SELECT e.decision_id, d.action_id, d.decision
+        FROM escalations e
+        JOIN decisions d ON e.decision_id = d.decision_id
+        WHERE e.escalation_id = ?
+        """,
+        (escalation_id,),
+    ).fetchone()
+    cur = conn.execute(
+        """
+        UPDATE escalations
+        SET status = 'expired', resolved_at = ?
+        WHERE escalation_id = ?
+          AND status = 'pending'
+          AND expires_at IS NOT NULL
+          AND datetime(expires_at) <= datetime(?)
+        """,
+        (now.isoformat(), escalation_id, now_str),
+    )
+    if cur.rowcount == 0:
+        return False
+    if lookup is not None:
+        audit_id = _insert_audit_event(
+            conn,
+            action_id=lookup["action_id"],
+            decision_id=lookup["decision_id"],
+            escalation_id=escalation_id,
+            event_type="approval_expired",
+            actor_type="system",
+            actor_id="voscus",
+            decision=lookup["decision"],
+            metadata_json=dumps_json({
+                "audit_schema_version": "1.0",
+                "status": "expired",
+                "expired_at": now_str,
+            }),
+        )
+        if audit_id is None:
+            raise DatabaseError(
+                f"escalation {escalation_id!r} expired but its audit event could not be recorded"
+            )
+    return True
 
 
 # pylint: disable=too-many-arguments,too-many-locals

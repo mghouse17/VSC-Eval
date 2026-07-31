@@ -46,6 +46,8 @@ class Approval:  # pylint: disable=too-many-instance-attributes
     requested_at: datetime | None
     responded_at: datetime | None
     expires_at: datetime | None
+    remaining_seconds: int | None
+    expired: bool
     metadata: Mapping[str, Any]
     meta: ResponseMeta
 
@@ -59,6 +61,12 @@ class Approval:  # pylint: disable=too-many-instance-attributes
         approval_id = data.get("approval_id")
         if not isinstance(approval_id, str) or not approval_id:
             raise VoscusValidationError("approval_id must be a non-empty string")
+        # Server-computed expiration (present on list items + the detail payload). The
+        # canonical envelope carries `expires_at`; `remaining_seconds`/`expired` live in
+        # an `expiration` sub-block. Both are optional for backward compatibility.
+        expiration = data.get("expiration")
+        expiration = expiration if isinstance(expiration, Mapping) else {}
+        remaining = expiration.get("remaining_seconds")
         return cls(
             approval_id=approval_id,
             decision_id=data.get("decision_id"),
@@ -72,6 +80,8 @@ class Approval:  # pylint: disable=too-many-instance-attributes
             requested_at=parse_datetime(data.get("requested_at"), field="requested_at"),
             responded_at=parse_datetime(data.get("responded_at"), field="responded_at"),
             expires_at=parse_datetime(data.get("expires_at"), field="expires_at"),
+            remaining_seconds=remaining if isinstance(remaining, int) else None,
+            expired=bool(expiration.get("expired", False)),
             metadata=dict(metadata) if isinstance(metadata, Mapping) else {},
             meta=meta,
         )

@@ -889,23 +889,41 @@ def test_resolve_approval_raises_already_resolved_for_resolved_id(svc, approval_
         svc.resolve_approval(approval_id=escalation_id, outcome="rejected", reason="second")
 
 
-def test_resolve_approval_fails_for_invalid_stored_status(conn, svc, approval_escalation):
+def _corrupt_status(conn, escalation_id: str, status: str) -> None:
+    """Inject a status outside the CHECK vocabulary (only reachable by tampering/damage)
+    by temporarily bypassing the CHECK constraint."""
+    conn.execute("PRAGMA ignore_check_constraints = ON")
+    conn.execute(
+        "UPDATE escalations SET status = ? WHERE escalation_id = ?", (status, escalation_id)
+    )
+    conn.execute("PRAGMA ignore_check_constraints = OFF")
+
+
+def test_resolve_approval_conflicts_for_already_cancelled(conn, svc, approval_escalation):
+    # 'cancelled' is a legitimate terminal state (operator cancellation), so resolving
+    # an already-cancelled approval is a conflict, not a corrupt-status error.
     escalation_id, _, _ = approval_escalation
     conn.execute(
         "UPDATE escalations SET status = 'cancelled' WHERE escalation_id = ?", (escalation_id,)
     )
+    with pytest.raises(ApprovalAlreadyResolvedError) as exc_info:
+        svc.resolve_approval(approval_id=escalation_id, outcome="approved", reason="ok")
+    assert exc_info.value.status == "cancelled"
+
+
+def test_resolve_approval_fails_for_invalid_stored_status(conn, svc, approval_escalation):
+    escalation_id, _, _ = approval_escalation
+    _corrupt_status(conn, escalation_id, "corrupted")
     with pytest.raises(DatabaseError, match="Stored approval status is invalid"):
         svc.resolve_approval(approval_id=escalation_id, outcome="approved", reason="ok")
 
 
 def test_resolve_approval_does_not_echo_corrupt_status(conn, svc, approval_escalation):
     escalation_id, _, _ = approval_escalation
-    conn.execute(
-        "UPDATE escalations SET status = 'cancelled' WHERE escalation_id = ?", (escalation_id,)
-    )
+    _corrupt_status(conn, escalation_id, "corrupted")
     with pytest.raises(DatabaseError) as exc_info:
         svc.resolve_approval(approval_id=escalation_id, outcome="approved", reason="ok")
-    assert "cancelled" not in str(exc_info.value)
+    assert "corrupted" not in str(exc_info.value)
 
 
 def test_resolve_approval_rejects_empty_or_whitespace_reason(svc, approval_escalation):

@@ -20,6 +20,7 @@ from voscus.db.audit_hash import (
 from voscus.db.audit_hash import verify_audit_chain as _verify_audit_chain
 from voscus.db.errors import (
     ApprovalAlreadyResolvedError,
+    ApprovalExpiredError,
     ApprovalNotFoundError,
     ApprovalValidationError,
     AuditValidationError,
@@ -29,6 +30,7 @@ from voscus.db.store import (
     EscalationNotPendingError,
     append_audit_event,
     create_escalation,
+    expire_escalation_if_due,
     record_action,
     record_decision,
     resolve_escalation,
@@ -58,6 +60,17 @@ _MAX_REASON_LENGTH = 2000
 _MAX_REVIEWER_LENGTH = 320
 _MAX_APPROVALS_LIST_LIMIT = 1000
 _APPROVAL_OUTCOMES: frozenset[str] = frozenset({"approved", "rejected"})
+# Resolution outcomes an operator can request through resolve_approval. Cancel
+# reuses the same audited CAS path as approve/reject (no new audit type); the store
+# CAS (_VALID_RESOLVE_STATUS) accepts these three. EXPIRED is never operator-requested
+# — it is only produced by the lazy expiry sweep.
+_RESOLUTION_OUTCOMES: frozenset[str] = frozenset({"approved", "rejected", "cancelled"})
+# The full terminal vocabulary, for classifying an already-resolved row.
+_TERMINAL_STATUSES: frozenset[str] = frozenset(
+    {"approved", "rejected", "cancelled", "expired"}
+)
+# Valid values for the list endpoint's status filter (terminal set + pending).
+_APPROVAL_LIST_STATUSES: frozenset[str] = _TERMINAL_STATUSES | {"pending"}
 
 _JOINED_APPROVAL_SELECT = """
     SELECT e.escalation_id, e.decision_id, e.role, e.urgency,
@@ -279,8 +292,17 @@ class DatabaseService:
     audit event are committed, or neither is.
     """
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(
+        self, conn: sqlite3.Connection, *, approval_ttl_seconds: int | None = None
+    ) -> None:
         self._conn: sqlite3.Connection | None = conn
+        # Opt-in approval TTL (see Config.VOSCUS_APPROVAL_TTL_SECONDS). None => the
+        # escalation INSERT is unchanged and approvals never expire (default).
+        if approval_ttl_seconds is not None and (
+            isinstance(approval_ttl_seconds, bool) or approval_ttl_seconds < 1
+        ):
+            raise ValueError("approval_ttl_seconds must be a positive integer or None")
+        self._approval_ttl_seconds = approval_ttl_seconds
 
     # ------------------------------------------------------------------
     # Connection lifecycle
@@ -413,7 +435,8 @@ class DatabaseService:
                     )
                     urgency = "high"
                 escalation_id = create_escalation(
-                    self._conn, decision_id, role="admin", urgency=urgency
+                    self._conn, decision_id, role="admin", urgency=urgency,
+                    ttl_seconds=self._approval_ttl_seconds,
                 )
             return action_id, decision_id, escalation_id
 
@@ -515,7 +538,10 @@ class DatabaseService:
         Prefer persist_evaluation() for route persistence.
         """
         with self._conn:
-            return create_escalation(self._conn, decision_id, role, urgency)
+            return create_escalation(
+                self._conn, decision_id, role, urgency,
+                ttl_seconds=self._approval_ttl_seconds,
+            )
 
     def approve_action(
         self,
@@ -625,21 +651,29 @@ class DatabaseService:
             return self.approve_action(decision_id, human_id=human_id, feedback=feedback)
         return self.reject_action(decision_id, human_id=human_id, feedback=feedback)
 
-    def resolve_approval(  # pylint: disable=too-many-branches,too-many-statements
+    def resolve_approval(  # pylint: disable=too-many-branches,too-many-statements,too-many-arguments
         self,
         *,
         approval_id: str,
         outcome: str,
         reason: str,
         reviewed_by: str | None = None,
+        identity_source: str = "cli_self_asserted",
     ) -> dict[str, Any]:
-        """Resolve a pending ESCALATE approval (voscus approvals approve/reject).
+        """Resolve a pending ESCALATE approval (approve / reject / cancel).
 
         approval_id is the escalation_id, canonicalized to a UUID. outcome must
-        be "approved" or "rejected". reason is required; reviewed_by is an
-        optional, self-asserted audit label — this service has no identity
-        verification mechanism, so reviewed_by is never treated as an
-        authenticated identity.
+        be one of "approved", "rejected", "cancelled". reason is required;
+        reviewed_by is an optional, self-asserted audit label — this service has no
+        identity verification mechanism, so reviewed_by is never treated as an
+        authenticated identity. identity_source records where the (self-asserted)
+        resolution came from ("cli_self_asserted" for the CLI, "api_self_asserted"
+        for the operator HTTP API) and is written into and verified against the
+        audit event.
+
+        Opt-in expiry is enforced here: a due approval is lazily transitioned to
+        'expired' (same transaction) before resolution, so an expired approval can
+        never be approved/rejected/cancelled — it raises ApprovalExpiredError.
 
         The conditional UPDATE inside resolve_escalation() is the sole arbiter
         of a resolution race: no busy-timeout/retry logic is added, and a
@@ -660,10 +694,13 @@ class DatabaseService:
         except ValueError:
             raise ApprovalValidationError("approval_id must be a valid UUID") from None
 
-        if not isinstance(outcome, str) or outcome not in _APPROVAL_OUTCOMES:
+        if not isinstance(outcome, str) or outcome not in _RESOLUTION_OUTCOMES:
             raise ApprovalValidationError(
-                f"outcome must be one of {sorted(_APPROVAL_OUTCOMES)!r}"
+                f"outcome must be one of {sorted(_RESOLUTION_OUTCOMES)!r}"
             )
+        if not isinstance(identity_source, str) or not identity_source.strip():
+            raise ApprovalValidationError("identity_source must be a non-empty string")
+        identity_source = identity_source.strip()
         if not isinstance(reason, str) or not reason.strip():
             raise ApprovalValidationError("reason must not be empty")
         reason = reason.strip()
@@ -680,6 +717,12 @@ class DatabaseService:
                     f"reviewed_by must not exceed {_MAX_REVIEWER_LENGTH} characters"
                 )
 
+        # Lazy expiry (opt-in) runs in its OWN transaction FIRST so that expiring a due
+        # approval persists even though the resolution below then fails closed (raising
+        # inside the resolution transaction would roll the expiry back). No-op when TTL
+        # is unset / not due. The store CAS keeps expire-vs-resolve single-winner.
+        with self._conn:
+            expire_escalation_if_due(self._conn, approval_id)
         with self._conn:
             try:
                 audit_id = resolve_escalation(
@@ -690,7 +733,7 @@ class DatabaseService:
                         "reviewer": reviewed_by,
                         "decision": outcome,
                         "feedback": reason,
-                        "reviewer_identity_source": "cli_self_asserted",
+                        "reviewer_identity_source": identity_source,
                     },
                 )
             except EscalationNotPendingError:
@@ -700,10 +743,15 @@ class DatabaseService:
                 ).fetchone()
                 if row is None:
                     raise ApprovalNotFoundError(f"approval {approval_id!r} not found") from None
-                if row["status"] not in _APPROVAL_OUTCOMES:
+                current = row["status"]
+                if current == "expired":
+                    raise ApprovalExpiredError(
+                        f"approval {approval_id!r} has expired"
+                    ) from None
+                if current not in _TERMINAL_STATUSES:
                     raise DatabaseError("Stored approval status is invalid") from None
                 raise ApprovalAlreadyResolvedError(
-                    f"approval {approval_id!r} is already resolved"
+                    f"approval {approval_id!r} is already resolved", status=current
                 ) from None
 
             # Everything below is inside the SAME open transaction as the status
@@ -761,7 +809,7 @@ class DatabaseService:
                 raise DatabaseError("Resolved approval audit reason is inconsistent")
             if human_review.get("reviewer") != reviewed_by:
                 raise DatabaseError("Resolved approval audit reviewer is inconsistent")
-            if human_review.get("reviewer_identity_source") != "cli_self_asserted":
+            if human_review.get("reviewer_identity_source") != identity_source:
                 raise DatabaseError("Resolved approval audit provenance tag is inconsistent")
 
             if audit_row["entry_hash"] is None or audit_row["previous_hash"] is None:
@@ -837,6 +885,109 @@ class DatabaseService:
             record["overall_risk"] = _overall_risk_from_json(record.pop("risk_scores_json"))
             results.append(record)
         return results
+
+    def sweep_approval_expiry(self, approval_id: str) -> bool:
+        """Lazily expire one approval if its TTL has passed (CAS, audited).
+
+        Returns True iff this call performed the expiry transition. A no-op (returns
+        False) when TTL is disabled, the approval is not due, is already terminal, or
+        the id is unknown/invalid. Applied by the GET/detail read paths so an operator
+        never sees a due approval as still actionable.
+        """
+        if not isinstance(approval_id, str) or not approval_id.strip():
+            return False
+        try:
+            canonical = str(UUID(approval_id.strip()))
+        except ValueError:
+            return False
+        with self._conn:
+            return expire_escalation_if_due(self._conn, canonical)
+
+    def list_approvals(  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches
+        self,
+        *,
+        status: str | None = "pending",
+        agent: str | None = None,
+        action_type: str | None = None,
+        decision: str | None = None,
+        repository: str | None = None,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        limit: int = 50,
+        cursor: tuple[str, str] | None = None,
+    ) -> tuple[list[dict[str, Any]], tuple[str, str] | None]:
+        """Filtered, newest-first, keyset-paginated approval listing.
+
+        Applies the lazy expiry sweep to all currently-due pending approvals first,
+        so a due approval never appears as pending, then returns the joined rows plus
+        an optional next-page cursor ``(created_at, escalation_id)``. The route
+        composes the operator-facing items (canonical envelope + expiration). Row
+        ``reviewer``/``review_outcome``/``reason`` are the live projection columns
+        (NULL for resolutions recorded only in the audit log); the detail endpoint
+        reconstructs those fully.
+        """
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= _MAX_APPROVALS_LIST_LIMIT
+        ):
+            raise ApprovalValidationError(
+                f"limit must be an integer between 1 and {_MAX_APPROVALS_LIST_LIMIT}, got {limit!r}"
+            )
+        if status is not None and status not in _APPROVAL_LIST_STATUSES:
+            raise ApprovalValidationError(
+                f"status must be one of {sorted(_APPROVAL_LIST_STATUSES)!r} or omitted"
+            )
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        with self._conn:
+            due = self._conn.execute(
+                "SELECT escalation_id FROM escalations WHERE status = 'pending' "
+                "AND expires_at IS NOT NULL AND datetime(expires_at) <= datetime(?)",
+                (now_str,),
+            ).fetchall()
+            for due_row in due:
+                expire_escalation_if_due(self._conn, due_row["escalation_id"])
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        for column, value in (
+            ("e.status", status), ("a.agent_id", agent), ("a.action_type", action_type),
+            ("d.decision", decision), ("a.target_resource", repository),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        if created_after is not None:
+            clauses.append("datetime(e.created_at) >= datetime(?)")
+            params.append(created_after)
+        if created_before is not None:
+            clauses.append("datetime(e.created_at) <= datetime(?)")
+            params.append(created_before)
+        if cursor is not None:
+            cur_created, cur_id = cursor
+            clauses.append(
+                "(datetime(e.created_at) < datetime(?) "
+                "OR (datetime(e.created_at) = datetime(?) AND e.escalation_id < ?))"
+            )
+            params.extend([cur_created, cur_created, cur_id])
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = (
+            "SELECT e.escalation_id, e.decision_id, e.status, e.created_at, e.resolved_at, "
+            "e.expires_at, e.project_id, e.reviewer, e.review_outcome, e.reason, "
+            "d.decision, a.action_id, a.action_type, a.agent_id, "
+            "a.target_system, a.target_resource "
+            "FROM escalations e "
+            "JOIN decisions d ON e.decision_id = d.decision_id "
+            "JOIN actions a ON d.action_id = a.action_id"
+            f"{where} ORDER BY datetime(e.created_at) DESC, e.escalation_id DESC LIMIT ?"
+        )
+        params.append(limit + 1)
+        rows = [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+        next_cursor: tuple[str, str] | None = None
+        if len(rows) > limit:
+            rows = rows[:limit]
+            next_cursor = (rows[-1]["created_at"], rows[-1]["escalation_id"])
+        return rows, next_cursor
 
     def get_audit_trail(self, filters: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         if filters is None:

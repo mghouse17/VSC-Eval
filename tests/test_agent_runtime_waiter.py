@@ -24,6 +24,11 @@ from tests.guarded_files_support import ScriptedGitRunner
 _SENTINEL_CONN = object()
 
 
+def _NOOP_SWEEP(*_args):  # pylint: disable=invalid-name
+    """No-op expiry sweep for unit tests that use a sentinel (non-DB) connection."""
+    return None
+
+
 def _stub_status(monkeypatch, *statuses):
     """Make load_approval yield the given statuses (last one repeats)."""
     seq = list(statuses)
@@ -37,7 +42,7 @@ def _stub_status(monkeypatch, *statuses):
 
 def test_approved_returns_the_approval(monkeypatch):
     _stub_status(monkeypatch, ApprovalStatus.APPROVED)
-    waiter = ApprovalWaiter(_SENTINEL_CONN)
+    waiter = ApprovalWaiter(_SENTINEL_CONN, expiry_sweep=_NOOP_SWEEP)
     approval = waiter.wait("appr-1", timeout=5, poll_interval=1)
     assert approval.status is ApprovalStatus.APPROVED
 
@@ -52,7 +57,7 @@ def test_approved_returns_the_approval(monkeypatch):
 )
 def test_terminal_non_approval_raises(monkeypatch, status, error):
     _stub_status(monkeypatch, status)
-    waiter = ApprovalWaiter(_SENTINEL_CONN)
+    waiter = ApprovalWaiter(_SENTINEL_CONN, expiry_sweep=_NOOP_SWEEP)
     with pytest.raises(error) as excinfo:
         waiter.wait("appr-1", timeout=5, poll_interval=1)
     assert excinfo.value.approval_id == "appr-1"
@@ -62,7 +67,7 @@ def test_pending_then_deadline_times_out(monkeypatch):
     _stub_status(monkeypatch, ApprovalStatus.PENDING)
     ticks = iter([0.0, 100.0])
     waiter = ApprovalWaiter(
-        _SENTINEL_CONN, clock=lambda: next(ticks, 100.0), sleep=lambda _s: None
+        _SENTINEL_CONN, expiry_sweep=_NOOP_SWEEP, clock=lambda: next(ticks, 100.0), sleep=lambda _s: None
     )
     with pytest.raises(ExecutionTimedOutError):
         waiter.wait("appr-1", timeout=10, poll_interval=1)
@@ -72,7 +77,7 @@ def test_missing_row_keeps_waiting_until_deadline(monkeypatch):
     _stub_status(monkeypatch, None)
     ticks = iter([0.0, 100.0])
     waiter = ApprovalWaiter(
-        _SENTINEL_CONN, clock=lambda: next(ticks, 100.0), sleep=lambda _s: None
+        _SENTINEL_CONN, expiry_sweep=_NOOP_SWEEP, clock=lambda: next(ticks, 100.0), sleep=lambda _s: None
     )
     with pytest.raises(ExecutionTimedOutError):
         waiter.wait("appr-1", timeout=10, poll_interval=1)
@@ -82,7 +87,7 @@ def test_first_read_before_any_sleep(monkeypatch):
     """An already-APPROVED approval returns without ever sleeping."""
     _stub_status(monkeypatch, ApprovalStatus.APPROVED)
     slept: list[float] = []
-    waiter = ApprovalWaiter(_SENTINEL_CONN, sleep=slept.append)
+    waiter = ApprovalWaiter(_SENTINEL_CONN, expiry_sweep=_NOOP_SWEEP, sleep=slept.append)
     waiter.wait("appr-1", timeout=5, poll_interval=1)
     assert slept == []
 
@@ -93,7 +98,7 @@ def test_sleep_capped_to_remaining_deadline(monkeypatch):
     slept: list[float] = []
     ticks = iter([0.0, 9.5])  # start, then 0.5s remaining of a 10s budget
     waiter = ApprovalWaiter(
-        _SENTINEL_CONN, clock=lambda: next(ticks, 9.5), sleep=slept.append
+        _SENTINEL_CONN, expiry_sweep=_NOOP_SWEEP, clock=lambda: next(ticks, 9.5), sleep=slept.append
     )
     waiter.wait("appr-1", timeout=10, poll_interval=5)
     assert slept == [0.5]  # min(poll_interval=5, remaining=0.5)
@@ -101,14 +106,14 @@ def test_sleep_capped_to_remaining_deadline(monkeypatch):
 
 @pytest.mark.parametrize("bad", [0, -1, float("inf"), float("nan"), True, "5"])
 def test_invalid_timeout_rejected(bad):
-    waiter = ApprovalWaiter(_SENTINEL_CONN)
+    waiter = ApprovalWaiter(_SENTINEL_CONN, expiry_sweep=_NOOP_SWEEP)
     with pytest.raises(ValueError):
         waiter.wait("appr-1", timeout=bad)
 
 
 @pytest.mark.parametrize("bad", [0, -1, float("inf")])
 def test_invalid_poll_interval_rejected(bad):
-    waiter = ApprovalWaiter(_SENTINEL_CONN)
+    waiter = ApprovalWaiter(_SENTINEL_CONN, expiry_sweep=_NOOP_SWEEP)
     with pytest.raises(ValueError):
         waiter.wait("appr-1", timeout=5, poll_interval=bad)
 

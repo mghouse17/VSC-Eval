@@ -42,7 +42,16 @@ class ApprovalNotFoundError(ApprovalError):
 
 
 class ApprovalAlreadyResolvedError(ApprovalError):
-    """The approval has already transitioned out of 'pending'."""
+    """The approval has already transitioned out of 'pending'.
+
+    Carries the current terminal ``status`` (when known) so callers can implement
+    idempotent-replay semantics (a repeat resolution matching the existing outcome
+    is a success, not a conflict).
+    """
+
+    def __init__(self, message: str = "", *, status: str | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class ApprovalValidationError(ApprovalError):
