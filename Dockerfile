@@ -14,6 +14,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY src ./src
 COPY policies ./policies
+# scripts/container_smoke.py runs inside this image in CI to prove the built
+# artifact can actually mint identifiers, migrate, serve /decisions and drive a
+# guarded operation — the class of defect the audit found (audit P1-02).
+COPY scripts ./scripts
 COPY examples ./examples
 COPY wsgi.py .
 COPY gunicorn.conf.py .

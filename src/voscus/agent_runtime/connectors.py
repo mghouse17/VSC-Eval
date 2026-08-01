@@ -13,6 +13,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any, Callable, Protocol
 
+from voscus.approvals.authorization import ConsumedApproval
 from voscus.capabilities import ActorIdentity, CapabilityRegistry, ExecutionCapability
 from voscus.domain_model.enums import ExecutionStatus
 from voscus.engine.action_schema import Action
@@ -64,9 +65,16 @@ class RuntimeConnector(Protocol):
 
     def issue_approver_capability(  # pylint: disable=too-many-arguments
         self, assessment: Any, evaluation: EvaluationResult, *,
-        action_id: str, decision_id: str, approver: ActorIdentity,
+        action_id: str, decision_id: str, consumed_approval: ConsumedApproval,
     ) -> ExecutionCapability:
-        """Mint an approver-issued capability for an approved ESCALATE decision."""
+        """Mint an approver-issued capability for a CONSUMED persisted approval.
+
+        Takes a ``ConsumedApproval`` rather than an ``ActorIdentity``: an
+        approver capability may exist only where a persisted, authenticated,
+        approved record was verified and spent. A raw identity cannot reach
+        this path, which is what makes self-approval unrepresentable rather
+        than merely checked (audit Gate 1 items 1-2).
+        """
 
     def execute(
         self, request: Any, capability: ExecutionCapability, actor: ActorIdentity, conn: Any
@@ -122,18 +130,19 @@ class _BaseAdapter:  # pylint: disable=too-many-instance-attributes
         self, assessment: Any, evaluation: EvaluationResult, *, action_id: str, decision_id: str
     ) -> ExecutionCapability:
         return self._issue(assessment, evaluation, action_id=action_id,
-                           decision_id=decision_id, approver=None)
+                           decision_id=decision_id, consumed_approval=None)
 
     def issue_approver_capability(  # pylint: disable=too-many-arguments
         self, assessment: Any, evaluation: EvaluationResult, *,
-        action_id: str, decision_id: str, approver: ActorIdentity,
+        action_id: str, decision_id: str, consumed_approval: ConsumedApproval,
     ) -> ExecutionCapability:
         return self._issue(assessment, evaluation, action_id=action_id,
-                           decision_id=decision_id, approver=approver)
+                           decision_id=decision_id, consumed_approval=consumed_approval)
 
     def _issue(  # pylint: disable=too-many-arguments
         self, assessment: Any, evaluation: EvaluationResult, *,
-        action_id: str, decision_id: str, approver: ActorIdentity | None,
+        action_id: str, decision_id: str,
+        consumed_approval: ConsumedApproval | None,
     ) -> ExecutionCapability:
         policy_set = self._policy_provider.get()
         common = {
@@ -144,14 +153,17 @@ class _BaseAdapter:  # pylint: disable=too-many-instance-attributes
             "decision": evaluation.decision_result.decision.value,
             "policy_version": policy_set.policy_version,
             "policy_digest": self._policy_digest(policy_set),
-            "approval_reference": None,
             "ttl_seconds": self._config.default_capability_ttl_seconds,
             "warnings": tuple(assessment.warnings)
             + tuple(evaluation.decision_result.reasons),
         }
-        if approver is None:
-            return self._registry.issue_engine(**common)
-        return self._registry.issue_approver(approver=approver, **common)
+        if consumed_approval is None:
+            return self._registry.issue_engine(approval_reference=None, **common)
+        # issue_approver derives the approver from the persisted reviewer and
+        # sets approval_reference itself, so neither can be supplied here.
+        return self._registry.issue_approver(
+            consumed_approval=consumed_approval, **common
+        )
 
     def execute(
         self, request: Any, capability: ExecutionCapability, actor: ActorIdentity, conn: Any

@@ -83,6 +83,25 @@ class Config:
     VOSCUS_GITHUB_WEBHOOK_SECRET = os.getenv("VOSCUS_GITHUB_WEBHOOK_SECRET")
     VOSCUS_DB_PATH = os.getenv("VOSCUS_DB_PATH", "data/voscus.db")
     MAX_CONTENT_LENGTH = _int_from_env("VOSCUS_MAX_CONTENT_LENGTH", 1_048_576)
+    # --- SQLite concurrency substrate (audit P1-21) -----------------------------
+    # Production connections previously set only `PRAGMA foreign_keys = ON`: no
+    # WAL, no busy_timeout. That is safe for exactly one writer and unsafe the
+    # moment a second process touches the same file, which the reconciler does.
+    # WAL lets readers proceed during a write; busy_timeout makes a contended
+    # write wait instead of failing instantly. Both are applied by connect_db to
+    # EVERY connection, production and test, so the two never diverge.
+    VOSCUS_SQLITE_BUSY_TIMEOUT_MS: int = _int_from_env(
+        "VOSCUS_SQLITE_BUSY_TIMEOUT_MS", 5_000
+    )
+    # Bounded application-level retry on SQLITE_BUSY, on top of busy_timeout.
+    # Scoped to short, database-only, idempotent transactions — never to a
+    # transaction spanning a connector, Git or HTTP side effect.
+    VOSCUS_SQLITE_BUSY_MAX_RETRIES: int = _int_from_env(
+        "VOSCUS_SQLITE_BUSY_MAX_RETRIES", 5
+    )
+    VOSCUS_SQLITE_BUSY_RETRY_BASE_MS: int = _int_from_env(
+        "VOSCUS_SQLITE_BUSY_RETRY_BASE_MS", 25
+    )
     # --- Approval expiration (opt-in) -------------------------------------------
     # Unset (default) => approvals never expire (expires_at stays NULL), preserving
     # today's behavior exactly. A positive int stamps expires_at = created_at + TTL

@@ -18,6 +18,7 @@ from voscus.guarded_git.errors import (
     UnsupportedGitOperationError,
 )
 from voscus.guarded_git.models import GitCommitRequest, GitPushRequest, GitPushUpdate
+from tests.subprocess_support import run_isolated
 from tests.guarded_git_support import (
     ACTOR,
     GIT_AVAILABLE,
@@ -197,7 +198,7 @@ def test_non_fast_forward_push_escalates(tmp_path: Path):
 
 def _advance_remote_ref(tmp_path: Path, bare: Path, branch: str) -> None:
     other = tmp_path / f"other-{branch}"
-    subprocess.run(["git", "clone", "-q", "-b", branch, str(bare), str(other)], check=True)
+    run_isolated(["git", "clone", "-q", "-b", branch, str(bare), str(other)])
     git(other, "config", "user.email", "o@o.test")
     git(other, "config", "user.name", "Other")
     git(other, "commit", "-q", "--allow-empty", "-m", "remote advance")

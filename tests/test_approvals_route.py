@@ -162,7 +162,7 @@ def test_approve_marks_approved_and_audits(tmp_path: Path):
     svc = app.config["VOSCUS_DB_SERVICE"]
     eid = seed(svc, tmp_path)
     resp = app.test_client().post(
-        f"/approvals/{eid}/approve", json={"reviewer": "alice", "reason": "ok"}, headers=headers()
+        f"/approvals/{eid}/approve", json={"reason": "ok"}, headers=headers()
     )
     assert resp.status_code == 200
     assert resp.get_json()["status"] == "approved"
@@ -177,8 +177,8 @@ def test_duplicate_approve_is_idempotent(tmp_path: Path):
     app = make_app()
     eid = seed(app.config["VOSCUS_DB_SERVICE"], tmp_path)
     client = app.test_client()
-    first = client.post(f"/approvals/{eid}/approve", json={"reviewer": "a"}, headers=headers())
-    second = client.post(f"/approvals/{eid}/approve", json={"reviewer": "a"}, headers=headers())
+    first = client.post(f"/approvals/{eid}/approve", json={}, headers=headers())
+    second = client.post(f"/approvals/{eid}/approve", json={}, headers=headers())
     assert first.status_code == 200 and second.status_code == 200
     assert second.get_json()["status"] == "approved"
 
@@ -187,8 +187,8 @@ def test_conflicting_resolution_is_409(tmp_path: Path):
     app = make_app()
     eid = seed(app.config["VOSCUS_DB_SERVICE"], tmp_path)
     client = app.test_client()
-    client.post(f"/approvals/{eid}/approve", json={"reviewer": "a"}, headers=headers())
-    resp = client.post(f"/approvals/{eid}/reject", json={"reviewer": "a"}, headers=headers())
+    client.post(f"/approvals/{eid}/approve", json={}, headers=headers())
+    resp = client.post(f"/approvals/{eid}/reject", json={}, headers=headers())
     assert resp.status_code == 409
     assert resp.get_json()["error"]["code"] == "approval_already_resolved"
 
@@ -197,7 +197,7 @@ def test_reject_marks_rejected(tmp_path: Path):
     app = make_app()
     eid = seed(app.config["VOSCUS_DB_SERVICE"], tmp_path)
     resp = app.test_client().post(
-        f"/approvals/{eid}/reject", json={"reviewer": "a", "reason": "no"}, headers=headers()
+        f"/approvals/{eid}/reject", json={"reason": "no"}, headers=headers()
     )
     assert resp.status_code == 200 and resp.get_json()["status"] == "rejected"
 
@@ -206,7 +206,7 @@ def test_cancel_marks_cancelled(tmp_path: Path):
     app = make_app()
     eid = seed(app.config["VOSCUS_DB_SERVICE"], tmp_path)
     resp = app.test_client().post(
-        f"/approvals/{eid}/cancel", json={"reviewer": "a", "reason": "stop"}, headers=headers()
+        f"/approvals/{eid}/cancel", json={"reason": "stop"}, headers=headers()
     )
     assert resp.status_code == 200 and resp.get_json()["status"] == "cancelled"
     # cancelled is terminal + distinct: review_outcome stays null (not a review verdict)
@@ -218,7 +218,7 @@ def test_resolve_rejects_unknown_body_fields(tmp_path: Path):
     app = make_app()
     eid = seed(app.config["VOSCUS_DB_SERVICE"], tmp_path)
     resp = app.test_client().post(
-        f"/approvals/{eid}/approve", json={"reviewer": "a", "evil": 1}, headers=headers()
+        f"/approvals/{eid}/approve", json={"evil": 1}, headers=headers()
     )
     assert resp.status_code == 400
 
@@ -317,7 +317,7 @@ def test_execution_resumes_after_approve(tmp_path: Path):
     try:
         eid = _await_pending(client, holder)
         assert client.post(
-            f"/approvals/{eid}/approve", json={"reviewer": "op"}, headers=headers()
+            f"/approvals/{eid}/approve", json={}, headers=headers()
         ).status_code == 200
         thread.join(timeout=15)
         assert holder.get("result") is not None
@@ -335,7 +335,7 @@ def test_execution_never_runs_after_reject(tmp_path: Path):
     try:
         eid = _await_pending(client, holder)
         assert client.post(
-            f"/approvals/{eid}/reject", json={"reviewer": "op"}, headers=headers()
+            f"/approvals/{eid}/reject", json={}, headers=headers()
         ).status_code == 200
         thread.join(timeout=15)
         assert isinstance(holder.get("error"), ExecutionRejectedError)

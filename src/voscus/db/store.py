@@ -14,10 +14,13 @@ from typing import Any
 from uuid import uuid4
 
 from voscus.db.audit_hash import (
+    HASH_PROTOCOL_VERSION,
     canonicalize_audit_row,
     compute_entry_hash,
     get_latest_audit_hash,
 )
+from voscus.db.audit_linkage import linkage_violation
+from voscus.db.migration_runner import apply_migrations
 from voscus.db.serialization import dumps_json
 from voscus.engine.action_schema import Action
 from voscus.engine.decision_engine import DecisionResult
@@ -94,6 +97,22 @@ _VALID_EVENT_TYPE: frozenset[str] = frozenset({
     # Approval expiry event (migration 015). Kept in sync with the audit_log
     # event_type CHECK constraint. Emitted by the lazy expiration sweep.
     "approval_expired",
+    # Phase 1 events (migration 016). Kept in sync with the audit_log
+    # event_type CHECK constraint AND with audit_linkage.AUDIT_LINKAGE, whose
+    # exhaustiveness test fails if a type is added here without a linkage rule.
+    "approval_authorization_consumed",
+    "approval_authorization_superseded",
+    "operation_ledger_claimed",
+    "operation_ledger_responded",
+    "operation_ledger_replayed",
+    "operation_ledger_resumed",
+    "operation_ledger_released",
+    "operation_ledger_fenced",
+    "operation_ledger_abandoned",
+    "operation_ledger_restarted",
+    "execution_reconciliation_resolved",
+    "payload_rejected_unsafe",
+    "legacy_ledger_migrated",
 })
 
 
@@ -143,33 +162,68 @@ def connect_db(
     else:
         conn = sqlite3.connect(str(path))
     conn.execute("PRAGMA foreign_keys = ON")
+    _apply_concurrency_pragmas(conn, path, read_only=read_only)
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def initialize_db(conn: sqlite3.Connection) -> None:
-    """Apply all pending migrations in lexicographic order.
+def _apply_concurrency_pragmas(
+    conn: sqlite3.Connection, path: str | Path, *, read_only: bool
+) -> None:
+    """Apply the multi-process concurrency substrate (audit P1-21).
+
+    Applied to EVERY connection — production and test alike — so the two cannot
+    diverge and a contention bug cannot hide behind test-only settings.
+
+    ``busy_timeout`` makes a contended write wait rather than fail instantly.
+    WAL lets readers proceed while a writer holds the database, which is what
+    makes a second process (the reconciler) viable at all. WAL is a persistent
+    property of the file, so it is set once for file-backed databases only:
+    ``:memory:`` has no second process to contend with, and a read-only
+    connection must not attempt the write that changing journal mode requires.
+    """
+    conn.execute(f"PRAGMA busy_timeout = {int(_busy_timeout_ms())}")
+    if read_only or _is_memory_database(path):
+        return
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+    except sqlite3.DatabaseError:
+        # A database on a filesystem that cannot support WAL (some network
+        # mounts) stays in its existing journal mode. Single-writer operation is
+        # still correct there; only the concurrent reconciler is unavailable, and
+        # that is a deployment property, not a silent correctness change.
+        pass
+
+
+def _is_memory_database(path: str | Path) -> bool:
+    text = str(path)
+    return text == ":memory:" or "mode=memory" in text
+
+
+def _busy_timeout_ms() -> int:
+    # Imported lazily: voscus.config imports nothing from voscus.db, but keeping
+    # the dependency at call time avoids an import cycle if that ever changes.
+    from voscus.config import Config  # pylint: disable=import-outside-toplevel
+
+    return int(getattr(Config, "VOSCUS_SQLITE_BUSY_TIMEOUT_MS", 5_000))
+
+
+def initialize_db(conn: sqlite3.Connection) -> list[str]:
+    """Apply all pending migrations in lexicographic order. Returns those applied.
 
     Migration files must follow the ``NNN_name.sql`` naming convention so that
     ``sorted()`` produces the correct application order (001_, 002_, 003_, ...).
     Each migration is skipped if its version already exists in schema_migrations,
-    making the runner safe to call on any DB state (fresh, partially migrated, or fully up-to-date).
+    making the runner safe to call on any DB state (fresh, partially migrated, or
+    fully up-to-date).
+
+    Application itself lives in :mod:`voscus.db.migration_runner`, which holds a
+    cross-process lock for the whole sequence, re-reads the applied set after
+    acquiring it, and applies migrations that declare ``-- voscus:atomic`` (or
+    ``:rebuild``) inside a single transaction. Files with no declaration keep the
+    original ``executescript`` behaviour unchanged.
     """
-    migration_paths = sorted(_MIGRATIONS_DIR.glob("*.sql"), key=lambda p: p.name)
-    for migration_path in migration_paths:
-        version = migration_path.stem
-        try:
-            row = conn.execute(
-                "SELECT 1 FROM schema_migrations WHERE version = ?", (version,)
-            ).fetchone()
-            if row is not None:
-                continue
-        except Exception:  # pylint: disable=broad-except
-            pass  # schema_migrations table doesn't exist yet — first migration creates it
-        sql = migration_path.read_text(encoding="utf-8")
-        conn.executescript(sql)
-    # executescript() can reset the FK pragma; restore it.
-    conn.execute("PRAGMA foreign_keys = ON")
+    return apply_migrations(conn, _MIGRATIONS_DIR)
 
 
 _REQUIRED_APPROVAL_TABLES: frozenset[str] = frozenset(
@@ -361,13 +415,41 @@ def record_decision(
     return decision_id
 
 
-def create_escalation(
+def _review_field(human_review: Any | None, key: str) -> Any | None:
+    """Pull one field out of a human_review mapping, or None.
+
+    Reviewer identity and provenance are now persisted as ESCALATION COLUMNS,
+    not only inside audit_log.human_review_json. Authorization has to check
+    provenance, and it cannot do that by parsing the audit trail.
+    """
+    if human_review is None:
+        return None
+    if isinstance(human_review, dict):
+        value = human_review.get(key)
+    else:
+        value = getattr(human_review, key, None)
+    return value if value not in ("", None) else None
+
+
+def _review_outcome(human_review: Any | None) -> str | None:
+    """Return a value valid for ``escalations.review_outcome``, or None.
+
+    A cancellation is a STATUS, not a review outcome: nobody reviewed and
+    decided "cancelled". The column's CHECK admits only 'approved'/'rejected',
+    so anything else is written as NULL and the outcome lives in ``status``.
+    """
+    outcome = _review_field(human_review, "decision")
+    return outcome if outcome in ("approved", "rejected") else None
+
+
+def create_escalation(  # pylint: disable=too-many-arguments
     conn: sqlite3.Connection,
     decision_id: str,
     role: str,
     urgency: str,
     *,
     ttl_seconds: int | None = None,
+    policy_version: str | None = None,
 ) -> str:
     """Insert a pending escalation and emit an escalation_created audit event.
 
@@ -390,23 +472,26 @@ def create_escalation(
     if ttl_seconds is None:
         conn.execute(
             """
-            INSERT INTO escalations (escalation_id, decision_id, role, urgency, status)
-            VALUES (?, ?, ?, ?, 'pending')
+            INSERT INTO escalations
+                (escalation_id, decision_id, role, urgency, status, policy_version)
+            VALUES (?, ?, ?, ?, 'pending', ?)
             """,
-            (escalation_id, decision_id, role, urgency),
+            (escalation_id, decision_id, role, urgency, policy_version),
         )
     else:
         created = datetime.now(timezone.utc)
         conn.execute(
             """
             INSERT INTO escalations
-                (escalation_id, decision_id, role, urgency, status, created_at, expires_at)
-            VALUES (?, ?, ?, ?, 'pending', ?, ?)
+                (escalation_id, decision_id, role, urgency, status, created_at,
+                 expires_at, policy_version)
+            VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
             """,
             (
                 escalation_id, decision_id, role, urgency,
                 _format_ts(created),
                 _format_ts(created + timedelta(seconds=ttl_seconds)),
+                policy_version,
             ),
         )
     row = conn.execute(
@@ -475,10 +560,21 @@ def resolve_escalation(
     cur = conn.execute(
         """
         UPDATE escalations
-        SET status = ?, resolved_at = ?
+        SET status = ?, resolved_at = ?,
+            reviewer = COALESCE(?, reviewer),
+            review_outcome = COALESCE(?, review_outcome),
+            reason = COALESCE(?, reason),
+            identity_source = COALESCE(?, identity_source)
         WHERE escalation_id = ? AND status = 'pending'
         """,
-        (status, resolved_at, escalation_id),
+        (
+            status, resolved_at,
+            _review_field(human_review, "reviewer"),
+            _review_outcome(human_review),
+            _review_field(human_review, "feedback"),
+            _review_field(human_review, "reviewer_identity_source"),
+            escalation_id,
+        ),
     )
     if cur.rowcount == 0:
         raise EscalationNotPendingError(
@@ -585,6 +681,7 @@ def append_audit_event(
     actor_id: str,
     decision_id: str | None = None,
     escalation_id: str | None = None,
+    execution_id: str | None = None,
     decision: str | None = None,
     triggered_rules: Any | None = None,
     risk_scores: Any | None = None,
@@ -612,6 +709,19 @@ def append_audit_event(
         raise DatabaseError(
             f"actor_type must be one of {sorted(_VALID_ACTOR_TYPE)!r}, got {actor_type!r}"
         )
+    # Per-event-type linkage. A blanket "only preflight events may omit
+    # action_id" rule would be wrong in both directions: policy_reloaded,
+    # payload_rejected_unsafe and legacy_ledger_migrated legitimately have no
+    # action, while governance-chain events must never be written without one.
+    violation = linkage_violation(
+        event_type,
+        action_id=action_id,
+        decision_id=decision_id,
+        escalation_id=escalation_id,
+        execution_id=execution_id,
+    )
+    if violation is not None:
+        raise DatabaseError(violation)
     try:
         triggered_rules_json = dumps_json(triggered_rules) if triggered_rules is not None else None
         risk_scores_json = dumps_json(risk_scores) if risk_scores is not None else None
@@ -628,12 +738,34 @@ def append_audit_event(
         actor_id=actor_id,
         decision_id=decision_id,
         escalation_id=escalation_id,
+        execution_id=execution_id,
         decision=decision,
         triggered_rules_json=triggered_rules_json,
         risk_scores_json=risk_scores_json,
         blast_radius_json=blast_radius_json,
         human_review_json=human_review_json,
         metadata_json=metadata_json,
+    )
+
+
+# The audit_log column set depends on the schema generation: execution_id and
+# hash_protocol_version arrive with migration 016. The writer adapts rather than
+# assuming, so it stays correct against a database that has not reached 016 yet
+# (partially-migrated states are exercised by the migration-history tests, and a
+# forward-migrating deployment passes through them). The protocol version stays
+# EXPLICIT: absence of the columns IS what makes a row v1.
+def _audit_columns(conn: sqlite3.Connection) -> frozenset[str]:
+    """Return audit_log's current column names.
+
+    Deliberately uncached. sqlite3.Connection supports neither weak references
+    nor attribute assignment, so the only available cache keys are id()-based —
+    and an id reused after a connection is garbage-collected would hand a fresh
+    connection a stale schema view. PRAGMA table_info reads SQLite's in-memory
+    schema, so the per-insert cost is a prepared-statement execution against
+    cached metadata, not a disk read.
+    """
+    return frozenset(
+        row[1] for row in conn.execute("PRAGMA table_info(audit_log)").fetchall()
     )
 
 
@@ -647,6 +779,7 @@ def _insert_audit_event(
     actor_id: str,
     decision_id: str | None = None,
     escalation_id: str | None = None,
+    execution_id: str | None = None,
     decision: str | None = None,
     triggered_rules_json: str | None = None,
     risk_scores_json: str | None = None,
@@ -662,12 +795,28 @@ def _insert_audit_event(
     audit_id = str(uuid4())
     created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
+    columns = _audit_columns(conn)
+    # A pre-016 audit_log has neither column, and a row written into it IS a
+    # protocol-1 row — so the schema generation selects the version, and the
+    # hashed field list can never disagree with what is stored.
+    linked = "execution_id" in columns
+    versioned = "hash_protocol_version" in columns
+    version = HASH_PROTOCOL_VERSION if (linked and versioned) else 1
+    if execution_id is not None and not linked:
+        raise DatabaseError(
+            "execution_id linkage requires migration "
+            "016_audit_events_and_execution_link"
+        )
+
     previous_hash = get_latest_audit_hash(conn)
+    # The version is passed explicitly, never inferred from the dict, so the
+    # hashed field list and the stored hash_protocol_version always agree.
     canonical = canonicalize_audit_row({
         "audit_id": audit_id,
         "action_id": action_id,
         "decision_id": decision_id,
         "escalation_id": escalation_id,
+        "execution_id": execution_id,
         "event_type": event_type,
         "actor_type": actor_type,
         "actor_id": actor_id,
@@ -678,36 +827,34 @@ def _insert_audit_event(
         "human_review_json": human_review_json,
         "metadata_json": metadata_json,
         "created_at": created_at,
-    })
+    }, version=version)
     entry_hash = compute_entry_hash(canonical, previous_hash)
 
+    names = [
+        "audit_id", "action_id", "decision_id", "escalation_id",
+        "event_type", "actor_type", "actor_id",
+        "decision", "triggered_rules_json", "risk_scores_json",
+        "blast_radius_json", "human_review_json", "metadata_json",
+        "previous_hash", "entry_hash", "created_at",
+    ]
+    values: list[Any] = [
+        audit_id, action_id, decision_id, escalation_id,
+        event_type, actor_type, actor_id,
+        decision, triggered_rules_json, risk_scores_json,
+        blast_radius_json, human_review_json, metadata_json,
+        previous_hash, entry_hash, created_at,
+    ]
+    if linked:
+        names.append("execution_id")
+        values.append(execution_id)
+    if versioned:
+        names.append("hash_protocol_version")
+        values.append(version)
+
+    # Column list is built from a fixed allowlist above, never from caller input.
     conn.execute(
-        """
-        INSERT INTO audit_log (
-            audit_id, action_id, decision_id, escalation_id,
-            event_type, actor_type, actor_id,
-            decision, triggered_rules_json, risk_scores_json,
-            blast_radius_json, human_review_json, metadata_json,
-            previous_hash, entry_hash, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            audit_id,
-            action_id,
-            decision_id,
-            escalation_id,
-            event_type,
-            actor_type,
-            actor_id,
-            decision,
-            triggered_rules_json,
-            risk_scores_json,
-            blast_radius_json,
-            human_review_json,
-            metadata_json,
-            previous_hash,
-            entry_hash,
-            created_at,
-        ),
+        f"INSERT INTO audit_log ({', '.join(names)}) "  # nosec B608 - fixed names
+        f"VALUES ({', '.join('?' * len(names))})",
+        tuple(values),
     )
     return audit_id

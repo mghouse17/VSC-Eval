@@ -82,7 +82,7 @@ def test_past_due_expires_lazily_and_blocks_approve(tmp_path: Path):
     # approve/reject/cancel of an expired approval fail closed with 409.
     for verb in ("approve", "reject", "cancel"):
         resp = app.test_client().post(
-            f"/approvals/{eid}/{verb}", json={"reviewer": "op"}, headers=headers()
+            f"/approvals/{eid}/{verb}", json={}, headers=headers()
         )
         assert resp.status_code == 409
         assert resp.get_json()["error"]["code"] == "approval_expired"

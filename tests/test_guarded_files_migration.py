@@ -48,18 +48,16 @@ def test_migration_010_preserves_entire_history():
     _apply_migrations_through(conn, "009_audit_execution_events")
 
     # Populate a real hash-chained audit trail on the 009-state DB.
-    append_audit_event(
-        conn, event_type="action_recorded", actor_type="agent", actor_id="a1",
-        metadata={"n": 1},
-    )
-    append_audit_event(
-        conn, event_type="decision_recorded", actor_type="system", actor_id="sys",
-        decision="ALLOW", metadata={"n": 2},
-    )
-    append_audit_event(
-        conn, event_type="policy_reloaded", actor_type="admin", actor_id="root",
-        metadata={"n": 3},
-    )
+    # Filler rows must satisfy audit_linkage.AUDIT_LINKAGE: action_recorded and
+    # decision_recorded require their linkage ids, and this fixture has no
+    # canonical action. policy_reloaded requires none, which is what this test
+    # needs — its subject is history preservation across migration 010, not the
+    # event vocabulary.
+    for n in (1, 2, 3):
+        append_audit_event(
+            conn, event_type="policy_reloaded", actor_type="admin", actor_id="root",
+            metadata={"n": n},
+        )
     conn.commit()
 
     before = _snapshot(conn)

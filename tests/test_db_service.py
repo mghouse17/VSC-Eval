@@ -434,12 +434,15 @@ def test_get_audit_trail_limit_applied(conn, svc, saved_action):
     # We want 3 rows total; append two more manually.
     from voscus.db.store import append_audit_event  # noqa: PLC0415
     with conn:
+        # policy_reloaded carries no action_id: a reload is not an agent
+        # operation, and audit_linkage.AUDIT_LINKAGE forbids the field for this
+        # event type. These rows are filler for the limit assertion.
         append_audit_event(
-            conn, action_id=action_id, event_type="policy_reloaded",
+            conn, event_type="policy_reloaded",
             actor_type="system", actor_id="voscus-core",
         )
         append_audit_event(
-            conn, action_id=action_id, event_type="policy_reloaded",
+            conn, event_type="policy_reloaded",
             actor_type="system", actor_id="voscus-core",
         )
     total = svc.get_audit_trail()
@@ -692,21 +695,34 @@ def test_historical_null_facts_source_remains_readable(conn, svc):
     from voscus.db.store import append_audit_event
 
     action_id = svc.log_action(make_action())
+    # decision_recorded requires decision_id (audit_linkage.AUDIT_LINKAGE): the
+    # governance chain must stay reconstructable. The historical shape under
+    # test is the METADATA lacking facts_source, not a missing linkage id.
+    decision_id = svc.log_decision(action_id, _make_decision_result())
     with conn:
         append_audit_event(
             conn,
             action_id=action_id,
+            decision_id=decision_id,
             event_type="decision_recorded",
             actor_type="system",
             actor_id="voscus",
-            metadata={"audit_schema_version": "1.0"},  # no facts_source key
+            # No facts_source key: this is the pre-provenance historical shape.
+            metadata={"audit_schema_version": "1.0", "historical_fixture": True},
         )
 
     trail = svc.get_audit_trail(filters={"action_id": action_id})
     decision_rows = [r for r in trail if r["event_type"] == "decision_recorded"]
-    assert len(decision_rows) == 1
-    meta = json.loads(decision_rows[0]["metadata_json"])
-    assert "facts_source" not in meta  # historical shape, still readable
+    # Two rows now: log_decision() writes its own event to satisfy the
+    # decision_id linkage requirement, plus the historical-shape row appended
+    # above, which is selected by its fixture marker.
+    assert len(decision_rows) == 2
+    historical = [
+        r for r in decision_rows
+        if json.loads(r["metadata_json"]).get("historical_fixture")
+    ]
+    assert len(historical) == 1
+    assert "facts_source" not in json.loads(historical[0]["metadata_json"])
 
 
 def test_record_decision_persists_canonical_blast_radius_shape(conn, svc):

@@ -83,6 +83,10 @@ def test_invalid_int_env_fails_cleanly_at_import(var):
         capture_output=True,
         text=True,
         check=False,
+        # All three handles must be redirected: an inherited handle under
+        # pytest capture fails Windows handle duplication (see
+        # tests/subprocess_support.py).
+        stdin=subprocess.DEVNULL,
     )
     assert result.returncode != 0
     assert "ValueError" in result.stderr

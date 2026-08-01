@@ -15,6 +15,7 @@ from voscus.guarded_git.models import (
     GitPushUpdate,
     GitPublicOutcome,
 )
+from tests.subprocess_support import run_isolated
 from tests.guarded_git_support import (
     ACTOR,
     GIT_AVAILABLE,
@@ -117,7 +118,7 @@ def test_push_remote_moved_after_issue_is_stale(tmp_path: Path):
     cap = _issue(connector, request)
     # advance the remote feature after the capability was minted (remote TOCTOU)
     other = tmp_path / "other"
-    subprocess.run(["git", "clone", "-q", "-b", "feature", str(bare), str(other)], check=True)
+    run_isolated(["git", "clone", "-q", "-b", "feature", str(bare), str(other)])
     git(other, "config", "user.email", "o@o")
     git(other, "config", "user.name", "O")
     git(other, "commit", "-q", "--allow-empty", "-m", "advance")
@@ -135,7 +136,7 @@ def test_non_fast_forward_push_reports_failed(tmp_path: Path):
     git(work, "push", "-q", "origin", "feature")
     # advance remote so a plain (no-force) push is non-fast-forward at git level
     other = tmp_path / "other"
-    subprocess.run(["git", "clone", "-q", "-b", "feature", str(bare), str(other)], check=True)
+    run_isolated(["git", "clone", "-q", "-b", "feature", str(bare), str(other)])
     git(other, "config", "user.email", "o@o")
     git(other, "config", "user.name", "O")
     git(other, "commit", "-q", "--allow-empty", "-m", "advance")

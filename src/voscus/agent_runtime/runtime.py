@@ -20,7 +20,13 @@ import sqlite3
 from typing import Any, Callable
 from uuid import uuid4
 
+from voscus.approvals.authorization import (
+    ConsumedApproval,
+    consume_approval_for_execution,
+)
 from voscus.capabilities import ActorIdentity
+from voscus.db.busy_retry import run_db_only_with_retry
+from voscus.db.txn import owned_transaction
 from voscus.db.execution_service import ExecutionService
 from voscus.db.service import DatabaseService
 from voscus.db.store import append_audit_event
@@ -34,6 +40,26 @@ from voscus.agent_runtime.models import AgentActionResult, RuntimeContext
 __all__ = ["AgentRuntime"]
 
 _EXECUTOR_TYPE = "agent_runtime"
+
+
+class _PendingCapabilityIds:
+    """Stands in for a capability during the claim transaction.
+
+    The execution row records the capability id in its metadata, but the
+    capability itself must not be minted until consumption has COMMITTED — a
+    capability created earlier would survive a rolled-back consumption. This
+    carries the pre-generated id so ``_claim_execution`` can record it without
+    a capability existing yet.
+    """
+
+    __slots__ = ("capability_id", "operation_id")
+
+    def __init__(self, capability_id: str) -> None:
+        self.capability_id = capability_id
+        # The real operation id is minted with the capability. Until then the
+        # execution metadata records the capability id it is bound to and marks
+        # the operation id as not-yet-issued, rather than inventing one.
+        self.operation_id = "pending"
 
 
 class AgentRuntime:
@@ -81,35 +107,27 @@ class AgentRuntime:
             raise ExecutionBlockedError(decision="BLOCK", decision_id=decision_id)
         if decision is FinalDecision.ESCALATE:
             approval_id = escalation_id
-            approval = self._waiter.wait(
+            # Waits for a PERSISTED terminal approval. Rejected/cancelled/expired
+            # raise; nothing here can manufacture an approver.
+            self._waiter.wait(
                 approval_id, timeout=self._approval_timeout,
                 poll_interval=self._approval_poll_interval,
             )
-            approver = ActorIdentity(
-                actor_type="human", actor_id=approval.reviewer or "approver"
-            )
-            capability = connector.issue_approver_capability(
-                assessment, evaluation, action_id=action_id,
-                decision_id=decision_id, approver=approver,
+            execution_id, capability = self._claim_with_approval(
+                connector, assessment, evaluation, actor, context,
+                action_id=action_id, decision_id=decision_id,
+                approval_id=approval_id, request_id=request_id,
             )
         else:  # ALLOW / WARN
             capability = connector.issue_engine_capability(
                 assessment, evaluation, action_id=action_id, decision_id=decision_id
             )
-        capability_id, operation_id = connector.capability_ids(capability)
-
-        # --- report started (create → authorize → start) before executing ---
-        execution = self._executions.create_execution_checked(
-            action_id=action_id, decision_id=decision_id, approval_id=approval_id,
-            executor_type=_EXECUTOR_TYPE, executor_id=self._executor_id,
-            request_id=request_id, session_id=context.session_id, run_id=context.run_id,
-            metadata={"connector": connector.name, "capability_id": capability_id,
-                      "operation_id": operation_id},
-            actor=actor.actor_id,
-        ).execution
-        execution_id = execution.execution_id
-        self._executions.authorize_execution(execution_id, actor=actor.actor_id,
-                                              request_id=request_id)
+            execution_id = self._claim_execution(
+                connector, capability, actor, context,
+                action_id=action_id, decision_id=decision_id,
+                approval_id=None, request_id=request_id,
+            )
+        capability_id, _operation_id = connector.capability_ids(capability)
         self._executions.start_execution(execution_id, actor=actor.actor_id,
                                          request_id=request_id)
 
@@ -125,6 +143,87 @@ class AgentRuntime:
             execution_status=status.status,
             warnings=tuple(evaluation.decision_result.reasons), connector_result=result,
         )
+
+    def _claim_execution(  # pylint: disable=too-many-arguments
+        self, connector: RuntimeConnector, capability: Any, actor: ActorIdentity,
+        context: RuntimeContext, *, action_id: str, decision_id: str,
+        approval_id: str | None, request_id: str,
+    ) -> str:
+        """Create and authorize the execution row. Returns its id."""
+        capability_id, operation_id = connector.capability_ids(capability)
+        execution = self._executions.create_execution_checked(
+            action_id=action_id, decision_id=decision_id, approval_id=approval_id,
+            executor_type=_EXECUTOR_TYPE, executor_id=self._executor_id,
+            request_id=request_id, session_id=context.session_id, run_id=context.run_id,
+            metadata={"connector": connector.name, "capability_id": capability_id,
+                      "operation_id": operation_id},
+            actor=actor.actor_id,
+        ).execution
+        self._executions.authorize_execution(
+            execution.execution_id, actor=actor.actor_id, request_id=request_id
+        )
+        return execution.execution_id
+
+    def _claim_with_approval(  # pylint: disable=too-many-arguments,too-many-locals
+        self, connector: RuntimeConnector, assessment: Any, evaluation: Any,
+        actor: ActorIdentity, context: RuntimeContext, *, action_id: str,
+        decision_id: str, approval_id: str, request_id: str,
+    ) -> tuple[str, Any]:
+        """Consume the approval atomically with the execution claim (Gate 1 item 3).
+
+        ORDER IS LOAD-BEARING, and it is not the intuitive one:
+
+            create execution -> authorize execution -> consume approval
+
+        Consumption is LAST because ``escalations.authorization_execution_id``
+        has a foreign key to ``executions``: the execution row must exist before
+        consumption can name it. All three run in ONE transaction, so an
+        approval is never spent without an execution and never re-spendable
+        after one.
+
+        The capability is minted only AFTER that transaction commits, bound to a
+        capability id generated up front and stamped during consumption. Minting
+        earlier would leave a live capability in the registry when consumption
+        rolled back.
+        """
+        capability_id = f"cap_{uuid4()}"
+        policy_version = getattr(
+            evaluation.decision_result, "policy_version", None
+        )
+
+        def _claim() -> tuple[str, ConsumedApproval]:
+            with owned_transaction(self._conn):
+                execution_id = self._claim_execution(
+                    connector, _PendingCapabilityIds(capability_id), actor, context,
+                    action_id=action_id, decision_id=decision_id,
+                    approval_id=approval_id, request_id=request_id,
+                )
+                consumed = consume_approval_for_execution(
+                    self._conn,
+                    approval_id=approval_id,
+                    decision_id=decision_id,
+                    action_id=action_id,
+                    capability_id=capability_id,
+                    execution_id=execution_id,
+                    active_policy_version=policy_version,
+                )
+                append_audit_event(
+                    self._conn,
+                    event_type="approval_authorization_consumed",
+                    actor_type="system", actor_id=self._executor_id,
+                    action_id=action_id, decision_id=decision_id,
+                    escalation_id=approval_id, execution_id=execution_id,
+                    metadata={"audit_schema_version": "1.0",
+                              **consumed.audit_summary()},
+                )
+                return execution_id, consumed
+
+        execution_id, consumed = run_db_only_with_retry(_claim)
+        capability = connector.issue_approver_capability(
+            assessment, evaluation, action_id=action_id,
+            decision_id=decision_id, consumed_approval=consumed,
+        )
+        return execution_id, capability
 
     def _run_and_report(  # pylint: disable=too-many-arguments
         self, connector: RuntimeConnector, request: Any, capability: Any,

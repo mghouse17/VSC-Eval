@@ -50,7 +50,16 @@ _DEFAULT_LIMIT = 50
 # The requested outcome each verb maps to, and the terminal status it produces.
 _VERB_OUTCOME: dict[str, str] = {"approve": "approved", "reject": "rejected",
                                  "cancel": "cancelled"}
-_RESOLVE_BODY_FIELDS = frozenset({"reviewer", "reason", "conditions"})
+# `reviewer` is deliberately absent (audit Gate 1 item 2). A reviewer the caller
+# can choose is not provenance: the route previously took the body's `reviewer`
+# in preference to the authenticated principal and stamped the result
+# "api_self_asserted", which authorization cannot trust. The reviewer is now the
+# authenticated principal, always.
+#
+# `conditions` is accepted-then-rejected rather than silently dropped: Voscus has
+# no condition evaluator, and an accepted-but-ignored approval condition is a
+# silent security downgrade.
+_RESOLVE_BODY_FIELDS = frozenset({"reason", "conditions"})
 
 
 # ---------------------------------------------------------------------------
@@ -229,16 +238,24 @@ def _resolve(approval_id: str, verb: str):  # pylint: disable=too-many-return-st
     if set(data) - _RESOLVE_BODY_FIELDS:
         return request_id_error(400, "invalid_request", "Request contains unsupported fields",
                                 request_id)
-    reviewer = data.get("reviewer")
-    if reviewer is not None and (not isinstance(reviewer, str) or not reviewer.strip()):
-        return request_id_error(400, "invalid_request", "reviewer must be a non-empty string",
-                                request_id)
     reason = data.get("reason")
     if reason is not None and not isinstance(reason, str):
         return request_id_error(400, "invalid_request", "reason must be a string", request_id)
+    if data.get("conditions") is not None:
+        # Rejected, not ignored. Voscus cannot evaluate conditions, and an
+        # approval condition that is accepted and then dropped is a silent
+        # security downgrade — the operator believes they constrained the
+        # approval when they did not.
+        return request_id_error(
+            400, "unsupported_field",
+            "conditions are not supported and cannot be enforced", request_id,
+        )
 
     outcome = _VERB_OUTCOME[verb]
-    reviewed_by = reviewer.strip() if isinstance(reviewer, str) else principal.id
+    # The reviewer IS the authenticated principal. Unconditionally. Taking a
+    # caller-supplied name here is what made provenance unverifiable, and
+    # authorization now refuses anything that is not api_authenticated.
+    reviewed_by = principal.id
     effective_reason = reason if (isinstance(reason, str) and reason.strip()) else (
         f"{outcome} via operator API"
     )
@@ -246,7 +263,7 @@ def _resolve(approval_id: str, verb: str):  # pylint: disable=too-many-return-st
     try:
         svc.resolve_approval(
             approval_id=approval_id, outcome=outcome, reason=effective_reason,
-            reviewed_by=reviewed_by, identity_source="api_self_asserted",
+            reviewed_by=reviewed_by, identity_source="api_authenticated",
         )
     except ApprovalNotFoundError:
         return request_id_error(404, "approval_not_found", "Approval not found", request_id)

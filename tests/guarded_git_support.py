@@ -21,6 +21,7 @@ from voscus.guarded_files.git_inspector import GitCommandResult
 from voscus.guarded_git import GitRuntimeConnector, GuardedGit, GuardedGitConfig
 from voscus.guarded_git.repository import GitRepositoryInspector, make_git_runner
 from voscus.guarded_git.service import _build_inspector
+from tests.subprocess_support import run_isolated
 
 ACTOR = ActorIdentity(actor_type="agent", actor_id="agent-1")
 APPROVER = ActorIdentity(actor_type="human", actor_id="approver-1")
@@ -31,18 +32,15 @@ GIT_AVAILABLE = shutil.which("git") is not None
 
 def git(cwd: Path, *args: str) -> str:
     """Run a git command in ``cwd`` and return stdout (raises on failure)."""
-    return subprocess.run(
-        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
-        stdin=subprocess.DEVNULL,
-    ).stdout
+    return run_isolated(["git", *args], cwd=cwd).stdout
 
 
 def make_repo(tmp_path: Path) -> tuple[Path, Path]:
     """Create (work, bare) — a work repo on ``main`` with an initial commit pushed."""
     bare = tmp_path / "remote.git"
     work = tmp_path / "work"
-    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
-    subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
+    run_isolated(["git", "init", "--bare", "-q", str(bare)])
+    run_isolated(["git", "init", "-q", "-b", "main", str(work)])
     git(work, "config", "user.email", "t@t.test")
     git(work, "config", "user.name", "Test")
     git(work, "config", "commit.gpgsign", "false")
@@ -132,10 +130,7 @@ def resolving_waiter(conn, db, *, outcome: str) -> ApprovalWaiter:
 
 
 def remote_oid(bare: Path, canonical_ref: str) -> str | None:
-    out = subprocess.run(
-        ["git", "ls-remote", str(bare), canonical_ref],
-        capture_output=True, text=True, check=True,
-    ).stdout.strip()
+    out = run_isolated(["git", "ls-remote", str(bare), canonical_ref]).stdout.strip()
     return out.split()[0] if out else None
 
 

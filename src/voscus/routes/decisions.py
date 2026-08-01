@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import sqlite3
 
-from flask import Blueprint, current_app, jsonify
+from flask import Blueprint, current_app, jsonify, request
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from voscus.db import DatabaseService
+from voscus.db.operation_ledger import (
+    LedgerConflictError,
+    LedgerStatus,
+    ReservedScopeError,
+    claim as ledger_claim,
+    safe_outcome_envelope,
+    transition as ledger_transition,
+)
+from voscus.db.store import DatabaseError, append_audit_event
+from voscus.payload_safety import assess_payload_safety
 from voscus.engine.action_schema import ActionValidationError, build_action_from_agent_input
 from voscus.engine.blast_radius import BlastRadiusError
 from voscus.engine.orchestrator import EvaluationContext, evaluate_action
@@ -41,10 +54,182 @@ def handle_request_entity_too_large(_: RequestEntityTooLarge):
     return error_response(413, "payload_too_large", "Request payload is too large")
 
 
+# The ledger operation name for this endpoint. Scoping the key by endpoint means
+# the same client-generated key used against a different endpoint is a different
+# operation, not a spurious conflict.
+_LEDGER_OPERATION = "POST /decisions"
+
+# Idempotency-Key is caller-supplied and lands in a durable primary key, so it
+# is bounded here rather than trusted.
+_MAX_IDEMPOTENCY_KEY_LENGTH = 255
+
+
+def _canonical_request_fingerprint(action_data: object) -> str:
+    """Stable digest of the semantic request.
+
+    Deliberately excludes request ids and any generated timestamp: a retry of
+    the same logical request must fingerprint identically, or replay would never
+    trigger and every retry would create a second decision — the exact defect
+    the audit reproduced.
+    """
+    material = json.dumps(action_data, sort_keys=True, separators=(",", ":"),
+                          default=str)
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _idempotency_key() -> tuple[str | None, str | None]:
+    """Return (key, error_message). Absent header -> (None, None)."""
+    raw = request.headers.get("Idempotency-Key")
+    if raw is None:
+        return None, None
+    key = raw.strip()
+    if not key:
+        return None, "Idempotency-Key must not be blank"
+    if len(key) > _MAX_IDEMPOTENCY_KEY_LENGTH:
+        return None, (
+            f"Idempotency-Key must be at most {_MAX_IDEMPOTENCY_KEY_LENGTH} "
+            "characters"
+        )
+    return key, None
+
+
+def _replay_response(envelope: dict, request_id: str):
+    """Rebuild the stored response for a replayed request.
+
+    Replay covers errors and non-2xx as well as successes; a retry that only
+    replayed 200s would re-run the work behind a 4xx.
+    """
+    status = int(envelope.get("status_code") or 200)
+    if envelope.get("kind") == "error":
+        return _make_rid_error(
+            status,
+            envelope.get("error_code") or "request_failed",
+            envelope.get("error_message_public") or "The original request failed.",
+            request_id,
+        )
+    body = dict(envelope.get("result") or {})
+    body["request_id"] = request_id
+    body["idempotent_replay"] = True
+    return jsonify(body), status
+
+
+def _claim_idempotency(  # pylint: disable=too-many-return-statements
+    svc: DatabaseService, action_data: object, *, principal_id: str, request_id: str
+):
+    """Claim the operation for this request.
+
+    Returns ``(ledger_row, response)``. Exactly one is non-None: a row means
+    this caller owns the operation and should proceed; a response means the
+    request is already answered (replay), already in flight, or in conflict.
+    ``(None, None)`` means no Idempotency-Key was supplied, which stays on the
+    pre-existing non-idempotent path.
+    """
+    idem_key, idem_error = _idempotency_key()
+    if idem_error is not None:
+        return None, _make_rid_error(400, "invalid_request", idem_error, request_id)
+    if idem_key is None:
+        return None, None
+
+    try:
+        with svc.connection:
+            result = ledger_claim(
+                svc.connection,
+                principal_id=principal_id,
+                project_id=None,
+                operation=_LEDGER_OPERATION,
+                idempotency_key=idem_key,
+                request_fingerprint=_canonical_request_fingerprint(action_data),
+                actor_id=principal_id,
+                lease_owner=f"decisions:{request_id}",
+            )
+    except LedgerConflictError:
+        # Same key, different request. Never serve the old answer to a new
+        # question.
+        return None, _make_rid_error(
+            409, "idempotency_key_conflict",
+            "This Idempotency-Key was already used with a different request.",
+            request_id,
+        )
+    except ReservedScopeError:
+        return None, _make_rid_error(
+            400, "invalid_request",
+            "The authenticated principal uses a reserved namespace.", request_id,
+        )
+    except (DatabaseError, sqlite3.Error) as exc:
+        _log.error(
+            "voscus.decisions.ledger_unavailable",
+            extra={"request_id": request_id, "exception_type": type(exc).__name__},
+        )
+        return None, _make_rid_error(
+            503, "ledger_unavailable", "Idempotency ledger is unavailable", request_id,
+        )
+
+    if result.replayed:
+        envelope = result.row.outcome_envelope
+        if envelope is not None:
+            return None, _replay_response(envelope, request_id)
+        # Terminal with no stored envelope should not happen. Report it as
+        # in-flight rather than re-running work that may already have completed.
+        return None, _in_progress(request_id)
+    if not result.owned:
+        # A live owner holds it, or it is blocked pending reconciliation.
+        return None, _in_progress(request_id)
+    return result.row, None
+
+
+def _in_progress(request_id: str):
+    return _make_rid_error(
+        409, "request_in_progress",
+        "The original request is still being processed.", request_id,
+    )
+
+
+def _reject_unsafe_payload(action_data: object, request_id: str):
+    """Refuse a payload that must not reach durable storage. None means safe.
+
+    Rejects rather than redacts: a redacted secret still persists its shape and
+    location, and the audit log is append-only so a first-pass mistake is
+    permanent. The caller still holds the payload and can resubmit without the
+    credential.
+    """
+    if not isinstance(action_data, dict):
+        return None  # shape errors are the schema validator's job
+    verdict = assess_payload_safety(action_data.get("payload"))
+    if verdict.safe:
+        return None
+
+    # Audited WITHOUT the payload, the matched value, or its location — only the
+    # rejection code and the credential TYPES. This event legitimately carries
+    # no action_id: no action is built precisely so nothing is persisted.
+    svc: DatabaseService | None = current_app.config.get("VOSCUS_DB_SERVICE")
+    if svc is not None:
+        try:
+            with svc.connection:
+                append_audit_event(
+                    svc.connection,
+                    event_type="payload_rejected_unsafe",
+                    actor_type="system",
+                    actor_id="voscus-core",
+                    metadata=verdict.audit_metadata,
+                )
+        except (DatabaseError, sqlite3.Error):
+            # The rejection stands regardless: failing to record it must never
+            # turn into accepting the payload.
+            _log.error(
+                "voscus.decisions.payload_rejection_audit_failed",
+                extra={"request_id": request_id, "rejection_code": verdict.code},
+            )
+    _log.warning(
+        "voscus.decisions.payload_rejected",
+        extra={"request_id": request_id, "rejection_code": verdict.code},
+    )
+    return _make_rid_error(400, verdict.code, verdict.message, request_id)
+
+
 @decisions_blueprint.post("/decisions")
 # Sequential HTTP validation ladder; extracting helpers would split the
 # request_id/auth invariants documented inline.
-def create_decision():  # pylint: disable=too-many-return-statements,too-many-locals
+def create_decision():  # pylint: disable=too-many-return-statements,too-many-locals,too-many-branches
     # --- Step 1: Extract/validate request_id from header BEFORE auth ---
     # This ensures every response — including auth failures — carries a stable request_id.
     request_id, header_present, rid_error = resolve_header_request_id()
@@ -80,6 +265,30 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
     authorization = require_agent_for_action(auth_result.principal, action_data)
     if authorization.error is not None:
         return _inject_rid(authorization.error, request_id)
+
+    # --- Pre-persistence payload safety (audit: generic payloads persist) ---
+    # This runs BEFORE persist_evaluation. The payload_contains_regex POLICY
+    # condition cannot close this gap: it fires during evaluation, by which
+    # point the payload is already headed for the action row and the audit
+    # metadata — including on BLOCK — and a deployment whose policy omits that
+    # rule has no protection at all.
+    safety_error = _reject_unsafe_payload(action_data, request_id)
+    if safety_error is not None:
+        return safety_error
+
+    # --- Idempotency (audit P1-04: the header was read by the SDK and ignored
+    # here, so a lost response followed by a retry created a second decision) ---
+    svc_for_ledger: DatabaseService | None = current_app.config.get("VOSCUS_DB_SERVICE")
+    if svc_for_ledger is None:
+        return _make_rid_error(
+            503, "db_not_configured", "Database service is not available", request_id
+        )
+    ledger_row, ledger_response = _claim_idempotency(
+        svc_for_ledger, action_data,
+        principal_id=auth_result.principal.id, request_id=request_id,
+    )
+    if ledger_response is not None:
+        return ledger_response
 
     # --- Policy evaluation ---
     provider: PolicyProvider | None = current_app.config.get("VOSCUS_POLICY_PROVIDER")
@@ -154,4 +363,65 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
     response_body["action_id"] = action_id
     response_body["decision_id"] = decision_id
     response_body["request_id"] = request_id
+
+    if ledger_row is not None:
+        # A decision-only request terminates at `responded`: it completed
+        # successfully and dispatched nothing. The POLICY outcome is recorded
+        # separately, so a returned BLOCK is still a successfully completed
+        # request rather than a failure.
+        _finalize_ledger(
+            svc_for_ledger, ledger_row, request_id,
+            response_body=response_body,
+            policy_outcome=result.decision_result.decision.value,
+            action_id=action_id, decision_id=decision_id,
+        )
     return jsonify(response_body), 200
+
+
+def _finalize_ledger(  # pylint: disable=too-many-arguments
+    svc: DatabaseService, ledger_row, request_id: str, *,
+    response_body: dict, policy_outcome: str,
+    action_id: str, decision_id: str,
+) -> None:
+    """Record the terminal ledger state so a retry replays instead of re-running.
+
+    A failure here is deliberately NOT fatal to the request: the decision is
+    already durably persisted and the caller is entitled to its 200. The cost of
+    a missed finalize is that a retry sees an active row and gets 409 until the
+    lease expires — inconvenient, and strictly safer than either failing a
+    completed request or leaving the key replayable with no stored answer.
+    """
+    envelope = safe_outcome_envelope(
+        kind="result", status_code=200, result=dict(response_body),
+        action_id=action_id, decision_id=decision_id,
+        policy_outcome=policy_outcome,
+    )
+    # The stored envelope must not carry a per-attempt request id: a replay
+    # gets its own, and echoing the original would misattribute the response.
+    envelope["result"].pop("request_id", None)
+    try:
+        with svc.connection:
+            # Walk the real states rather than jumping to the terminal one:
+            # the operation genuinely was evaluated, and the transition matrix
+            # rejects `claimed -> responded` precisely so a skipped step cannot
+            # be recorded as if it happened.
+            evaluated = ledger_transition(
+                svc.connection, ledger_row,
+                to_status=LedgerStatus.EVALUATED,
+                expected_fencing_token=ledger_row.fencing_token,
+                policy_outcome=policy_outcome,
+                action_id=action_id, decision_id=decision_id,
+            )
+            # Decision-only: nothing is dispatched, so the request completes at
+            # `responded` whatever the policy outcome was.
+            ledger_transition(
+                svc.connection, evaluated,
+                to_status=LedgerStatus.RESPONDED,
+                expected_fencing_token=evaluated.fencing_token,
+                outcome_envelope=envelope,
+            )
+    except Exception as exc:  # pylint: disable=broad-except
+        _log.error(
+            "voscus.decisions.ledger_finalize_failed",
+            extra={"request_id": request_id, "exception_type": type(exc).__name__},
+        )

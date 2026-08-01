@@ -4,9 +4,11 @@ on:
   push:
     branches:
       - main
+      - master
   pull_request:
     branches:
       - main
+      - master
 
 jobs:
   lint-test-build:
@@ -35,3 +37,16 @@ jobs:
 
       - name: Build Docker image
         run: docker build -t voscus-core:ci .
+
+      # Runs INSIDE the built 3.12 image. The audit found the Dockerfile on
+      # python:3.12-slim while core called uuid.uuid7() (3.14+), so the deployed
+      # image could not mint a single canonical identifier — and the test suite
+      # missed it entirely because it ran on a local 3.14 interpreter. This step
+      # is mandatory and fails the build; it never skips.
+      - name: Container smoke (production image)
+        run: |
+          docker run --rm \
+            -e VOSCUS_POLICY_PATH=/app/policies/default.yaml \
+            -e PYTHONPATH=/app/src \
+            voscus-core:ci \
+            python /app/scripts/container_smoke.py

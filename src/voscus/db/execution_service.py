@@ -33,6 +33,7 @@ from voscus.db.errors import (
 )
 from voscus.db.serialization import dumps_json
 from voscus.db.store import append_audit_event
+from voscus.db.txn import unit_of_work
 from voscus.domain_model.common import (
     FINGERPRINT_OP_CREATE,
     FINGERPRINT_OP_RETRY,
@@ -179,7 +180,7 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
         maps to an identical request fingerprint.
         """
         try:
-            with self._conn:
+            with unit_of_work(self._conn):
                 domain_store.insert_execution(self._conn, execution)
                 self._audit(
                     execution, previous=None, new=execution.status,
@@ -590,7 +591,7 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
             raise
         updates = _diff_updates(current, target)
         try:
-            with self._conn:
+            with unit_of_work(self._conn):
                 rowcount = domain_store.cas_update_execution_status(
                     self._conn, current.execution_id,
                     expected_status=current.status.value, updates=updates,
@@ -614,7 +615,7 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
         append execution_reconciliation_attempted (not a matrix transition)."""
         target = self._with_changes(current, last_reconciliation_attempt_at=now)
         try:
-            with self._conn:
+            with unit_of_work(self._conn):
                 rowcount = domain_store.cas_update_execution_status(
                     self._conn, current.execution_id,
                     expected_status=ExecutionStatus.UNKNOWN.value,
@@ -658,7 +659,7 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
     ) -> None:
         """Append an execution_transition_rejected event in its own committed
         transaction so the rejection survives even though the caller then raises."""
-        with self._conn:
+        with unit_of_work(self._conn):
             self._audit(
                 execution, previous=execution.status, new=attempted,
                 event_type="execution_transition_rejected", actor=actor,
@@ -688,6 +689,11 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
             action_id=execution.action_id,
             decision_id=execution.decision_id,
             escalation_id=execution.approval_id,
+            # First-class linkage (migration 016). The execution identifier was
+            # previously only inside metadata_json, which cannot be joined or
+            # indexed — the audit's "weak audit linkage" finding. It is retained
+            # in metadata too so historical readers keep working.
+            execution_id=execution.execution_id,
             event_type=event_type,
             actor_type="system",
             actor_id=actor,
