@@ -197,7 +197,10 @@ def check_guarded_filesystem_via_runtime(db_path: str, workspace: str) -> None:
             create_parents=True,
         )
         result = runtime.execute(
-            connector, request, RuntimeContext(actor=actor)
+            connector,
+            request,
+            RuntimeContext(actor=actor),
+            operation_key="container-smoke-filesystem-write-v1",
         )
         assert result.decision in ("ALLOW", "WARN"), result.decision
         assert result.execution_status.value == "succeeded", result.execution_status
