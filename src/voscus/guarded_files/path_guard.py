@@ -190,6 +190,14 @@ def assess_path(  # pylint: disable=too-many-locals
     # Collapse redundant components (., ..) lexically first.
     lexical = Path(os.path.normpath(str(candidate)))
 
+    # Preserve the policy-specific failure before resolving the final target.
+    # realpath() follows an existing final symlink, which can otherwise turn a
+    # prohibited symlink into the less precise "outside workspace" result.
+    exists = os.path.lexists(lexical)
+    is_symlink = os.path.islink(lexical)
+    if is_symlink and not config.allow_symlinks:
+        raise SymlinkEscapeError(detail=f"{role} is a symbolic link")
+
     resolved = _resolve_non_following(lexical)
     if not is_within(resolved, workspace_root):
         raise WorkspaceEscapeError(detail=f"{role} resolves outside workspace")
@@ -200,11 +208,6 @@ def assess_path(  # pylint: disable=too-many-locals
     _reject_symlinked_components(
         anchor, workspace_root, allow_symlinks=config.allow_symlinks
     )
-
-    exists = os.path.lexists(lexical)
-    is_symlink = os.path.islink(lexical)
-    if is_symlink and not config.allow_symlinks:
-        raise SymlinkEscapeError(detail=f"{role} is a symbolic link")
 
     object_type = _object_type(lexical) if exists else PathObjectType.MISSING
     if object_type is PathObjectType.SPECIAL:
