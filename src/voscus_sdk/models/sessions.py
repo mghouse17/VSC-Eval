@@ -1,12 +1,4 @@
-"""LOCAL-ONLY Session correlation model.
-
-A `Session` is **not** a server resource: there is no session HTTP route or
-persistence. It is a lightweight, frozen, client-side correlation object whose id
-is client-generated (`sess_<uuidv7>`) and whose timestamps are **SDK-local
-convenience metadata only** — never authoritative server timestamps, and never to
-be compared against server lifecycle timestamps (e.g. decision/execution
-`created_at`). See the SDK README "Runtime dependency & packaging" / support matrix.
-"""
+"""Typed server-persisted Session lifecycle model."""
 
 from __future__ import annotations
 
@@ -15,16 +7,14 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Mapping
 
+from voscus_sdk.exceptions import VoscusValidationError
+from voscus_sdk.models.common import ResponseMeta, as_mapping, parse_datetime, parse_enum
+
 __all__ = ["SessionStatus", "Session", "TERMINAL_SESSION_STATUSES"]
 
 
 class SessionStatus(str, Enum):
-    """Local session lifecycle status (mirrors the server vocabulary).
-
-    Terminal = {ENDED, EXPIRED}. There is deliberately no ``COMPLETED`` — that
-    value does not exist in the canonical vocabulary.
-    """
-
+    """Persisted Session lifecycle states."""
     ACTIVE = "active"
     ENDED = "ended"
     EXPIRED = "expired"
@@ -37,7 +27,7 @@ TERMINAL_SESSION_STATUSES: frozenset[SessionStatus] = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class Session:
-    """A local-only, non-persisted session correlation object."""
+    """Authenticated server-owned session record."""
 
     session_id: str
     agent_name: str
@@ -45,8 +35,30 @@ class Session:
     started_at: datetime
     completed_at: datetime | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    meta: ResponseMeta | None = None
+
+    @classmethod
+    def from_response(cls, body: Any, *, meta: ResponseMeta) -> "Session":
+        data = as_mapping(body, field="session")
+        session_id = data.get("session_id")
+        agent_name = data.get("agent_name")
+        metadata = data.get("metadata", {})
+        if not isinstance(session_id, str) or not session_id:
+            raise VoscusValidationError("session_id must be a non-empty string")
+        if not isinstance(agent_name, str) or not agent_name:
+            raise VoscusValidationError("agent_name must be a non-empty string")
+        if not isinstance(metadata, Mapping):
+            raise VoscusValidationError("metadata must be an object")
+        started = parse_datetime(data.get("started_at"), field="started_at", allow_none=False)
+        assert started is not None
+        return cls(
+            session_id=session_id, agent_name=agent_name,
+            status=parse_enum(SessionStatus, data.get("status"), field="status"),
+            started_at=started,
+            completed_at=parse_datetime(data.get("completed_at"), field="completed_at"),
+            metadata=dict(metadata), meta=meta,
+        )
 
     @property
     def is_terminal(self) -> bool:
-        """True if the session is in a terminal status (ENDED/EXPIRED)."""
         return self.status in TERMINAL_SESSION_STATUSES

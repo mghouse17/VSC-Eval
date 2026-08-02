@@ -28,7 +28,7 @@ from werkzeug.serving import make_server
 from tests.factories import make_action_dict
 from voscus.app import create_app
 from voscus.config import Config
-from voscus_sdk import VoscusClient
+from voscus_sdk import RunStatus, SessionStatus, VoscusClient
 from voscus_sdk.exceptions import VoscusAuthenticationError
 from voscus_sdk.models.decisions import DecisionOutcome
 from voscus_sdk.models.executions import ExecutionCreateRequest, ExecutionStatus
@@ -89,6 +89,41 @@ def live_base_url(tmp_path):
 
 def _client(base_url: str, *, api_key: str = AGENT_KEY) -> VoscusClient:
     return VoscusClient(api_key=api_key, base_url=base_url, max_retries=0)
+
+
+def test_session_run_lifecycle_end_to_end_over_real_http(live_base_url):
+    with _client(live_base_url) as client:
+        session = client.start_session(
+            agent_name="codex", metadata={"repo": "voscus"},
+            idempotency_key="e2e-session", project_id="e2e-project",
+        )
+        replay = client.start_session(
+            agent_name="codex", metadata={"repo": "voscus"},
+            idempotency_key="e2e-session", project_id="e2e-project",
+        )
+        run = client.start_run(
+            session=session, objective="remediate", idempotency_key="e2e-run",
+            project_id="e2e-project",
+        )
+        decision = client.request_decision(
+            make_action_dict(agent_id=AGENT_ID), session_id=session.session_id,
+            run_id=run.run_id, idempotency_key="e2e-linked-decision",
+            project_id="e2e-project",
+        )
+        done = client.complete_run(
+            run, status=RunStatus.SUCCEEDED, summary="done",
+            idempotency_key="e2e-run-complete", project_id="e2e-project",
+        )
+        ended = client.complete_session(
+            session, status=SessionStatus.ENDED,
+            idempotency_key="e2e-session-complete", project_id="e2e-project",
+        )
+        fetched_run = client.runs.get(run.run_id, project_id="e2e-project")
+
+    assert replay.session_id == session.session_id
+    assert decision.request_id
+    assert done.status is RunStatus.SUCCEEDED and fetched_run.summary == "done"
+    assert ended.status is SessionStatus.ENDED
 
 
 def test_evaluate_bearer_auth_end_to_end(live_base_url):

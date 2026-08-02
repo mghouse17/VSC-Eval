@@ -7,7 +7,6 @@ from voscus.db.audit_hash import (
 )
 from voscus.db.errors import (
     ApprovalAlreadyResolvedError,
-    ApprovalDatabaseConfigurationError,
     ApprovalError,
     ApprovalExpiredError,
     ApprovalNotFoundError,
@@ -41,7 +40,6 @@ __all__ = [
     "AuditChainVerificationResult",
     "HASH_PROTOCOL_VERSION",
     "ApprovalAlreadyResolvedError",
-    "ApprovalDatabaseConfigurationError",
     "ApprovalError",
     "ApprovalExpiredError",
     "ApprovalNotFoundError",

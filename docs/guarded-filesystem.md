@@ -144,12 +144,20 @@ It binds two SHA-256 fingerprints:
 - **assessment fingerprint** — the security-relevant observed state (type-aware
   identity, split Git state, sensitivity, impact, reversibility).
 
-ALLOW/WARN mint an engine-issued capability internally; ESCALATE raises
-`AuthorizationRequiredError`, and a trusted approver mints an approver-issued
-capability via `GuardedFilesystem.authorize(assessment, approver=...)`. The
-executor refuses to run unless both fingerprints re-match a freshly recomputed
-preflight, the capability is unexpired, and it is still unclaimed. Capabilities
-are consumed atomically (`issued → claimed → consumed`) under a lock.
+ALLOW/WARN mint an engine-issued capability internally. ESCALATE raises
+`AuthorizationRequiredError` carrying the **persisted** `approval_id`; an
+approver-issued capability is minted only from a `ConsumedApproval`, which only
+a committed consumption of that record can produce. The executor refuses to run
+unless both fingerprints re-match a freshly recomputed preflight, the capability
+is unexpired, and it is still unclaimed. Capabilities are consumed atomically
+(`issued → claimed → consumed`) under a lock.
+
+There is no `authorize()` method and no `capability=` argument (audit Gate 1
+items 1-2). Both were bypasses: `authorize(approver=...)` minted authority from
+an identity the caller chose, so an agent could approve its own escalation, and
+`capability=` jumped straight to the executor, skipping preflight, policy and
+audit. Removing them is what makes the boundary non-bypassable rather than
+merely policed.
 
 ## Audit
 
@@ -205,16 +213,30 @@ conn = connect_db("data/voscus.db"); initialize_db(conn)
 gfs = GuardedFilesystem(conn)                      # VOSCUS_WORKSPACE_ROOT must be set
 actor = ActorIdentity(actor_type="agent", actor_id="agent-1")
 
-gfs.read("src/example.py", actor=actor)            # WARN → executes
-gfs.write("src/new.py", "print(1)\n", actor=actor) # WARN → executes (new file)
+gfs.read("src/example.py", actor=actor, operation_key="read-example")
+gfs.write("src/new.py", "print(1)\n", actor=actor,
+          operation_key="create-new")
 
 try:
-    gfs.write("src/example.py", "changed\n", actor=actor, overwrite=True)
+    gfs.write("src/example.py", "changed\n", actor=actor, overwrite=True,
+              operation_key="overwrite-example")
 except AuthorizationRequiredError as exc:           # overwrite → ESCALATE
-    approver = ActorIdentity(actor_type="human", actor_id="reviewer-1")
-    cap = gfs.authorize(exc.assessment, approver=approver, approval_reference="TICKET-1")
-    gfs.write("src/example.py", "changed\n", actor=actor, overwrite=True, capability=cap)
+    # exc.approval_id names a PERSISTED escalation. An operator resolves it
+    # through the authenticated approvals API (PATCH /approvals/<id>) — the
+    # caller cannot approve it, and nothing here can manufacture an approver.
+    # Once approved, re-invoke the SAME operation with that id:
+    gfs.write("src/example.py", "changed\n", actor=actor, overwrite=True,
+              operation_key="overwrite-example",
+              approval_id=exc.approval_id)
 ```
+
+The resumed call is re-assessed and re-evaluated from scratch — a BLOCK now
+still blocks — and it must be the *same* operation: a different path, different
+content, or state that moved since the escalation raises
+`ApprovalBindingMismatchError` rather than executing. The approval is spent
+exactly once, in the same transaction that claims the execution.
+`operation_key` is mandatory and caller-owned: reuse it for a retry or approval
+resume; reusing it with different intent raises an idempotency conflict.
 
 ## Limitations
 

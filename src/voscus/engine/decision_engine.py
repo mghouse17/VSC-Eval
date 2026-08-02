@@ -194,7 +194,9 @@ def _action_type_floor(action: Action, observation: ConnectorObservation | None)
                 DecisionReason(
                     source="action_type_floor",
                     invariant="irreversible_production_data_mutate_block",
-                    explanation="engine invariant: irreversible production data_mutate requires BLOCK",
+                    explanation=(
+                        "engine invariant: irreversible production data_mutate requires BLOCK"
+                    ),
                 ),
             ),
         )

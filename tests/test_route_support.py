@@ -1,5 +1,7 @@
 """Tests for shared route support helpers."""
 
+import hashlib
+
 from flask import Flask
 
 from voscus.routes.support import (
@@ -55,6 +57,21 @@ def test_check_agent_api_key_rejects_invalid_key_even_with_multiple_configured()
     assert result.principal is None
     assert result.error is not None
     assert result.error.status_code == 403
+
+
+def test_check_agent_api_key_accepts_sha256_verifier_but_not_verifier_text():
+    app = Flask(__name__)
+    verifier = "sha256:" + hashlib.sha256(b"agent-secret").hexdigest()
+    app.config["VOSCUS_AGENT_KEYS"] = {verifier: "agent-1"}
+
+    with app.test_request_context(headers={"X-Voscus-API-Key": "agent-secret"}):
+        accepted = check_agent_api_key()
+    with app.test_request_context(headers={"X-Voscus-API-Key": verifier}):
+        rejected = check_agent_api_key()
+
+    assert accepted.principal == AuthenticatedPrincipal(kind="agent", id="agent-1")
+    assert rejected.error is not None
+    assert rejected.error.status_code == 403
 
 
 def test_check_agent_api_key_returns_error_for_missing_key():
@@ -246,7 +263,9 @@ def test_authorize_admin_returns_principal_for_valid_key():
         result = authorize_admin()
 
     assert result.error is None
-    assert result.principal == AuthenticatedPrincipal(kind="admin", id="admin")
+    assert result.principal == AuthenticatedPrincipal(
+        kind="admin", id="shared:legacy-admin",
+    )
 
 
 def test_authorize_admin_returns_error_for_wrong_key():
@@ -258,6 +277,22 @@ def test_authorize_admin_returns_error_for_wrong_key():
     assert result.principal is None
     assert result.error is not None
     assert result.error.status_code == 403
+
+
+def test_authorize_admin_accepts_sha256_verifier_but_not_verifier_text():
+    app = Flask(__name__)
+    verifier = "sha256:" + hashlib.sha256(b"operator-secret").hexdigest()
+    app.config["VOSCUS_OPERATOR_KEYS"] = {verifier: "operator-1"}
+    app.config["VOSCUS_ADMIN_KEY"] = None
+
+    with app.test_request_context(headers={"X-Voscus-Admin-Key": "operator-secret"}):
+        accepted = authorize_admin()
+    with app.test_request_context(headers={"X-Voscus-Admin-Key": verifier}):
+        rejected = authorize_admin()
+
+    assert accepted.principal == AuthenticatedPrincipal(kind="admin", id="operator-1")
+    assert rejected.error is not None
+    assert rejected.error.status_code == 403
 
 
 def test_load_json_object_request_returns_data_for_object_body():

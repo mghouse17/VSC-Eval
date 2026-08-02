@@ -56,6 +56,9 @@ def analyze_staged_diff(  # pylint: disable=too-many-branches,too-many-locals
             if len(parts) >= 4:
                 path = _strip_prefix(parts[3])
                 if path and path not in seen:
+                    if len(files) >= limits.max_files:
+                        truncated, stop_reason = True, stop_reason or "max_files"
+                        break
                     seen.add(path)
                     files.append(path)
         elif line.startswith("deleted file mode"):

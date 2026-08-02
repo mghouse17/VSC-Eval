@@ -110,18 +110,18 @@ def test_200_response_guarantees_persistence():
     assert conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] >= 2
 
 
-# ── Failure → 500, not 200 ────────────────────────────────────────────────────
+# ── Transient persistence failure → resumable 503, never 200 ─────────────────
 
 
-def test_persistence_failure_returns_500_not_200():
+def test_persistence_failure_returns_resumable_503_not_200():
     client, conn = _setup()
     with patch(
         "voscus.db.service.record_action",
         side_effect=sqlite3.OperationalError("simulated disk full"),
     ):
         response = client.post("/decisions", json=_block_payload(), headers=_headers())
-    assert response.status_code == 500
-    assert response.get_json()["error"]["code"] == "persistence_error"
+    assert response.status_code == 503
+    assert response.get_json()["error"]["code"] == "persistence_unavailable"
 
 
 # ── Rollback matrix ───────────────────────────────────────────────────────────
@@ -135,7 +135,7 @@ def test_action_recorded_audit_failure_rolls_back_everything():
         side_effect=sqlite3.OperationalError("audit failure"),
     ):
         response = client.post("/decisions", json=_block_payload(), headers=_headers())
-    assert response.status_code == 500
+    assert response.status_code == 503
     assert conn.execute("SELECT COUNT(*) FROM actions").fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 0
@@ -150,7 +150,7 @@ def test_persistence_failure_rolls_back_partial_writes():
         side_effect=sqlite3.OperationalError("simulated failure"),
     ):
         response = client.post("/decisions", json=_block_payload(), headers=_headers())
-    assert response.status_code == 500
+    assert response.status_code == 503
     assert conn.execute("SELECT COUNT(*) FROM actions").fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 0
 
@@ -164,7 +164,7 @@ def test_decision_recorded_audit_failure_rolls_back_everything():
         side_effect=["audit-id-action", sqlite3.OperationalError("decision audit fail")],
     ):
         response = client.post("/decisions", json=_block_payload(), headers=_headers())
-    assert response.status_code == 500
+    assert response.status_code == 503
     assert conn.execute("SELECT COUNT(*) FROM actions").fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 0
@@ -179,7 +179,7 @@ def test_escalation_creation_failure_rolls_back_everything():
         side_effect=sqlite3.OperationalError("escalation fail"),
     ):
         response = client.post("/decisions", json=_approval_payload(), headers=_headers())
-    assert response.status_code == 500
+    assert response.status_code == 503
     assert conn.execute("SELECT COUNT(*) FROM actions").fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 0

@@ -40,7 +40,8 @@ def _version_network() -> ShellActionRequest:
 def test_allow_command_executes_and_succeeds(tmp_path: Path):
     conn = new_conn()
     runtime, _db, executions = make_runtime(conn)
-    result = runtime.execute(sh_connector(tmp_path), _version(), CONTEXT)
+    result = runtime.execute(sh_connector(tmp_path), _version(), CONTEXT,
+                             operation_key="allow-version")
 
     assert result.decision in {"ALLOW", "WARN"}
     assert result.execution_status is ExecutionStatus.SUCCEEDED
@@ -56,7 +57,8 @@ def test_escalate_network_approved_executes(tmp_path: Path):
     _runtime, db, executions = make_runtime(conn)
     runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="approved"))
 
-    result = runtime.execute(sh_connector(tmp_path), _version_network(), CONTEXT)
+    result = runtime.execute(sh_connector(tmp_path), _version_network(), CONTEXT,
+                             operation_key="approved-network")
 
     assert result.decision == "ESCALATE"
     assert result.execution_status is ExecutionStatus.SUCCEEDED
@@ -71,7 +73,8 @@ def test_escalate_network_rejected_never_spawns(tmp_path: Path):
     runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="rejected"))
 
     with pytest.raises(ExecutionRejectedError):
-        runtime.execute(sh_connector(tmp_path), _version_network(), CONTEXT)
+        runtime.execute(sh_connector(tmp_path), _version_network(), CONTEXT,
+                        operation_key="rejected-network")
 
     events = event_types(conn)
     assert "escalation_resolved" in events

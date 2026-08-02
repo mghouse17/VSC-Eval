@@ -1,0 +1,21 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/opt/voscus-sdk
+
+RUN addgroup --system agent && adduser --system --ingroup agent agent
+
+WORKDIR /opt/agent
+
+# The agent image contains only the remote SDK and its HTTP dependency. It does
+# not contain Voscus server code, policies, migrations, Git, provider clients,
+# provider credentials, or a workspace.
+RUN pip install --no-cache-dir httpx==0.28.1
+COPY src/voscus_sdk /opt/voscus-sdk/voscus_sdk
+COPY scripts/containment_probe.py /opt/agent/containment_probe.py
+COPY scripts/production_agent_workflow.py /opt/agent/production_agent_workflow.py
+
+USER agent
+
+CMD ["python", "/opt/agent/containment_probe.py"]

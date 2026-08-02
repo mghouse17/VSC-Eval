@@ -15,7 +15,11 @@ from voscus.github_gateway import (
 )
 from voscus.github_gateway.auth import GitHubCredential
 from voscus.github_gateway.client import GitHubClient
-from voscus.github_gateway.errors import InvalidRequestError
+from voscus.github_gateway.errors import (
+    InvalidRequestError,
+    ObservationUnavailableError,
+    UnsupportedOperationError,
+)
 from voscus.github_gateway.fingerprint import ledger_fingerprint
 from voscus.github_gateway import preflight, repository
 from tests.github_gateway_support import ACTOR, FakeTransport, make_config, branch_json, pr_json
@@ -41,6 +45,60 @@ def test_create_pr_action_shape():
     assert action.payload["observed"]["protected_base"] is False
 
 
+def test_create_pr_rejects_an_existing_open_head_base_pair():
+    existing = {
+        **pr_json(number=4, head="abc", base="dev"),
+        "head": {"ref": "feat", "label": "octocat:feat", "sha": "abc"},
+    }
+    transport = FakeTransport().route("GET", "/pulls", 200, [existing])
+    with pytest.raises(UnsupportedOperationError):
+        _assess(
+            CreatePullRequest(
+                owner=_O, repository=_R, title="Add x", head="feat", base="dev"
+            ),
+            transport,
+        )
+
+
+def test_create_pr_rejects_a_malformed_provider_listing():
+    transport = FakeTransport().route("GET", "/pulls", 200, {"unexpected": "shape"})
+    with pytest.raises(ObservationUnavailableError):
+        _assess(
+            CreatePullRequest(
+                owner=_O, repository=_R, title="Add x", head="feat", base="dev"
+            ),
+            transport,
+        )
+
+
+def test_create_pr_treats_unavailable_head_observation_as_retryable_unknown():
+    transport = FakeTransport().route("GET", "/branches/feat", 503, {})
+    with pytest.raises(ObservationUnavailableError):
+        _assess(
+            CreatePullRequest(
+                owner=_O, repository=_R, title="Add x", head="feat", base="dev",
+                expected_head_sha="a" * 40,
+            ),
+            transport,
+        )
+
+
+def test_client_uses_attributable_github_api_version():
+    class CaptureTransport(FakeTransport):
+        request = None
+
+        def send(self, request):
+            self.request = request
+            return super().send(request)
+
+    transport = CaptureTransport()
+    _assess(
+        CreatePullRequest(owner=_O, repository=_R, title="x", head="feat", base="dev"),
+        transport,
+    )
+    assert transport.request.headers["X-GitHub-Api-Version"] == "2026-03-10"
+
+
 def test_merge_action_separates_requested_and_observed():
     transport = FakeTransport().route("GET", "/pulls/7", 200, pr_json(number=7, head="abc", base="main"))
     assessment = _assess(
@@ -64,13 +122,47 @@ def test_content_payload_carries_only_digests_not_raw_bytes():
 
 
 def test_workflow_payload_carries_input_names_and_digests_only():
-    transport = FakeTransport().route("GET", "/workflows/ci.yml", 200, {"name": "CI", "state": "active"})
+    transport = FakeTransport().route(
+        "GET", "/actions/workflows/ci.yml", 200, {"name": "CI", "state": "active"}
+    )
     assessment = _assess(
         TriggerWorkflow(owner=_O, repository=_R, workflow_id="ci.yml", ref="dev",
                         inputs={"token": "SECRET_INPUT_VALUE"}), transport)
     requested = assessment.action.payload["requested"]
     assert requested["input_names"] == ["token"]
     assert "SECRET_INPUT_VALUE" not in str(assessment.action.payload)
+
+
+def test_workflow_correlation_input_is_reserved_for_the_gateway():
+    request = TriggerWorkflow(
+        owner=_O, repository=_R, workflow_id="ci.yml", ref="dev",
+        inputs={"voscus_correlation_id": "caller-chosen"},
+    )
+    with pytest.raises(InvalidRequestError) as excinfo:
+        _assess(request, FakeTransport())
+    assert "correlation input" in (excinfo.value.detail or "")
+
+
+def test_workflow_without_verified_correlation_contract_is_denied():
+    transport = (
+        FakeTransport()
+        .route(
+            "GET", "/actions/workflows/ci.yml", 200,
+            {"name": "CI", "state": "active"},
+        )
+        .route(
+            "GET", "/contents/.github/workflows/ci.yml", 200,
+            {"encoding": "base64", "content": "bmFtZTogQ0kK"},
+        )
+    )
+    with pytest.raises(UnsupportedOperationError) as excinfo:
+        _assess(
+            TriggerWorkflow(
+                owner=_O, repository=_R, workflow_id="ci.yml", ref="dev"
+            ),
+            transport,
+        )
+    assert "correlation contract" in (excinfo.value.detail or "")
 
 
 def test_ledger_fingerprint_is_stable_and_request_specific():

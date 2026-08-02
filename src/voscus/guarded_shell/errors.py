@@ -30,6 +30,7 @@ __all__ = [
     "DangerousEnvironmentError",
     "InvalidStdinError",
     "DestructiveCommandError",
+    "GitShellMutationDeniedError",
     "ShellTimeoutError",
     "OutputLimitExceededError",
     "PreflightStaleError",
@@ -135,6 +136,13 @@ class DestructiveCommandError(GuardedShellError):
     _default_message = "The command is a prohibited destructive system command."
 
 
+class GitShellMutationDeniedError(GuardedShellError):
+    """The Git CLI was requested through the generic shell boundary."""
+
+    code = "git_shell_mutation_denied"
+    _default_message = "Git operations are not permitted through the shell facade."
+
+
 class ShellTimeoutError(GuardedShellError):
     """Execution exceeded the wall-clock or idle timeout."""
 
@@ -185,10 +193,14 @@ class ExecutionFailedError(GuardedShellError):
 
 
 class AuthorizationRequiredError(GuardedShellError):
-    """The decision is ESCALATE; an approver-issued capability is required.
+    """The decision is ESCALATE; a persisted approval must be resolved first.
 
-    Carries the pending preflight assessment so a trusted approver can mint a
-    capability via ``GuardedShell.authorize(...)``. **Never** carries raw secret
+    ``approval_id`` is the escalation an operator resolves through the
+    authenticated approvals API; the caller then re-invokes the SAME operation
+    with ``approval_id=``.
+
+    ``assessment`` is the pending preflight assessment, kept for diagnostics and
+    correlation — it confers no authority, and **never** carries raw secret
     values (only presence/locations/classifications/bindings).
     """
 
@@ -201,8 +213,10 @@ class AuthorizationRequiredError(GuardedShellError):
         *,
         detail: str | None = None,
         assessment: object | None = None,
+        approval_id: str | None = None,
     ) -> None:
         self.assessment = assessment
+        self.approval_id = approval_id
         super().__init__(public_message, detail=detail)
 
 

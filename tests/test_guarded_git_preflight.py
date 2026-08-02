@@ -17,7 +17,13 @@ from voscus.guarded_git.errors import (
     RepositoryEscapeError,
     UnsupportedGitOperationError,
 )
-from voscus.guarded_git.models import GitCommitRequest, GitPushRequest, GitPushUpdate
+from voscus.guarded_git.models import (
+    GitCommitRequest,
+    GitOperation,
+    GitPushRequest,
+    GitPushUpdate,
+)
+from tests.subprocess_support import run_isolated
 from tests.guarded_git_support import (
     ACTOR,
     GIT_AVAILABLE,
@@ -46,6 +52,10 @@ def _push(dst="main", src="main", **kw) -> GitPushRequest:
 
 
 # --- structural rejections --------------------------------------------------
+
+def test_guarded_git_operation_contract_is_closed_to_stage_commit_and_push():
+    assert {operation.value for operation in GitOperation} == {"stage", "commit", "push"}
+
 
 def test_not_a_repository(tmp_path: Path):
     work, _bare = make_repo(tmp_path)
@@ -197,7 +207,7 @@ def test_non_fast_forward_push_escalates(tmp_path: Path):
 
 def _advance_remote_ref(tmp_path: Path, bare: Path, branch: str) -> None:
     other = tmp_path / f"other-{branch}"
-    subprocess.run(["git", "clone", "-q", "-b", branch, str(bare), str(other)], check=True)
+    run_isolated(["git", "clone", "-q", "-b", branch, str(bare), str(other)])
     git(other, "config", "user.email", "o@o.test")
     git(other, "config", "user.name", "Other")
     git(other, "commit", "-q", "--allow-empty", "-m", "remote advance")

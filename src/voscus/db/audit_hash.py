@@ -1,14 +1,26 @@
 """Hash-chain tamper-evidence for the Voscus audit trail.
 
-Hash Protocol Version: 1
+Hash Protocol Version: 2 (current). Version 1 rows remain verifiable.
 
 Formula (applied per row at INSERT time, inside the caller's transaction):
     entry_hash = sha256((canonical_row_json + previous_hash).encode("utf-8")).hexdigest()
 
-canonical_row_json is json.dumps with sort_keys=True, separators=(",", ":") of the
-14 canonical fields listed in canonicalize_audit_row(). The field list is immutable:
-adding, removing, or reordering fields changes the hash format and requires a new
-hash protocol version plus a schema migration.
+canonical_row_json is json.dumps with sort_keys=True, separators=(",", ":") over the
+canonical field list FOR THAT ROW'S PROTOCOL VERSION. The list is immutable per
+version: adding, removing, or reordering fields changes the hash format and requires
+a new version plus a schema migration.
+
+    v1 — the original 14 fields.
+    v2 — the v1 fields plus ``execution_id``, which migration 016 promoted from
+         metadata_json to a real indexed column so an operation can be
+         relationally reconstructed.
+
+Verification dispatches PER ROW on the stored ``hash_protocol_version``: NULL or 1
+selects the v1 field list, 2 selects v2. Migration 016 copies pre-existing rows with
+a NULL version and their original previous_hash/entry_hash byte-for-byte, so the
+chain stays continuously verifiable across the boundary without ever being
+rewritten. An UNKNOWN version is a verification FAILURE, never a silent fallback to
+v1 — a tampered version field must not be able to select a weaker field list.
 
 previous_hash is concatenated externally (NOT embedded in the canonical JSON) to avoid
 a chicken-and-egg problem. The genesis row uses GENESIS_PREVIOUS_HASH as previous_hash.
@@ -34,9 +46,12 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 GENESIS_PREVIOUS_HASH: Final[str] = "GENESIS"
-HASH_PROTOCOL_VERSION: Final[int] = 1
 
-_CANONICAL_FIELDS: Final[tuple[str, ...]] = (
+# The version stamped on NEW rows. Rows written before migration 016 carry NULL
+# and are verified under v1.
+HASH_PROTOCOL_VERSION: Final[int] = 2
+
+_CANONICAL_FIELDS_V1: Final[tuple[str, ...]] = (
     "audit_id",
     "action_id",
     "decision_id",
@@ -53,6 +68,47 @@ _CANONICAL_FIELDS: Final[tuple[str, ...]] = (
     "created_at",
 )
 
+# v2 = v1 + execution_id (migration 016). Appended rather than inserted so the
+# relationship between the two lists stays obvious; ordering within the tuple does
+# not affect the hash because canonicalization sorts keys, but the SET of fields
+# does.
+_CANONICAL_FIELDS_V2: Final[tuple[str, ...]] = _CANONICAL_FIELDS_V1 + ("execution_id",)
+
+_CANONICAL_FIELDS_BY_VERSION: Final[dict[int, tuple[str, ...]]] = {
+    1: _CANONICAL_FIELDS_V1,
+    2: _CANONICAL_FIELDS_V2,
+}
+
+# Retained under its original name: external callers and tests import this.
+_CANONICAL_FIELDS: Final[tuple[str, ...]] = _CANONICAL_FIELDS_V1
+
+
+class UnknownHashProtocolError(ValueError):
+    """A row declares a hash protocol version this build cannot verify."""
+
+
+def resolve_protocol_version(row: dict[str, Any]) -> int:
+    """Return the protocol version governing ``row``.
+
+    A missing or NULL column means the row predates migration 016 and is v1.
+    Anything not in the known set raises rather than falling back — a tampered
+    version field must not be able to select a different field list.
+    """
+    raw = row.get("hash_protocol_version")
+    if raw is None:
+        return 1
+    try:
+        version = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise UnknownHashProtocolError(
+            f"unrecognized hash_protocol_version {raw!r}"
+        ) from exc
+    if version not in _CANONICAL_FIELDS_BY_VERSION:
+        raise UnknownHashProtocolError(
+            f"unrecognized hash_protocol_version {version!r}"
+        )
+    return version
+
 
 @dataclass(frozen=True)
 class AuditChainVerificationResult:
@@ -64,9 +120,16 @@ class AuditChainVerificationResult:
     failure_reason: str | None
 
 
-def canonicalize_audit_row(row: dict[str, Any]) -> str:
-    """Produce a deterministic JSON string from the canonical audit row fields."""
-    canonical = {field: row.get(field) for field in _CANONICAL_FIELDS}
+def canonicalize_audit_row(row: dict[str, Any], *, version: int | None = None) -> str:
+    """Produce a deterministic JSON string from the row's canonical fields.
+
+    ``version`` defaults to the row's own ``hash_protocol_version`` (NULL => 1),
+    so a caller verifying a mixed-version chain does not have to dispatch itself.
+    """
+    if version is None:
+        version = resolve_protocol_version(row)
+    fields = _CANONICAL_FIELDS_BY_VERSION[version]
+    canonical = {field: row.get(field) for field in fields}
     return json.dumps(canonical, sort_keys=True, separators=(",", ":"))
 
 
@@ -110,6 +173,8 @@ def verify_audit_chain(conn: sqlite3.Connection) -> AuditChainVerificationResult
       "missing_hash"          — entry_hash NULL on a non-legacy row (previous_hash not NULL)
       "previous_hash_mismatch" — chain link broken
       "entry_hash_mismatch"   — row content tampered
+      "unknown_hash_protocol_version" — the row declares a version this build
+                                cannot verify (including a tampered version field)
     """
     rows = conn.execute(
         "SELECT * FROM audit_log ORDER BY rowid ASC"
@@ -141,7 +206,15 @@ def verify_audit_chain(conn: sqlite3.Connection) -> AuditChainVerificationResult
                 failure_reason="previous_hash_mismatch",
             )
 
-        canonical = canonicalize_audit_row(row_dict)
+        try:
+            canonical = canonicalize_audit_row(row_dict)
+        except UnknownHashProtocolError:
+            return AuditChainVerificationResult(
+                valid=False,
+                checked_count=checked,
+                first_failure_audit_id=audit_id,
+                failure_reason="unknown_hash_protocol_version",
+            )
         computed = compute_entry_hash(canonical, previous_hash)
         if computed != entry_hash:
             return AuditChainVerificationResult(

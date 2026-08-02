@@ -9,9 +9,13 @@ per invocation against a file-backed temporary database.
 from __future__ import annotations
 
 import json
+from urllib.parse import urlsplit
 
 import pytest
 
+from voscus import cli
+from voscus.app import create_app
+from voscus.config import Config
 from tests.factories import make_action_dict
 from tests.integration_support import (
     AUTH_FILE_PATH,
@@ -76,6 +80,53 @@ def _pipeline_escalation(svc, policy_set):
     )
 
 
+@pytest.fixture(name="approval_api")
+def _approval_api(db_path, monkeypatch):
+    """Route CLI HTTP requests through the real Flask approval API."""
+
+    class _Config(Config):
+        TESTING = True
+        VOSCUS_DB_PATH = str(db_path)
+        VOSCUS_POLICY_PATH = INTEGRATION_POLICY_PATH
+        VOSCUS_OPERATOR_KEYS = {"operator-key": "operator-alice"}
+        VOSCUS_ADMIN_KEY = None
+
+    client = create_app(_Config).test_client()
+
+    class _Response:
+        def __init__(self, response):
+            self._response = response
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return self._response.data
+
+    def fake_urlopen(request, timeout):  # noqa: ARG001
+        parsed = urlsplit(request.full_url)
+        response = client.open(
+            parsed.path + (f"?{parsed.query}" if parsed.query else ""),
+            method=request.method,
+            data=request.data,
+            headers={"Content-Type": "application/json",
+                     "X-Voscus-Admin-Key": request.headers["X-voscus-admin-key"]},
+        )
+        assert response.status_code < 400, response.get_data(as_text=True)
+        # This in-process bridge represents a completed HTTP server request;
+        # release its process-scoped connection before the CLI's separate
+        # read-only audit command opens the same file on Windows.
+        client.application.config["VOSCUS_DB_SERVICE"].close()
+        return _Response(response)
+
+    monkeypatch.setenv("VOSCUS_API_URL", "https://voscus.test")
+    monkeypatch.setenv("VOSCUS_OPERATOR_KEY", "operator-key")
+    monkeypatch.setattr(cli, "urlopen", fake_urlopen)
+
+
 def test_cli_evaluate_reports_decision_json(tmp_path, capsys):
     """voscus evaluate: preview decision as pure JSON on stdout."""
     action_path = tmp_path / "action.json"
@@ -108,14 +159,14 @@ def test_cli_evaluate_reports_decision_json(tmp_path, capsys):
 
 
 def test_cli_approvals_list_shows_pipeline_escalation(
-    pipeline_escalation, db_path, capsys
+    pipeline_escalation, approval_api, capsys  # noqa: ARG001
 ):
-    code, out, _ = run_cli(capsys, ["approvals", "list", "--json", "--db", str(db_path)])
+    code, out, _ = run_cli(capsys, ["approvals", "list", "--json"])
     assert code == 0
     records = json.loads(out)
     assert len(records) == 1
     record = records[0]
-    assert record["id"] == pipeline_escalation.escalation_id
+    assert record["approval_id"] == pipeline_escalation.escalation_id
     assert record["status"] == "pending"
     assert record["decision"] == "ESCALATE"
     assert record["agent_id"] == "octocat"
@@ -125,7 +176,7 @@ def test_cli_approvals_list_shows_pipeline_escalation(
 
 
 def test_cli_approve_preserves_escalate_decision_and_audits_reviewer(
-    pipeline_escalation, db_path, svc, capsys
+    pipeline_escalation, db_path, svc, approval_api, capsys  # noqa: ARG001
 ):
     code, out, _ = run_cli(
         capsys,
@@ -135,17 +186,13 @@ def test_cli_approve_preserves_escalate_decision_and_audits_reviewer(
             pipeline_escalation.escalation_id,
             "--reason",
             "Reviewed the auth change",
-            "--reviewed-by",
-            "alice",
-            "--db",
-            str(db_path),
             "--json",
         ],
     )
     assert code == 0
     record = json.loads(out)
     assert record["status"] == "approved"
-    assert record["reviewed_by"] == "alice"
+    assert record["reviewer"] == "operator-alice"
 
     # The original ENGINE decision is immutable — approval state lives apart.
     decision_row = svc.connection.execute(
@@ -154,17 +201,22 @@ def test_cli_approve_preserves_escalate_decision_and_audits_reviewer(
     ).fetchone()
     assert decision_row["decision"] == "ESCALATE"
 
-    code, out, _ = run_cli(capsys, ["audit", "log", "--json", "--db", str(db_path)])
-    assert code == 0
+    probe_conn = connect_db(str(db_path), existing_only=True, read_only=True)
+    try:
+        DatabaseService(probe_conn).list_audit_entries(limit=100)
+    finally:
+        probe_conn.close()
+
+    code, out, err = run_cli(capsys, ["audit", "log", "--json", "--db", str(db_path)])
+    assert code == 0, err
     resolved = [
         r for r in json.loads(out) if r["event_type"] == "escalation_resolved"
     ]
     assert len(resolved) == 1
     review = resolved[0]["human_review"]
     assert review["outcome"] == "approved"
-    assert review["reviewed_by"] == "alice"
-    # Self-asserted CLI label — NOT an authenticated identity.
-    assert review["reviewer_identity_source"] == "cli_self_asserted"
+    assert review["reviewed_by"] == "operator-alice"
+    assert review["reviewer_identity_source"] == "api_authenticated"
     assert_chain_valid(svc)
 
 

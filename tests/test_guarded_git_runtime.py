@@ -38,7 +38,10 @@ def test_commit_allow_persists_decision_and_execution(tmp_path: Path):
     runtime, _db, executions = make_runtime(conn)
     stage(work, "a.txt")
 
-    result = runtime.execute(make_connector(work), GitCommitRequest(message="add a"), CONTEXT)
+    result = runtime.execute(
+        make_connector(work), GitCommitRequest(message="add a"), CONTEXT,
+        operation_key="commit-a",
+    )
 
     assert result.decision == "ALLOW"
     assert result.execution_status is ExecutionStatus.SUCCEEDED
@@ -67,7 +70,8 @@ def test_force_push_protected_rejected_never_executes(tmp_path: Path):
     before = remote_oid(bare, "refs/heads/main")
 
     with pytest.raises(ExecutionRejectedError):
-        runtime.execute(make_connector(work), _main_push(), CONTEXT)
+        runtime.execute(make_connector(work), _main_push(), CONTEXT,
+                        operation_key="rejected-push")
 
     assert remote_oid(bare, "refs/heads/main") == before  # remote main untouched
     events = event_types(conn)
@@ -85,7 +89,8 @@ def test_force_push_protected_approved_executes(tmp_path: Path):
     runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="approved"))
     git(work, "commit", "-q", "--allow-empty", "-m", "advance")  # fast-forward content
 
-    result = runtime.execute(make_connector(work), _main_push(), CONTEXT)
+    result = runtime.execute(make_connector(work), _main_push(), CONTEXT,
+                             operation_key="approved-push")
 
     assert result.decision == "ESCALATE"
     assert result.execution_status is ExecutionStatus.SUCCEEDED

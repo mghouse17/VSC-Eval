@@ -29,8 +29,10 @@ __all__ = [
     "VoscusRateLimitError",
     "VoscusNotFoundError",
     "VoscusConflictError",
+    "VoscusApprovalPendingError",
     "VoscusIdempotencyConflictError",
     "VoscusExecutionTransitionError",
+    "VoscusExecutionLeaseError",
     "VoscusServerError",
     "VoscusServiceUnavailableError",
     "VoscusApprovalError",
@@ -151,6 +153,20 @@ class VoscusConflictError(VoscusAPIError):
     """409 — the request conflicts with current server state."""
 
 
+class VoscusApprovalPendingError(VoscusConflictError):
+    """409 ``approval_pending`` with the persisted governance linkage ids."""
+
+    def __init__(
+        self, message: str, *, approval_id: str | None = None,
+        action_id: str | None = None, decision_id: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(message, **kwargs)
+        self.approval_id = approval_id
+        self.action_id = action_id
+        self.decision_id = decision_id
+
+
 class VoscusIdempotencyConflictError(VoscusConflictError):
     """409 ``idempotency_conflict`` — the idempotency key was reused for a
     materially different request. Never retried by the SDK."""
@@ -159,6 +175,10 @@ class VoscusIdempotencyConflictError(VoscusConflictError):
 class VoscusExecutionTransitionError(VoscusAPIError):
     """``invalid_execution_transition`` — a requested execution state change is
     not permitted by the server's transition matrix. Never retried."""
+
+
+class VoscusExecutionLeaseError(VoscusConflictError):
+    """A remote worker lease is busy, fenced, expired, or no longer reclaimable."""
 
 
 class VoscusServerError(VoscusAPIError):
@@ -251,6 +271,10 @@ _CODE_OVERRIDES: dict[str, type[VoscusAPIError]] = {
     "invalid_execution_transition": VoscusExecutionTransitionError,
     "idempotency_conflict": VoscusIdempotencyConflictError,
     "conflicting_auth": VoscusValidationError,
+    "execution_lease_busy": VoscusExecutionLeaseError,
+    "execution_lease_fenced": VoscusExecutionLeaseError,
+    "execution_deadline_exceeded": VoscusExecutionLeaseError,
+    "execution_outcome_unknown": VoscusExecutionLeaseError,
 }
 
 _AUTH_CODES = frozenset(
@@ -325,6 +349,18 @@ def map_error(
 
     if not message:
         message = f"Request failed with HTTP {status_code}"
+
+    if code == "approval_pending":
+        def _link(name: str) -> str | None:
+            value = body.get(name) if isinstance(body, Mapping) else None
+            return value if isinstance(value, str) else None
+
+        return VoscusApprovalPendingError(
+            message, status_code=status_code, code=code,
+            request_id=envelope_rid or request_id, retry_after=retry_after,
+            approval_id=_link("approval_id"), action_id=_link("action_id"),
+            decision_id=_link("decision_id"),
+        )
 
     cls = _class_for(status_code, code)
     return cls(

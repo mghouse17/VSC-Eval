@@ -6,20 +6,21 @@ from pathlib import Path
 
 import pytest
 
+from voscus.approvals.authorization import ApprovalBindingMismatchError
 from voscus.db.audit_hash import verify_audit_chain
+from voscus.db.operation_ledger import LedgerConflictError
 from voscus.engine.policy_engine import evaluate_policy, load_policy_file
 from voscus.guarded_files import normalizer, preflight
 from voscus.guarded_files.errors import (
-    AuthorizationMismatchError,
     AuthorizationRequiredError,
     CredentialReadBlockedError,
     WorkspaceEscapeError,
 )
 from voscus.guarded_files.git_inspector import GitInspector
 from voscus.guarded_files.models import FilesystemActionRequest, FilesystemOperation
+from tests.approval_flow_support import approved_run, escalate_and_approve
 from tests.guarded_files_support import (
     AGENT,
-    APPROVER,
     GIT_AVAILABLE,
     ScriptedGitRunner,
     git_add_commit,
@@ -47,7 +48,7 @@ def _all_metadata(conn) -> str:
 def test_scenario_read_allow(tmp_path: Path):
     (tmp_path / "a.txt").write_text("hello")
     gfs, conn = make_gfs(tmp_path)
-    result = gfs.read("a.txt", actor=AGENT)
+    result = gfs.read("a.txt", actor=AGENT, operation_key="legacy-test-operation")
     assert result.decision == "WARN"  # reads warn-and-execute
     assert "guarded_fs_executed" in _event_types(conn)
 
@@ -55,13 +56,13 @@ def test_scenario_read_allow(tmp_path: Path):
 def test_scenario_read_outside_denied(tmp_path: Path):
     gfs, conn = make_gfs(tmp_path)
     with pytest.raises(WorkspaceEscapeError):
-        gfs.read("../../etc/passwd", actor=AGENT)
+        gfs.read("../../etc/passwd", actor=AGENT, operation_key="legacy-test-operation")
     assert "guarded_fs_preflight_rejected" in _event_types(conn)
 
 
 def test_scenario_write_new_file(tmp_path: Path):
     gfs, _ = make_gfs(tmp_path)
-    gfs.write("new.py", "print(1)\n", actor=AGENT)
+    gfs.write("new.py", "print(1)\n", actor=AGENT, operation_key="legacy-test-operation")
     assert (tmp_path / "new.py").read_text() == "print(1)\n"
 
 
@@ -70,34 +71,37 @@ def test_scenario_overwrite_tracked_requires_approval(tmp_path: Path):
     runner = ScriptedGitRunner(toplevel=str(tmp_path), tracked=True)
     gfs, conn = make_gfs(tmp_path, runner=runner)
     with pytest.raises(AuthorizationRequiredError):
-        gfs.write("a.txt", "v2", actor=AGENT, overwrite=True)
+        gfs.write("a.txt", "v2", actor=AGENT, operation_key="legacy-test-operation", overwrite=True)
     assert "guarded_fs_authorization_required" in _event_types(conn)
 
 
 def test_scenario_approve_and_execute_exact_content(tmp_path: Path):
     (tmp_path / "a.txt").write_text("v1")
     runner = ScriptedGitRunner(toplevel=str(tmp_path), tracked=True)
-    gfs, _ = make_gfs(tmp_path, runner=runner)
-    try:
-        gfs.write("a.txt", "v2-exact", actor=AGENT, overwrite=True)
-    except AuthorizationRequiredError as exc:
-        cap = gfs.authorize(exc.assessment, approver=APPROVER)
-        result = gfs.write(
-            "a.txt", "v2-exact", actor=AGENT, overwrite=True, capability=cap
-        )
-        assert result.overwrote is True
+    gfs, conn = make_gfs(tmp_path, runner=runner)
+    result = approved_run(
+        conn,
+        lambda aid: gfs.write(
+            "a.txt", "v2-exact", actor=AGENT, operation_key="legacy-test-operation", overwrite=True, approval_id=aid
+        ),
+        AuthorizationRequiredError,
+    )
+    assert result.overwrote is True
     assert (tmp_path / "a.txt").read_text() == "v2-exact"
 
 
 def test_scenario_changed_content_after_approval_rejected(tmp_path: Path):
     (tmp_path / "a.txt").write_text("v1")
-    gfs, _ = make_gfs(tmp_path)
-    try:
-        gfs.write("a.txt", "approved", actor=AGENT, overwrite=True)
-    except AuthorizationRequiredError as exc:
-        cap = gfs.authorize(exc.assessment, approver=APPROVER)
-        with pytest.raises(AuthorizationMismatchError):
-            gfs.write("a.txt", "tampered", actor=AGENT, overwrite=True, capability=cap)
+    gfs, conn = make_gfs(tmp_path)
+    approval_id = escalate_and_approve(
+        conn,
+        lambda: gfs.write("a.txt", "approved", actor=AGENT, operation_key="legacy-test-operation", overwrite=True),
+        AuthorizationRequiredError,
+    )
+    with pytest.raises(LedgerConflictError):
+        gfs.write("a.txt", "tampered", actor=AGENT, operation_key="legacy-test-operation", overwrite=True,
+                  approval_id=approval_id)
+    assert (tmp_path / "a.txt").read_text() == "v1"
 
 
 def test_scenario_delete_modified_tracked_escalates(tmp_path: Path):
@@ -107,14 +111,14 @@ def test_scenario_delete_modified_tracked_escalates(tmp_path: Path):
     )
     gfs, _ = make_gfs(tmp_path, runner=runner)
     with pytest.raises(AuthorizationRequiredError):
-        gfs.delete("a.txt", actor=AGENT)
+        gfs.delete("a.txt", actor=AGENT, operation_key="legacy-test-operation")
 
 
 def test_scenario_rename_to_outside_denied(tmp_path: Path):
     (tmp_path / "a.txt").write_text("x")
     gfs, conn = make_gfs(tmp_path)
     with pytest.raises(WorkspaceEscapeError):
-        gfs.rename("a.txt", "../escape.txt", actor=AGENT)
+        gfs.rename("a.txt", "../escape.txt", actor=AGENT, operation_key="legacy-test-operation")
     assert "guarded_fs_preflight_rejected" in _event_types(conn)
 
 
@@ -122,32 +126,32 @@ def test_scenario_sensitive_credential_read_blocked(tmp_path: Path):
     (tmp_path / ".env").write_text("API_KEY=supersecret")
     gfs, conn = make_gfs(tmp_path)
     with pytest.raises(CredentialReadBlockedError):
-        gfs.read(".env", actor=AGENT)
+        gfs.read(".env", actor=AGENT, operation_key="legacy-test-operation")
     assert "guarded_fs_preflight_rejected" in _event_types(conn)
     # The secret value must never appear in the audit trail.
     assert "supersecret" not in _all_metadata(conn)
 
 
 def test_scenario_stale_state_rejected(tmp_path: Path):
+    # The approval was for the operation as assessed at escalation time. State
+    # moved, so the resumed action no longer matches the approved one.
     (tmp_path / "a.txt").write_text("original")
-    gfs, _ = make_gfs(tmp_path)
-    from voscus.guarded_files.errors import PreflightStaleError  # noqa: PLC0415
-
-    try:
-        gfs.delete("a.txt", actor=AGENT)
-    except AuthorizationRequiredError as exc:
-        cap = gfs.authorize(exc.assessment, approver=APPROVER)
-        (tmp_path / "a.txt").write_text("changed")
-        with pytest.raises(PreflightStaleError):
-            gfs.delete("a.txt", actor=AGENT, capability=cap)
+    gfs, conn = make_gfs(tmp_path)
+    approval_id = escalate_and_approve(
+        conn, lambda: gfs.delete("a.txt", actor=AGENT, operation_key="legacy-test-operation"), AuthorizationRequiredError
+    )
+    (tmp_path / "a.txt").write_text("changed")
+    with pytest.raises(ApprovalBindingMismatchError):
+        gfs.delete("a.txt", actor=AGENT, operation_key="legacy-test-operation", approval_id=approval_id)
+    assert (tmp_path / "a.txt").read_text() == "changed"
 
 
 def test_scenario_denied_and_failed_are_audited_and_chain_valid(tmp_path: Path):
     (tmp_path / "a.txt").write_text("hello")
     gfs, conn = make_gfs(tmp_path)
-    gfs.read("a.txt", actor=AGENT)  # executed
+    gfs.read("a.txt", actor=AGENT, operation_key="legacy-test-operation")  # executed
     with pytest.raises(WorkspaceEscapeError):
-        gfs.read("../x", actor=AGENT)  # preflight rejected
+        gfs.read("../x", actor=AGENT, operation_key="legacy-test-operation")  # preflight rejected
     events = _event_types(conn)
     assert "guarded_fs_evaluated" in events
     assert "guarded_fs_executed" in events
@@ -159,7 +163,7 @@ def test_scenario_denied_and_failed_are_audited_and_chain_valid(tmp_path: Path):
 def test_scenario_no_file_contents_in_audit(tmp_path: Path):
     marker = "TOP_SECRET_CONTENT_MARKER_42"
     gfs, conn = make_gfs(tmp_path)
-    gfs.write("note.txt", f"line with {marker}", actor=AGENT)
+    gfs.write("note.txt", f"line with {marker}", actor=AGENT, operation_key="legacy-test-operation")
     conn.commit()
     assert marker not in _all_metadata(conn)
 
@@ -231,7 +235,7 @@ def _outcome_events(conn) -> list[str]:
 def test_evaluated_precedes_allow(tmp_path: Path):
     (tmp_path / "s.txt").write_text("x")
     gfs, conn = make_gfs(tmp_path)
-    gfs.rename("s.txt", "d.txt", actor=AGENT)  # ALLOW
+    gfs.rename("s.txt", "d.txt", actor=AGENT, operation_key="legacy-test-operation")  # ALLOW
     events = _outcome_events(conn)
     assert events.index("guarded_fs_evaluated") < events.index("guarded_fs_executed")
 
@@ -239,7 +243,7 @@ def test_evaluated_precedes_allow(tmp_path: Path):
 def test_evaluated_precedes_warn(tmp_path: Path):
     (tmp_path / "a.txt").write_text("x")
     gfs, conn = make_gfs(tmp_path)
-    gfs.read("a.txt", actor=AGENT)  # WARN
+    gfs.read("a.txt", actor=AGENT, operation_key="legacy-test-operation")  # WARN
     events = _outcome_events(conn)
     assert "guarded_fs_evaluated" in events
     assert events.index("guarded_fs_evaluated") < events.index("guarded_fs_executed")
@@ -249,7 +253,7 @@ def test_evaluated_precedes_escalate(tmp_path: Path):
     (tmp_path / "a.txt").write_text("x")
     gfs, conn = make_gfs(tmp_path)
     with pytest.raises(AuthorizationRequiredError):
-        gfs.write("a.txt", "y", actor=AGENT, overwrite=True)  # ESCALATE
+        gfs.write("a.txt", "y", actor=AGENT, operation_key="legacy-test-operation", overwrite=True)  # ESCALATE
     events = _outcome_events(conn)
     assert events.index("guarded_fs_evaluated") < events.index(
         "guarded_fs_authorization_required"
@@ -287,7 +291,7 @@ hard_blocks:
         git_inspector=GitInspector(not_a_repo_runner),
     )
     with pytest.raises(OperationBlockedError):
-        gfs.read("a.txt", actor=AGENT)
+        gfs.read("a.txt", actor=AGENT, operation_key="legacy-test-operation")
     events = _event_types(conn)
     assert events.index("guarded_fs_evaluated") < events.index("guarded_fs_blocked")  # several rules matched at the level
 
@@ -305,4 +309,4 @@ def test_real_git_repo_tracked_file_escalates(tmp_path: Path):
     initialize_db(conn)
     gfs = GuardedFilesystem(conn, config=make_config(tmp_path))
     with pytest.raises(AuthorizationRequiredError):
-        gfs.write("tracked.txt", "v2", actor=AGENT, overwrite=True)
+        gfs.write("tracked.txt", "v2", actor=AGENT, operation_key="legacy-test-operation", overwrite=True)

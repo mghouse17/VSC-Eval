@@ -13,6 +13,10 @@ Wire contract mirrors the shipped ``voscus_sdk`` executions resource:
   ``{"transition": <verb>}`` body field (server-owned CAS; no ``expected_status``).
 - ``GET /executions/<execution_id>`` — fetch the canonical execution record.
 
+Reconciliation is deliberately absent from the agent transition surface: an
+agent cannot supply the evidence that resolves its own uncertain mutation.
+Named operators use the separately authenticated recovery API.
+
 Request IDs are header-only (``X-Request-ID``); a body ``request_id`` is rejected
 as an unknown field. Transition-time ``metadata`` is not supported (metadata is
 create-only); ``mark_timed_out``/``mark_unknown`` accept no result/evidence fields.
@@ -31,18 +35,21 @@ from voscus.db import domain_store
 from voscus.db.errors import (
     ApprovalExpiredError,
     ApprovalRequiredError,
+    ExecutionDeadlineExceededError,
+    ExecutionLeaseBusyError,
+    ExecutionLeaseFencedError,
     ExecutionNotAuthorizedError,
     ExecutionNotFoundError,
+    ExecutionOutcomeUnknownError,
     ExecutionServiceError,
     ExecutionStaleStateError,
     ExecutionTransitionError,
     IdempotencyConflictError,
     ReauthorizationRequiredError,
 )
-from voscus.db.execution_service import ExecutionService
+from voscus.db.execution_service import ExecutionLease, ExecutionService
 from voscus.db.store import DatabaseError
 from voscus.domain_model.action import Action
-from voscus.domain_model.enums import ExecutionStatus
 from voscus.domain_model.execution import ExecutionValidationError
 from voscus.routes.support import (
     check_agent_api_key,
@@ -69,6 +76,14 @@ _CREATE_ALLOWED_FIELDS: frozenset[str] = frozenset(
 # most-specific first so ExecutionStaleStateError is matched before its parent
 # ExecutionTransitionError. Dispatch is by TYPE only — never str(exc).
 _SERVICE_ERROR_MAP: tuple[tuple[type[Exception], int, str, str], ...] = (
+    (ExecutionLeaseBusyError, 409, "execution_lease_busy",
+     "Another worker owns a live execution lease."),
+    (ExecutionLeaseFencedError, 409, "execution_lease_fenced",
+     "The execution lease is stale, expired, or replaced."),
+    (ExecutionDeadlineExceededError, 409, "execution_deadline_exceeded",
+     "The execution deadline has elapsed."),
+    (ExecutionOutcomeUnknownError, 409, "execution_outcome_unknown",
+     "Possibly dispatched work cannot be reclaimed."),
     (ExecutionStaleStateError, 409, "stale_execution_state",
      "The execution state changed before the transition was applied."),
     (ExecutionNotFoundError, 404, "execution_not_found", "Execution not found."),
@@ -133,13 +148,6 @@ def _opt_obj(data: dict[str, Any], key: str) -> dict[str, Any] | None:
     value = data[key]
     if not isinstance(value, dict):
         raise _BadRequest(f"{key} must be a JSON object")
-    return value
-
-
-def _req_bool(data: dict[str, Any], key: str) -> bool:
-    value = data.get(key)
-    if not isinstance(value, bool):
-        raise _BadRequest(f"{key} must be a boolean")
     return value
 
 
@@ -261,6 +269,36 @@ def _serialize(execution: Any, request_id: str) -> dict[str, Any]:
     return body
 
 
+def _serialize_lease(lease: ExecutionLease, request_id: str) -> dict[str, Any]:
+    return {
+        "execution_id": lease.execution_id,
+        "lease_owner": lease.lease_owner,
+        "fencing_token": lease.fencing_token,
+        "lease_expires_at": lease.lease_expires_at.isoformat(),
+        "execution_deadline_at": lease.execution_deadline_at.isoformat(),
+        "request_id": request_id,
+    }
+
+
+def _lease_from_data(
+    svc: ExecutionService, execution_id: str, data: dict[str, Any],
+) -> ExecutionLease:
+    value = data.get("lease")
+    if not isinstance(value, dict) or set(value) != {"lease_owner", "fencing_token"}:
+        raise _BadRequest(
+            "lease must contain exactly lease_owner and fencing_token"
+        )
+    owner = value.get("lease_owner")
+    token = value.get("fencing_token")
+    if not isinstance(owner, str) or not owner:
+        raise _BadRequest("lease_owner must be a non-empty string")
+    if isinstance(token, bool) or not isinstance(token, int) or token < 1:
+        raise _BadRequest("fencing_token must be a positive integer")
+    return svc.resolve_execution_lease(
+        execution_id, lease_owner=owner, fencing_token=token,
+    )
+
+
 def _map_service_error(exc: Exception, request_id: str):
     for exc_type, status, code, message in _SERVICE_ERROR_MAP:
         if isinstance(exc, exc_type):
@@ -279,12 +317,16 @@ def _do_authorize(svc: ExecutionService, eid: str, data: dict[str, Any], rid: st
 
 
 def _do_start(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
-    _check_allowed(data, ())
-    return svc.start_execution(eid, request_id=rid)
+    _check_allowed(data, ("lease",))
+    return svc.start_execution(
+        eid, request_id=rid, lease=_lease_from_data(svc, eid, data)
+    )
 
 
 def _do_complete(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
-    _check_allowed(data, ("succeeded", "result_summary", "result_reference", "observed_effects"))
+    _check_allowed(data, (
+        "succeeded", "result_summary", "result_reference", "observed_effects", "lease",
+    ))
     _check_succeeded(data, expected=True)
     return svc.complete_execution(
         eid,
@@ -292,11 +334,14 @@ def _do_complete(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str
         result_reference=_opt_str(data, "result_reference"),
         observed_effects=_opt_obj(data, "observed_effects"),
         request_id=rid,
+        lease=_lease_from_data(svc, eid, data),
     )
 
 
 def _do_fail(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
-    _check_allowed(data, ("succeeded", "failure_code", "failure_summary", "observed_effects"))
+    _check_allowed(data, (
+        "succeeded", "failure_code", "failure_summary", "observed_effects", "lease",
+    ))
     _check_succeeded(data, expected=False)
     return svc.fail_execution(
         eid,
@@ -304,6 +349,7 @@ def _do_fail(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
         failure_summary=_opt_str(data, "failure_summary"),
         observed_effects=_opt_obj(data, "observed_effects"),
         request_id=rid,
+        lease=_lease_from_data(svc, eid, data) if "lease" in data else None,
     )
 
 
@@ -314,40 +360,25 @@ def _do_cancel(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
 
 
 def _do_confirm_cancelled(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
-    _check_allowed(data, ("cancellation_reason",))
+    _check_allowed(data, ("cancellation_reason", "lease"))
     reason = _opt_str(data, "cancellation_reason") or "executor_confirmed"
     return svc.confirm_execution_cancelled(
-        eid, reason=reason, confirmed_by_executor=True, request_id=rid
+        eid, reason=reason, confirmed_by_executor=True, request_id=rid,
+        lease=_lease_from_data(svc, eid, data),
     )
 
 
 def _do_mark_timed_out(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
-    _check_allowed(data, ())
-    return svc.mark_execution_timed_out(eid, request_id=rid)
+    _check_allowed(data, ("lease",))
+    return svc.mark_execution_timed_out(
+        eid, request_id=rid, lease=_lease_from_data(svc, eid, data)
+    )
 
 
 def _do_mark_unknown(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
-    _check_allowed(data, ())
-    return svc.mark_execution_unknown(eid, request_id=rid)
-
-
-def _do_reconcile(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
-    _check_allowed(
-        data,
-        ("succeeded", "result_summary", "result_reference", "failure_code",
-         "failure_summary", "observed_effects"),
-    )
-    succeeded = _req_bool(data, "succeeded")
-    observed = ExecutionStatus.SUCCEEDED if succeeded else ExecutionStatus.FAILED
-    return svc.reconcile_execution(
-        eid,
-        observed_outcome=observed,
-        result_summary=_opt_str(data, "result_summary"),
-        result_reference=_opt_str(data, "result_reference"),
-        failure_code=_opt_str(data, "failure_code"),
-        failure_summary=_opt_str(data, "failure_summary"),
-        evidence=_opt_obj(data, "observed_effects"),
-        request_id=rid,
+    _check_allowed(data, ("lease",))
+    return svc.mark_execution_unknown(
+        eid, request_id=rid, lease=_lease_from_data(svc, eid, data)
     )
 
 
@@ -361,8 +392,11 @@ _TRANSITIONS: dict[str, _Transition] = {
     "confirm_cancelled": _do_confirm_cancelled,
     "mark_timed_out": _do_mark_timed_out,
     "mark_unknown": _do_mark_unknown,
-    "reconcile": _do_reconcile,
 }
+
+_ALWAYS_LEASED_TRANSITIONS = frozenset({
+    "start", "complete", "confirm_cancelled", "mark_timed_out", "mark_unknown",
+})
 
 
 # ---------------------------------------------------------------------------
@@ -479,6 +513,14 @@ def transition_execution_route(execution_id: str):
     if owner_err is not None:
         return owner_err
 
+    if (transition in _ALWAYS_LEASED_TRANSITIONS
+            or (transition == "fail" and execution.status.value == "executing")):
+        if "lease" not in data:
+            return request_id_error(
+                400, "execution_lease_required",
+                "A server-issued execution lease is required", request_id,
+            )
+
     try:
         updated = _TRANSITIONS[transition](svc, execution_id, data, request_id)
     except _BadRequest as exc:
@@ -500,6 +542,169 @@ def transition_execution_route(execution_id: str):
         return request_id_error(500, "internal_error", "An internal error occurred", request_id)
 
     return jsonify(_serialize(updated, request_id)), 200
+
+
+@executions_blueprint.post("/executions/<execution_id>/lease")
+def claim_execution_lease_route(execution_id: str):  # pylint: disable=too-many-locals,too-many-return-statements
+    """Claim authorized work after enforcing agent/action ownership."""
+    request_id, _header_present, rid_error = resolve_header_request_id()
+    if rid_error is not None:
+        return rid_error
+    auth = check_agent_api_key()
+    if auth.error is not None:
+        return inject_request_id(auth.error, request_id)
+    assert auth.principal is not None
+
+    req = load_json_object_request(required_fields=("lease_owner",))
+    if req.error is not None:
+        return inject_request_id(req.error, request_id)
+    data = req.data
+    assert data is not None
+    if set(data) != {"lease_owner"}:
+        return request_id_error(
+            400, "invalid_request", "Request contains unsupported fields", request_id,
+        )
+    try:
+        lease_owner = _req_str(data, "lease_owner")
+    except _BadRequest as exc:
+        return request_id_error(400, "invalid_request", exc.message, request_id)
+    if len(lease_owner) > 128 or not lease_owner.isascii() or not lease_owner.isprintable():
+        return request_id_error(
+            400, "invalid_request", "lease_owner must be printable ASCII at most 128 chars",
+            request_id,
+        )
+
+    svc, svc_err = _service(request_id)
+    if svc_err is not None:
+        return svc_err
+    try:
+        execution = svc.get_execution(execution_id)
+        _action, owner_err = _load_owned_action(
+            svc.connection, auth.principal.id, execution.action_id, request_id,
+        )
+        if owner_err is not None:
+            return owner_err
+        lease = svc.claim_execution(execution_id, lease_owner=lease_owner)
+    except (ExecutionServiceError, ExecutionTransitionError) as exc:
+        mapped = _map_service_error(exc, request_id)
+        return mapped or request_id_error(
+            500, "internal_error", "An internal error occurred", request_id,
+        )
+    except (DatabaseError, sqlite3.Error):
+        return request_id_error(500, "internal_error", "An internal error occurred", request_id)
+    return jsonify(_serialize_lease(lease, request_id)), 200
+
+
+@executions_blueprint.post("/executions/<execution_id>/lease/heartbeat")
+def heartbeat_execution_lease_route(execution_id: str):  # pylint: disable=too-many-locals,too-many-return-statements
+    """Renew the authenticated worker's current fenced lease."""
+    request_id, _header_present, rid_error = resolve_header_request_id()
+    if rid_error is not None:
+        return rid_error
+    auth = check_agent_api_key()
+    if auth.error is not None:
+        return inject_request_id(auth.error, request_id)
+    assert auth.principal is not None
+
+    req = load_json_object_request(required_fields=("lease",))
+    if req.error is not None:
+        return inject_request_id(req.error, request_id)
+    data = req.data
+    assert data is not None
+    if set(data) != {"lease"}:
+        return request_id_error(
+            400, "invalid_request", "Request contains unsupported fields", request_id,
+        )
+    svc, svc_err = _service(request_id)
+    if svc_err is not None:
+        return svc_err
+    try:
+        execution = svc.get_execution(execution_id)
+        _action, owner_err = _load_owned_action(
+            svc.connection, auth.principal.id, execution.action_id, request_id,
+        )
+        if owner_err is not None:
+            return owner_err
+        lease = _lease_from_data(svc, execution_id, data)
+        renewed = svc.heartbeat_execution(lease)
+    except _BadRequest as exc:
+        return request_id_error(400, "invalid_request", exc.message, request_id)
+    except (ExecutionServiceError, ExecutionTransitionError) as exc:
+        mapped = _map_service_error(exc, request_id)
+        return mapped or request_id_error(
+            500, "internal_error", "An internal error occurred", request_id,
+        )
+    except (DatabaseError, sqlite3.Error):
+        return request_id_error(500, "internal_error", "An internal error occurred", request_id)
+    return jsonify(_serialize_lease(renewed, request_id)), 200
+
+
+@executions_blueprint.post("/executions/<execution_id>/retry")
+def retry_execution_route(execution_id: str):
+    # pylint: disable=too-many-return-statements,too-many-locals,too-many-branches
+    """Create a new pending attempt through the authoritative state machine."""
+    request_id, _header_present, rid_error = resolve_header_request_id()
+    if rid_error is not None:
+        return rid_error
+    auth = check_agent_api_key()
+    if auth.error is not None:
+        return inject_request_id(auth.error, request_id)
+    assert auth.principal is not None
+
+    req = load_json_object_request(required_fields=())
+    if req.error is not None:
+        return inject_request_id(req.error, request_id)
+    data = req.data
+    assert data is not None
+    if set(data) - {"metadata"}:
+        return request_id_error(
+            400, "invalid_request", "Request contains unsupported fields", request_id,
+        )
+    try:
+        metadata = _opt_obj(data, "metadata")
+    except _BadRequest as exc:
+        return request_id_error(400, "invalid_request", exc.message, request_id)
+    idempotency_key = _idempotency_key()
+    if idempotency_key is None:
+        return request_id_error(
+            400, "idempotency_key_required",
+            "Idempotency-Key is required for execution retry", request_id,
+        )
+
+    svc, svc_err = _service(request_id)
+    if svc_err is not None:
+        return svc_err
+    try:
+        previous = svc.get_execution(execution_id)
+    except (DatabaseError, sqlite3.Error):
+        return request_id_error(500, "internal_error", "An internal error occurred", request_id)
+    if previous is None:
+        return request_id_error(404, "execution_not_found", "Execution not found", request_id)
+    _action, owner_err = _load_owned_action(
+        svc.connection, auth.principal.id, previous.action_id, request_id,
+    )
+    if owner_err is not None:
+        return owner_err
+
+    try:
+        retry = svc.create_retry(
+            execution_id, request_id=request_id, idempotency_key=idempotency_key,
+            metadata=metadata, actor=auth.principal.id,
+        )
+    except ExecutionValidationError:
+        return request_id_error(400, "invalid_request", "Request is not valid", request_id)
+    except (ExecutionServiceError, ExecutionTransitionError) as exc:
+        mapped = _map_service_error(exc, request_id)
+        if mapped is not None:
+            return mapped
+        return request_id_error(500, "internal_error", "An internal error occurred", request_id)
+    except (DatabaseError, sqlite3.Error):
+        return request_id_error(500, "internal_error", "An internal error occurred", request_id)
+
+    response = jsonify(_serialize(retry, request_id))
+    response.status_code = 201
+    response.headers["Location"] = f"/executions/{retry.execution_id}"
+    return response
 
 
 @executions_blueprint.get("/executions/<execution_id>")

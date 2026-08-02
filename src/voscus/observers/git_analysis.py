@@ -30,10 +30,14 @@ def analyze_git_commit(  # pylint: disable=too-many-arguments
         diff_text, limits, pre_truncated=pre_truncated, pre_stop_reason=pre_stop_reason
     )
     secrets = content_scan.scan_text(diff.added_content, limits)
-    paths = tuple(dict.fromkeys((*diff.files, *changed_paths)))
+    all_paths = tuple(dict.fromkeys((*diff.files, *changed_paths)))
+    path_limit_hit = len(all_paths) > limits.max_files
+    paths = all_paths[:limits.max_files]
     sensitive = sensitive_paths.classify_paths(paths, files_config)
-    truncated = diff.truncated or secrets.truncated
-    stop_reason = diff.stop_reason or secrets.stop_reason
+    truncated = diff.truncated or secrets.truncated or path_limit_hit
+    stop_reason = diff.stop_reason or secrets.stop_reason or (
+        "max_files" if path_limit_hit else None
+    )
     outcomes = {
         "diff_magnitude": "truncated" if diff.truncated else "completed",
         "credential_scan": "truncated" if secrets.truncated else "completed",

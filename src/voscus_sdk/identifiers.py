@@ -26,19 +26,12 @@ __all__ = [
     "uuid7",
     "generate_request_id",
     "generate_idempotency_key",
-    "generate_session_id",
-    "generate_run_id",
     "REQUEST_ID_PREFIX",
     "IDEMPOTENCY_KEY_PREFIX",
-    "SESSION_ID_PREFIX",
-    "RUN_ID_PREFIX",
 ]
 
 REQUEST_ID_PREFIX = "req_"
 IDEMPOTENCY_KEY_PREFIX = "idem_"
-# Prefixes for LOCAL-ONLY correlation ids (client-generated; never server-issued).
-SESSION_ID_PREFIX = "sess_"
-RUN_ID_PREFIX = "run_"
 
 # Bit layout of a UUIDv7 (RFC 9562 §5.7), most-significant bit first:
 #   48 bits  unix_ts_ms   — Unix epoch milliseconds
@@ -79,13 +72,3 @@ def generate_request_id() -> str:
 def generate_idempotency_key() -> str:
     """Return a fresh per-mutation idempotency key, ``idem_<uuidv7>``."""
     return f"{IDEMPOTENCY_KEY_PREFIX}{uuid7()}"
-
-
-def generate_session_id() -> str:
-    """Return a fresh LOCAL-ONLY session correlation id, ``sess_<uuidv7>``."""
-    return f"{SESSION_ID_PREFIX}{uuid7()}"
-
-
-def generate_run_id() -> str:
-    """Return a fresh LOCAL-ONLY run correlation id, ``run_<uuidv7>``."""
-    return f"{RUN_ID_PREFIX}{uuid7()}"

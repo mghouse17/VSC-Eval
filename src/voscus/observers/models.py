@@ -34,7 +34,8 @@ ACTIVE_ANALYZERS = ("credential_scan", "sensitive_path", "diff_magnitude", "shel
 
 # Fixed, documented vocabulary for scan_stop_reason (O3a).
 SCAN_STOP_REASONS = frozenset(
-    {"max_bytes", "max_lines", "max_matches", "timeout", "binary_file", "unsupported_encoding"}
+    {"max_bytes", "max_lines", "max_files", "max_matches", "timeout",
+     "binary_file", "unsupported_encoding"}
 )
 
 _DIGEST_KEY = {

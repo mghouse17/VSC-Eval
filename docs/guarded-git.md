@@ -1,7 +1,7 @@
 # Guarded Git
 
-`voscus.guarded_git` is an optional, **in-process** guarded connector for
-`git commit` and `git push`. Like `guarded_files` and `guarded_shell`, it
+`voscus.guarded_git` is an optional guarded connector for typed staging,
+`git commit`, and `git push`. Like `guarded_files` and `guarded_shell`, it
 independently observes trusted facts, builds a canonical `Action` with a
 `payload.requested` / `payload.observed` split, evaluates it against its **own**
 policy (`policies/git.yaml`) via `evaluate_action`, mints a single-use capability,
@@ -18,6 +18,7 @@ touch is a bounded, read-only `git ls-remote` used to observe the true remote ti
 
 ## Supported operations (Phase 3)
 
+- staging exact bytes for 1-50 explicit, existing regular files
 - `git commit` (including `--amend`)
 - `git push` of **exactly one** branch update (`<src>:refs/heads/<dst>`)
 
@@ -52,8 +53,11 @@ Through `AgentRuntime.execute(GitRuntimeConnector, request, context)`:
    reach policy: repository detected and not corrupt; the repository root is inside
    the workspace (else `RepositoryEscapeError`); HEAD is on a branch (else
    `DetachedHeadError`); the operation/flags are supported; refs/messages validate;
-   a normal commit has staged changes (else `NoStagedChangesError`); the remote is
-   allowlisted.
+   staging paths are contained regular files; a normal commit has staged changes
+   (else `NoStagedChangesError`); the remote
+   name, sole effective push URL, protocol, and host are allowlisted; and local
+   config cannot install URL rewrites, helpers, proxies, hooks, or protocol
+   overrides.
 2. **Observe** — independently derive the risk facts (below) into
    `payload.observed`, with `action_type = code_write`.
 3. **Decide + persist** — `evaluate_action` against `git.yaml`, then
@@ -64,6 +68,12 @@ Through `AgentRuntime.execute(GitRuntimeConnector, request, context)`:
    git-specific executor runs and verifies, then the terminal status is reported.
 
 ## Independent detection
+
+**Stage** binds the current index digest and the exact SHA-256 and executable mode
+of every selected file. It always requires operator approval. Execution writes
+blobs with filters disabled, prepares the replacement index under Git's exclusive
+`index.lock`, rechecks the original index digest, atomically installs it, and
+verifies the staged bytes. Shell-based `git add` remains structurally denied.
 
 **Commit** observes (from `git diff --cached --numstat`/`--name-status`,
 sensitivity classification, config thresholds): files changed, added/deleted/
@@ -109,14 +119,30 @@ is rejected (`PreflightStaleError`); an unverifiable/absent expectation escalate
 - **`shell=False`**, a fixed trusted `git` binary, validated argv, bounded output,
   a short timeout, `stdin=DEVNULL`, and **no credential prompts**
   (`GIT_TERMINAL_PROMPT=0`, no askpass, empty credential helper).
+- **Transport isolation** — ambient `GIT_*` and askpass controls are removed;
+  system/global Git config is disabled; the effective push URL is resolved before
+  `ls-remote`; `ext::`, file/local paths, embedded HTTPS credentials, query/
+  fragment redirects, unapproved protocols/hosts, multiple push URLs, URL
+  rewrites, `core.sshCommand`, helpers, proxies, and protocol overrides fail
+  closed. The same inspection runs again immediately before dispatch.
 - **Controlled hooks (D13)** — git runs with an empty `core.hooksPath`, so no
   uncontrolled repository hook (pre-commit/commit-msg/pre-push) executes during a
   guarded operation.
-- **TOCTOU revalidation** — before running, the executor re-runs preflight and
-  requires both fingerprints to match: a commit re-`write-tree`s (staged content
-  must be unchanged); a push re-reads the remote (the tip must still equal
-  `approved_remote_oid`, and any force-with-lease is re-validated). A mismatch is
-  rejected as stale.
+- **Frozen commit execution** — before running, the executor re-runs preflight
+  and requires both fingerprints to match. It materializes the approved tree into
+  a private temporary index, verifies that index writes the approved tree, and
+  creates the commit with `commit-tree`; the live index and working tree are never
+  inputs. A file staged after revalidation remains staged but cannot enter the
+  commit. Amend parent OIDs come from the immutable approved commit object and are
+  included in the assessment fingerprint; replacement objects are disabled.
+- **Atomic ref fencing** — the commit becomes visible only through
+  `update-ref <branch> <new> <approved-old>`. A concurrent branch movement makes
+  this compare-and-swap fail and is never overwritten. Hooks, filters, external
+  diff/textconv, merge drivers, attributes, editors, and signing are not invoked
+  by the plumbing path; related execution-capable repository config is rejected.
+- **Push TOCTOU revalidation** — a push re-reads its source, effective remote
+  configuration, and remote tip immediately before dispatch. The tip must still
+  equal `approved_remote_oid`, and force-with-lease is revalidated.
 - **Post-execution verification** — a commit is confirmed by HEAD advancing, the
   new tree equalling the approved staged tree, and the parent relationship matching
   (an `--amend` keeps the replaced commit's parents); a push is confirmed by the
@@ -142,8 +168,13 @@ operation stays unambiguous and `verify_audit_chain` stays valid.
 `GuardedGitConfig` wraps a `GuardedFilesystemConfig` (workspace containment + path/
 sensitivity reuse) and adds `VOSCUS_GIT_*`: policy path, `protected_branches`
 (canonical refs, glob-matched; default `refs/heads/main,refs/heads/master`),
-`remote_names` allowlist, `ls-remote`/command timeouts, output cap, large-commit /
-large-push thresholds, and capability TTLs. Enabled by `VOSCUS_WORKSPACE_ROOT`;
+`remote_names` allowlist, `remote_protocols` (default `https,ssh`), required
+`remote_hosts` exact/wildcard allowlist, `ls-remote`/command timeouts, output cap,
+large-commit / large-push thresholds, server-owned commit author name/email, and
+capability TTLs. Repository `user.name`/`user.email` never select the guarded
+commit identity. Production never
+enables local remotes; an empty host allowlist makes network pushes fail closed.
+Enabled by `VOSCUS_WORKSPACE_ROOT`;
 `from_config` fails closed (`CapabilityUnavailableError`) when the workspace is
 unset. Git handles no secrets, so there is no HMAC key or environment allowlist.
 
@@ -152,7 +183,8 @@ unset. Git handles no secrets, so there is no HMAC key or environment allowlist.
 `GuardedGitError(ValueError)` with stable `code`s: `not_a_repository`,
 `corrupt_repository`, `repository_escape`, `detached_head`,
 `unsupported_git_operation`, `invalid_git_argument`, `no_staged_changes`,
-`remote_unverified`, `remote_not_configured`, `operation_blocked`,
+`remote_unverified`, `remote_not_configured`, `unsafe_remote`,
+`unsafe_git_configuration`, `operation_blocked`,
 `authorization_required`, `authorization_mismatch`, `authorization_expired`,
 `authorization_already_used`, `preflight_stale`, `capability_unavailable`,
 `execution_failed`. Through the runtime, an escalated approval that is rejected/

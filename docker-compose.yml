@@ -45,5 +45,50 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  # Automatic recovery for operations stranded by a lost owner or a crash.
+  # A one-shot command is not automatic recovery, so this runs continuously.
+  #
+  # It is a SEPARATE PROCESS on purpose: create_app hard-fails on
+  # VOSCUS_WORKERS>1, and a background thread inside the web process would be a
+  # second concurrent writer racing the compare-and-swap state machine on one
+  # connection. Contending at the SQLite level instead is what the WAL +
+  # busy_timeout substrate exists to make safe.
+  #
+  # It is also a designated NON-MIGRATOR: depends_on gives ordering but not
+  # readiness, so the process itself waits for the required schema version and
+  # exits rather than operating against an older one.
+  voscus-reconciler:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - python
+      - -m
+      - voscus.reconcile
+      - --loop
+      - --interval
+      - "30"
+    environment:
+      VOSCUS_DB_PATH: /app/data/voscus.db
+      VOSCUS_ENV: ${VOSCUS_ENV:-local}
+    volumes:
+      # The SAME named volume as the web service: both processes work on one
+      # database file, which is the entire point of the substrate work.
+      - voscus_data:/app/data
+    depends_on:
+      voscus:
+        condition: service_healthy
+    healthcheck:
+      # Health is a RECENT SUCCESSFUL SWEEP, not process liveness. A hung
+      # process still exists; it just stops sweeping, and a liveness-only probe
+      # would report it healthy forever.
+      test: ["CMD", "python", "-m", "voscus.reconcile", "--health",
+             "--max-sweep-age", "180"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
 volumes:
   voscus_data:

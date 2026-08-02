@@ -85,6 +85,34 @@ def test_diff_line_limit_truncates():
     assert analysis.truncated is True and analysis.stop_reason == "max_lines"
 
 
+def test_diff_file_limit_stops_parsing_and_fails_closed():
+    diff = "".join(
+        f"diff --git a/f{i}.txt b/f{i}.txt\n--- a/f{i}.txt\n+++ b/f{i}.txt\n+x{i}\n"
+        for i in range(4)
+    )
+    analysis = analyze_staged_diff(diff, ObserverLimits(max_files=2))
+    assert analysis.files == ("f0.txt", "f1.txt")
+    assert analysis.truncated is True
+    assert analysis.stop_reason == "max_files"
+
+
+def test_changed_path_file_limit_is_enforced_even_if_diff_omits_paths():
+    findings = TrustedObserverService(ObserverLimits(max_files=2)).inspect_git_operation(
+        diff_text="", changed_paths=[
+            ".github/workflows/a.yml",
+            ".github/workflows/b.yml",
+            ".github/workflows/c.yml",
+        ],
+    )
+    assert findings.files_changed == 2
+    assert findings.target_files == (
+        ".github/workflows/a.yml", ".github/workflows/b.yml",
+    )
+    assert findings.scan_truncated is True
+    assert findings.scan_stop_reason == "max_files"
+    assert findings.observation_kwargs()["files_changed_complete"] is False
+
+
 # --- shell analysis ----------------------------------------------------------
 
 @pytest.mark.parametrize(

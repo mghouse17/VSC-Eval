@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import time
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -76,15 +78,49 @@ class ExecutionTransitionError(DomainModelError):
 
 # UUIDv7 is time-ordered (monotonic-ish, index-friendly) and is used for every
 # NEW Phase 1 canonical identifier, per docs/domain-model.md "Identifier
-# Strategy" — the stack (Python 3.14) supports uuid.uuid7() natively. This is
-# deliberately independent from voscus.engine.action_schema.Action.id, which
-# stays UUIDv4 (Phase 0 is frozen and not rewritten); the canonical Action's
-# action_id is generated with uuid7() and is passed as the engine Action's
-# `id` field on conversion — the engine accepts any UUID and does not
-# constrain its version.
+# Strategy". This is deliberately independent from
+# voscus.engine.action_schema.Action.id, which stays UUIDv4 (Phase 0 is frozen
+# and not rewritten); the canonical Action's action_id is generated with
+# uuid7() and is passed as the engine Action's `id` field on conversion — the
+# engine accepts any UUID and does not constrain its version.
+#
+# PORTABILITY: uuid.uuid7() is Python 3.14+, but the Dockerfile and the CI
+# matrix both pin 3.12, so calling it made the deployed image and the pipeline
+# unable to mint a single domain identifier. The generator below is hand-rolled
+# per RFC 9562 §5.7 and runs on every supported interpreter.
+#
+# This duplicates voscus_sdk.identifiers.uuid7 ON PURPOSE. The repository
+# enforces a hard import boundary in both directions — the SDK never imports
+# voscus.*, and the server never imports voscus_sdk — so a shared helper is not
+# expressible. The two copies must stay behaviourally identical; both carry this
+# note. See tests/test_domain_model_identifiers.py, which asserts they agree.
+_UUID7_VERSION = 0x7
+_UUID7_VARIANT_RFC4122 = 0b10
+
+
+def uuid7() -> uuid.UUID:
+    """Return a new time-ordered RFC 9562 UUIDv7.
+
+    Bit layout, most-significant first: 48 bits unix_ts_ms, 4 bits version
+    (0b0111), 12 bits rand_a, 2 bits variant (0b10), 62 bits rand_b.
+    """
+    unix_ts_ms = time.time_ns() // 1_000_000
+    # 74 random bits: 12 for rand_a, 62 for rand_b. Draw 10 bytes (80 bits).
+    rand = int.from_bytes(os.urandom(10), "big")
+    rand_a = (rand >> 62) & 0xFFF
+    rand_b = rand & ((1 << 62) - 1)
+
+    value = (unix_ts_ms & ((1 << 48) - 1)) << 80
+    value |= _UUID7_VERSION << 76
+    value |= rand_a << 64
+    value |= _UUID7_VARIANT_RFC4122 << 62
+    value |= rand_b
+    return uuid.UUID(int=value)
+
+
 def new_id() -> str:
     """Return a new UUIDv7 identifier string for a canonical domain object."""
-    return str(uuid.uuid7())
+    return str(uuid7())
 
 
 def validate_id(

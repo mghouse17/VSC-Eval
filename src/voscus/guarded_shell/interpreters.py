@@ -9,6 +9,7 @@ are classified ``NOT_INTERPRETER`` and are unaffected.
 from __future__ import annotations
 
 import os
+import re
 
 from voscus.guarded_shell.models import SHELL_INTERPRETERS, InterpreterMode
 
@@ -25,6 +26,7 @@ _SHELL_COMMAND_FLAGS = frozenset({"-c", "/c", "-command", "/command"})
 _INLINE_FLAGS = frozenset({"-c", "-e", "--eval", "-r"})
 # Benign info flags: a flag-only invocation of these exits immediately (not a REPL).
 _INFO_FLAGS = frozenset({"--version", "-v", "-V", "-VV", "--help", "-h", "/?"})
+_VERSIONED_PYTHON = re.compile(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?\Z")
 
 
 def _only_info_flags(arguments: tuple[str, ...]) -> bool:
@@ -33,6 +35,11 @@ def _only_info_flags(arguments: tuple[str, ...]) -> bool:
 
 def _basename(executable: str) -> str:
     return os.path.basename(executable).lower()
+
+
+def _is_language_interpreter(name: str) -> bool:
+    """Recognize fixed names and version-qualified Python executables."""
+    return name in LANGUAGE_INTERPRETERS or _VERSIONED_PYTHON.fullmatch(name) is not None
 
 
 def classify(  # pylint: disable=too-many-return-statements
@@ -49,7 +56,7 @@ def classify(  # pylint: disable=too-many-return-statements
         # high-risk (it may read a script path or start interactively); treat as
         # interactive so it is BLOCKed rather than mis-assessed.
         return InterpreterMode.INTERACTIVE
-    if name in LANGUAGE_INTERPRETERS:
+    if _is_language_interpreter(name):
         if any(a in _INLINE_FLAGS for a in arguments):
             return InterpreterMode.INLINE_CODE
         if "-m" in arguments:

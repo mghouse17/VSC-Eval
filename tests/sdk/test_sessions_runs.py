@@ -1,176 +1,149 @@
-"""Local-only Session/Run lifecycle: field preservation, terminal immutability, no HTTP."""
+"""Live typed Session/Run SDK resource coverage."""
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import json
 
 import httpx
 import pytest
 
 from tests.sdk.support import make_client
-from voscus_sdk import Run, RunStatus, Session, SessionStatus
+from voscus_sdk import RunStatus, SessionStatus
 from voscus_sdk.exceptions import VoscusValidationError
-from voscus_sdk.resources.runs import RunsResource
-from voscus_sdk.resources.sessions import SessionsResource
 
 
-def _boom_handler(_request: httpx.Request) -> httpx.Response:
-    raise AssertionError("local sessions/runs must never perform HTTP")
+def _session_body(status="active", completed_at=None):
+    return {
+        "session_id": "019f0000-0000-7000-8000-000000000001",
+        "agent_name": "codex", "status": status,
+        "started_at": "2026-08-02T12:00:00+00:00",
+        "completed_at": completed_at, "metadata": {"repo": "x"},
+        "request_id": "req-session",
+    }
 
 
-# ---------------------------------------------------------------------------
-# No HTTP is ever performed by the local resources
-# ---------------------------------------------------------------------------
+def _run_body(status="running", completed_at=None, summary=None):
+    return {
+        "run_id": "019f0000-0000-7000-8000-000000000002",
+        "session_id": "019f0000-0000-7000-8000-000000000001",
+        "objective": "remediate", "status": status,
+        "started_at": "2026-08-02T12:01:00+00:00",
+        "completed_at": completed_at, "summary": summary,
+        "metadata": {"chunk": 1}, "request_id": "req-run",
+    }
 
 
-def test_sessions_and_runs_never_perform_http():
-    # The client's transport raises on any request; local calls must not touch it.
-    with make_client(_boom_handler) as client:
-        session = client.start_session(agent_name="claude-code", metadata={"repo": "x"})
-        run = client.start_run(session=session, objective="do a thing")
-        client.complete_run(run, status=RunStatus.SUCCEEDED, summary="ok")
-        client.complete_session(session, status=SessionStatus.ENDED)
+def test_live_session_run_workflow_uses_authenticated_scoped_idempotent_routes():
+    captured = []
 
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request.method, request.url.path, dict(request.headers),
+                         json.loads(request.content) if request.content else None))
+        if request.url.path == "/sessions" and request.method == "POST":
+            return httpx.Response(201, json=_session_body())
+        if request.url.path.endswith("/runs"):
+            return httpx.Response(201, json=_run_body())
+        if request.url.path.startswith("/runs/"):
+            return httpx.Response(200, json=_run_body(
+                "succeeded", "2026-08-02T12:02:00+00:00", "done",
+            ))
+        return httpx.Response(200, json=_session_body(
+            "ended", "2026-08-02T12:03:00+00:00",
+        ))
 
-# ---------------------------------------------------------------------------
-# Construction & id shape
-# ---------------------------------------------------------------------------
+    with make_client(handler, default_project_id="project-1") as client:
+        session = client.start_session(
+            agent_name="codex", metadata={"repo": "x"},
+            idempotency_key="session-start",
+        )
+        run = client.start_run(
+            session=session, objective="remediate", metadata={"chunk": 1},
+            idempotency_key="run-start",
+        )
+        done = client.complete_run(
+            run, status=RunStatus.SUCCEEDED, summary="done",
+            idempotency_key="run-complete",
+        )
+        ended = client.complete_session(
+            session, status=SessionStatus.ENDED,
+            idempotency_key="session-complete",
+        )
 
-
-def test_start_session_id_shape_and_status():
-    session = SessionsResource().start(agent_name="agent-x")
-    assert session.session_id.startswith("sess_")
     assert session.status is SessionStatus.ACTIVE
-    assert session.completed_at is None
+    assert run.status is RunStatus.RUNNING and run.session_id == session.session_id
+    assert done.status is RunStatus.SUCCEEDED and done.summary == "done"
+    assert ended.status is SessionStatus.ENDED and ended.is_terminal
+    assert [item[1] for item in captured] == [
+        "/sessions", f"/sessions/{session.session_id}/runs",
+        f"/runs/{run.run_id}", f"/sessions/{session.session_id}",
+    ]
+    assert [item[2]["idempotency-key"] for item in captured] == [
+        "session-start", "run-start", "run-complete", "session-complete",
+    ]
+    assert all(item[2]["x-voscus-project-id"] == "project-1" for item in captured)
+    assert all(item[2]["authorization"] == "Bearer super-secret-agent-key"
+               for item in captured)
 
 
-def test_start_run_accepts_session_model_and_stores_parent_id():
-    session = SessionsResource().start(agent_name="agent-x")
-    run = RunsResource().start(session=session, objective="update config")
-    assert run.run_id.startswith("run_")
-    assert run.session_id == session.session_id
-    assert run.status is RunStatus.RUNNING
+def test_get_methods_parse_server_records_without_mutation_keys():
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path.startswith("/sessions/"):
+            return httpx.Response(200, json=_session_body())
+        return httpx.Response(200, json=_run_body())
+
+    with make_client(handler) as client:
+        session = client.sessions.get("session-id")
+        run = client.runs.get("run-id")
+    assert session.agent_name == "codex" and run.objective == "remediate"
+    assert all("Idempotency-Key" not in request.headers for request in requests)
 
 
-def test_start_run_rejects_raw_session_id():
-    with pytest.raises(VoscusValidationError):
-        RunsResource().start(session="sess_123", objective="x")  # type: ignore[arg-type]
+def test_client_side_model_and_terminal_validation_happens_before_http():
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(500)
+
+    with make_client(handler) as client:
+        with pytest.raises(VoscusValidationError):
+            client.start_session(agent_name="")
+        with pytest.raises(VoscusValidationError):
+            client.runs.start(session="raw-id", objective="x")  # type: ignore[arg-type]
+        session = client.sessions.get  # keep the live resource type exercised
+        assert callable(session)
+    assert calls == 0
 
 
-def test_metadata_is_copied_not_aliased():
-    original = {"k": "v"}
-    session = SessionsResource().start(agent_name="a", metadata=original)
-    original["k"] = "mutated"
-    assert session.metadata == {"k": "v"}  # snapshot, not aliased
+def test_unknown_server_lifecycle_status_fails_closed():
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={**_session_body(), "status": "invented"})
+
+    with make_client(handler) as client:
+        with pytest.raises(VoscusValidationError):
+            client.sessions.get("session-id")
 
 
-# ---------------------------------------------------------------------------
-# Completion: model-only, field-preserving
-# ---------------------------------------------------------------------------
+def test_decision_request_transmits_server_lifecycle_linkage_and_scope():
+    captured = {}
 
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        captured["scope"] = request.headers.get("X-Voscus-Project-ID")
+        from tests.sdk.support import evaluation_body  # pylint: disable=import-outside-toplevel
+        return httpx.Response(200, json=evaluation_body())
 
-def test_complete_rejects_non_model_input():
-    with pytest.raises(VoscusValidationError):
-        SessionsResource().complete("sess_1")  # type: ignore[arg-type]
-    with pytest.raises(VoscusValidationError):
-        RunsResource().complete("run_1", status=RunStatus.SUCCEEDED)  # type: ignore[arg-type]
-
-
-def test_session_completion_preserves_all_fields():
-    res = SessionsResource()
-    session = res.start(agent_name="agent-x", metadata={"a": 1})
-    ended = res.complete(session, status=SessionStatus.ENDED)
-    assert ended.session_id == session.session_id
-    assert ended.agent_name == session.agent_name
-    assert ended.started_at == session.started_at
-    assert dict(ended.metadata) == {"a": 1}
-    assert ended.status is SessionStatus.ENDED
-    assert ended.completed_at is not None
-
-
-def test_run_completion_preserves_all_fields():
-    session = SessionsResource().start(agent_name="agent-x")
-    res = RunsResource()
-    run = res.start(session=session, objective="obj", metadata={"b": 2})
-    done = res.complete(run, status=RunStatus.SUCCEEDED, summary="done")
-    assert done.run_id == run.run_id
-    assert done.session_id == run.session_id
-    assert done.objective == "obj"
-    assert done.started_at == run.started_at
-    assert dict(done.metadata) == {"b": 2}
-    assert done.status is RunStatus.SUCCEEDED
-    assert done.summary == "done"
-
-
-def test_completion_requires_terminal_status():
-    session = SessionsResource().start(agent_name="a")
-    with pytest.raises(VoscusValidationError):
-        SessionsResource().complete(session, status=SessionStatus.ACTIVE)
-    run_session = SessionsResource().start(agent_name="a")
-    run = RunsResource().start(session=run_session, objective="o")
-    with pytest.raises(VoscusValidationError):
-        RunsResource().complete(run, status=RunStatus.RUNNING)
-
-
-# ---------------------------------------------------------------------------
-# Terminal-state immutability (round-3 #1)
-# ---------------------------------------------------------------------------
-
-
-def test_session_same_status_completion_returns_same_object():
-    res = SessionsResource()
-    ended = res.complete(res.start(agent_name="a"), status=SessionStatus.ENDED)
-    assert res.complete(ended, status=SessionStatus.ENDED) is ended
-
-
-def test_run_same_status_completion_returns_same_object():
-    session = SessionsResource().start(agent_name="a")
-    res = RunsResource()
-    done = res.complete(
-        res.start(session=session, objective="o"), status=RunStatus.SUCCEEDED, summary="s"
-    )
-    assert res.complete(done, status=RunStatus.SUCCEEDED) is done
-
-
-def test_session_different_terminal_status_raises():
-    res = SessionsResource()
-    ended = res.complete(res.start(agent_name="a"), status=SessionStatus.ENDED)
-    with pytest.raises(VoscusValidationError):
-        res.complete(ended, status=SessionStatus.EXPIRED)
-
-
-def test_run_different_terminal_status_raises():
-    session = SessionsResource().start(agent_name="a")
-    res = RunsResource()
-    done = res.complete(res.start(session=session, objective="o"), status=RunStatus.SUCCEEDED)
-    with pytest.raises(VoscusValidationError):
-        res.complete(done, status=RunStatus.FAILED)
-
-
-def test_repeated_completion_preserves_completed_at_and_summary():
-    # Use a controllable clock so a second completion attempt would differ if it ran.
-    times = iter([datetime(2026, 7, 22, 12, 0, 0, tzinfo=UTC),
-                  datetime(2026, 7, 22, 13, 0, 0, tzinfo=UTC)])
-
-    def clock() -> datetime:
-        return next(times)
-
-    session = SessionsResource().start(agent_name="a")
-    res = RunsResource(clock=clock)
-    done = res.complete(
-        res.start(session=session, objective="o"), status=RunStatus.SUCCEEDED, summary="first"
-    )
-    original_completed_at = done.completed_at
-    again = res.complete(done, status=RunStatus.SUCCEEDED)  # same status → unchanged
-    assert again is done
-    assert again.completed_at == original_completed_at
-    assert again.summary == "first"
-
-
-def test_is_terminal_property():
-    assert not SessionsResource().start(agent_name="a").is_terminal
-    session = SessionsResource().start(agent_name="a")
-    assert isinstance(session, Session)
-    run = RunsResource().start(session=session, objective="o")
-    assert isinstance(run, Run)
-    assert not run.is_terminal
+    with make_client(handler) as client:
+        client.request_decision(
+            {"agent_id": "test-agent"}, session_id="session-1", run_id="run-1",
+            idempotency_key="decision-1", project_id="project-1",
+        )
+    assert captured["body"] == {
+        "action": {"agent_id": "test-agent"},
+        "session_id": "session-1", "run_id": "run-1",
+    }
+    assert captured["scope"] == "project-1"

@@ -302,14 +302,75 @@ def test_compose_defines_healthcheck():
     assert "policy" in command and "loaded" in command
 
 
-def test_compose_does_not_define_multiple_replicas():
+def test_compose_defines_exactly_the_expected_services():
+    """One web service and one reconciler — no more.
+
+    This previously asserted a single service on the grounds that "exactly one
+    application service may write the SQLite database". That constraint was
+    correct while connections set only `PRAGMA foreign_keys` (audit P1-21): a
+    second writer was genuinely unsafe. The substrate now applies WAL and
+    busy_timeout to every connection and the reconciler is a deliberate second
+    writer, proven by tests/test_sqlite_substrate.py's real two-process
+    contention test. The invariant that still holds — and that this test now
+    pins — is that the set of writers is exactly these two, and neither is
+    replicated.
+    """
     compose = _compose()
-    assert list(compose["services"].keys()) == ["voscus"], (
-        "exactly one application service may write the SQLite database"
-    )
+    assert sorted(compose["services"].keys()) == ["voscus", "voscus-reconciler"]
     for service in compose["services"].values():
         replicas = service.get("deploy", {}).get("replicas", 1)
         assert replicas == 1
+
+
+def test_only_the_web_service_serves_http():
+    """The reconciler must not expose a port; it is not a network service."""
+    compose = _compose()
+    assert "ports" in compose["services"]["voscus"]
+    assert "ports" not in compose["services"]["voscus-reconciler"]
+
+
+def test_reconciler_shares_the_web_service_data_volume():
+    """Both processes must work on the same database file."""
+    compose = _compose()
+    web = compose["services"]["voscus"]["volumes"]
+    reconciler = compose["services"]["voscus-reconciler"]["volumes"]
+
+    def _named_mounts(volumes):
+        found = set()
+        for entry in volumes:
+            if isinstance(entry, str) and entry.startswith("voscus_data:"):
+                found.add(entry.split(":")[1])
+        return found
+
+    assert _named_mounts(web) == _named_mounts(reconciler) == {"/app/data"}
+
+
+def test_reconciler_healthcheck_is_sweep_based_not_liveness():
+    """A hung-but-running process must fail the probe."""
+    service = _compose()["services"]["voscus-reconciler"]
+    test = service["healthcheck"]["test"]
+    joined = " ".join(test) if isinstance(test, list) else str(test)
+    assert "voscus.reconcile" in joined
+    assert "--health" in joined
+    assert "--max-sweep-age" in joined
+
+
+def test_reconciler_runs_the_loop_not_a_one_shot():
+    """A one-shot command is not automatic recovery."""
+    command = _compose()["services"]["voscus-reconciler"]["command"]
+    joined = " ".join(command) if isinstance(command, list) else str(command)
+    assert "--loop" in joined
+    assert "--once" not in joined
+
+
+def test_reconciler_does_not_hardcode_secrets():
+    env = _compose()["services"]["voscus-reconciler"].get("environment", {})
+    for key, value in env.items():
+        if key.startswith("VOSCUS_") and "${" in str(value):
+            assert str(value).endswith("}"), key
+    assert "VOSCUS_ADMIN_KEY" not in env, (
+        "the reconciler needs no admin credential"
+    )
 
 
 def test_compose_does_not_enable_debug_or_env_file():
@@ -422,12 +483,14 @@ def _docker_ready() -> bool:
         return False
     try:
         info = subprocess.run(
-            ["docker", "info"], capture_output=True, timeout=30, check=False
+            ["docker", "info"], capture_output=True, timeout=30, check=False,
+            stdin=subprocess.DEVNULL,
         )
         if info.returncode != 0:
             return False
         compose = subprocess.run(
-            ["docker", "compose", "version"], capture_output=True, timeout=30, check=False
+            ["docker", "compose", "version"], capture_output=True, timeout=30,
+            check=False, stdin=subprocess.DEVNULL,
         )
         return compose.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
@@ -489,6 +552,7 @@ def _compose_run(ctx, args, timeout=180):
         check=False,
         cwd=str(_REPO_ROOT),
         env=ctx["env"],
+        stdin=subprocess.DEVNULL,
     )
 
 
@@ -527,6 +591,7 @@ def _wait_for_healthy(ctx, timeout=120) -> None:
         inspect = subprocess.run(
             ["docker", "inspect", "--format", "{{.State.Health.Status}}", container],
             capture_output=True, text=True, timeout=30, check=False, env=ctx["env"],
+            stdin=subprocess.DEVNULL,
         )
         status = inspect.stdout.strip()
         if status == "healthy":

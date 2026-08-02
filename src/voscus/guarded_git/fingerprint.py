@@ -16,6 +16,8 @@ from typing import Any
 
 from voscus.guarded_git.models import (
     CommitObservation,
+    GitStageRequest,
+    StageObservation,
     GitCommitRequest,
     GitPushRequest,
     PushObservation,
@@ -24,6 +26,8 @@ from voscus.guarded_git.models import (
 
 __all__ = [
     "commit_request_fingerprint",
+    "stage_request_fingerprint",
+    "stage_assessment_fingerprint",
     "commit_assessment_fingerprint",
     "push_request_fingerprint",
     "push_assessment_fingerprint",
@@ -54,6 +58,7 @@ def commit_assessment_fingerprint(observation: CommitObservation) -> str:
             "operation": "commit",
             "branch": observation.branch,
             "head_before": observation.head_before,
+            "parent_oids": list(observation.parent_oids),
             "staged_tree_oid": observation.staged_tree_oid,
             "message_digest": observation.message_digest,
             "amend": observation.amend,
@@ -99,3 +104,15 @@ def push_assessment_fingerprint(observation: PushObservation) -> str:
             "force_intent": update.force_intent,
         }
     )
+def stage_request_fingerprint(request: GitStageRequest) -> str:
+    """Fingerprint caller-selected paths without trusting their file state."""
+    return _digest({"operation": "stage", "paths": list(request.paths)})
+
+
+def stage_assessment_fingerprint(observation: StageObservation) -> str:
+    """Bind the live index and exact bytes/modes that may be staged."""
+    return _digest({
+        "operation": "stage", "branch": observation.branch,
+        "index_sha256": observation.index_sha256,
+        "files": [list(item) for item in observation.files],
+    })

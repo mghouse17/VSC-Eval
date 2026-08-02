@@ -6,12 +6,12 @@ Maps each execution lifecycle operation to its REST endpoint:
 - ``get``      -> ``GET  /executions/{execution_id}``          (live)
 - transitions  -> ``PATCH /executions/{execution_id}`` with a ``transition`` verb
   (``authorize``/``start``/``complete``/``fail``/``cancel``/``confirm_cancelled``/
-  ``mark_timed_out``/``mark_unknown``/``reconcile``)                 (live)
-- ``retry``    -> ``POST /executions/{execution_id}/retry``    (server route pending — 404)
+  ``mark_timed_out``/``mark_unknown``)                               (live)
+- ``retry``    -> ``POST /executions/{execution_id}/retry``          (live)
 
 Two high-level helpers compose these primitives:
 
-- ``report_started`` -> ``create`` → ``authorize`` → ``start`` (returns the
+- ``report_started`` -> ``create`` → ``authorize`` → ``claim`` → ``start`` (returns the
   server-confirmed EXECUTING execution; never fabricated). There is **no rollback**
   on partial progress; any partial state is server-visible and resolved via the
   canonical lifecycle.
@@ -30,6 +30,8 @@ matrix and route limitations in ``src/voscus_sdk/README.md``.
 
 from __future__ import annotations
 
+import hashlib
+from dataclasses import replace
 from typing import Any, Mapping
 
 from voscus_sdk.exceptions import VoscusValidationError
@@ -38,6 +40,7 @@ from voscus_sdk.models.executions import (
     REPORTABLE_EXECUTION_STATUSES,
     Execution,
     ExecutionCreateRequest,
+    ExecutionLease,
     ExecutionResultRequest,
     ExecutionStatus,
 )
@@ -85,10 +88,7 @@ def _put(target: dict[str, Any], key: str, value: Any) -> None:
 
 
 class Executions(Resource):
-    """Client for the (future) executions endpoints.
-
-    Requires a future server route — see module docstring.
-    """
+    """Client for the live execution lifecycle and worker-lease endpoints."""
 
     def create(
         self,
@@ -118,24 +118,49 @@ class Executions(Resource):
         """Authorize a PENDING execution (live route)."""
         return self._transition(execution_id, "authorize", {}, idempotency_key)
 
-    def start(self, execution_id: str, *, idempotency_key: str | None = None) -> Execution:
+    def claim(self, execution_id: str, *, lease_owner: str) -> ExecutionLease:
+        """Claim an AUTHORIZED execution for one remote worker."""
+        response = self._transport.request(
+            "POST", f"/executions/{execution_id}/lease", json={"lease_owner": lease_owner},
+        )
+        return ExecutionLease.from_response(response.body, meta=self._meta(response))
+
+    def heartbeat(self, lease: ExecutionLease) -> ExecutionLease:
+        """Renew a live lease without changing its fencing token."""
+        response = self._transport.request(
+            "POST", f"/executions/{lease.execution_id}/lease/heartbeat",
+            json={"lease": lease.to_reference()},
+        )
+        return ExecutionLease.from_response(response.body, meta=self._meta(response))
+
+    def start(
+        self, execution_id: str, *, lease: ExecutionLease,
+        idempotency_key: str | None = None,
+    ) -> Execution:
         """Mark an AUTHORIZED execution as EXECUTING (live route)."""
-        return self._transition(execution_id, "start", {}, idempotency_key)
+        execution = self._transition(
+            execution_id, "start", {}, idempotency_key, lease=lease,
+        )
+        return replace(execution, lease=lease)
 
     def complete(
         self,
         execution_id: str,
         result: ExecutionResultRequest,
         *,
+        lease: ExecutionLease,
         idempotency_key: str | None = None,
     ) -> Execution:
         """Report a successful terminal outcome (live route)."""
-        return self._transition(execution_id, "complete", result.to_payload(), idempotency_key)
+        return self._transition(
+            execution_id, "complete", result.to_payload(), idempotency_key, lease=lease,
+        )
 
-    def fail(
+    def fail(  # pylint: disable=too-many-arguments
         self,
         execution_id: str,
         *,
+        lease: ExecutionLease,
         failure_code: str | None = None,
         failure_summary: str | None = None,
         idempotency_key: str | None = None,
@@ -144,7 +169,9 @@ class Executions(Resource):
         result = ExecutionResultRequest(
             succeeded=False, failure_code=failure_code, failure_summary=failure_summary
         )
-        return self._transition(execution_id, "fail", result.to_payload(), idempotency_key)
+        return self._transition(
+            execution_id, "fail", result.to_payload(), idempotency_key, lease=lease,
+        )
 
     def cancel(
         self,
@@ -159,44 +186,42 @@ class Executions(Resource):
             body["cancellation_reason"] = cancellation_reason
         return self._transition(execution_id, "cancel", body, idempotency_key)
 
-    def reconcile(  # pylint: disable=too-many-arguments
-        self,
-        execution_id: str,
-        *,
-        succeeded: bool,
-        result_summary: str | None = None,
-        failure_code: str | None = None,
-        idempotency_key: str | None = None,
-    ) -> Execution:
-        """Resolve a TIMED_OUT/UNKNOWN execution (live route)."""
-        result = ExecutionResultRequest(
-            succeeded=succeeded, result_summary=result_summary, failure_code=failure_code
-        )
-        return self._transition(execution_id, "reconcile", result.to_payload(), idempotency_key)
-
     def confirm_cancelled(
         self,
         execution_id: str,
         *,
+        lease: ExecutionLease,
         cancellation_reason: str | None = None,
         idempotency_key: str | None = None,
     ) -> Execution:
-        """Confirm cancellation of an EXECUTING execution (future server route).
+        """Confirm cancellation of an EXECUTING execution (live server route).
 
         Distinct from :meth:`cancel` (which requests cancellation of a PENDING/
         AUTHORIZED execution); this reports a confirmed terminal CANCELLED outcome.
         """
         body: dict[str, Any] = {}
         _put(body, "cancellation_reason", cancellation_reason)
-        return self._transition(execution_id, "confirm_cancelled", body, idempotency_key)
+        return self._transition(
+            execution_id, "confirm_cancelled", body, idempotency_key, lease=lease,
+        )
 
-    def mark_timed_out(self, execution_id: str, *, idempotency_key: str | None = None) -> Execution:
+    def mark_timed_out(
+        self, execution_id: str, *, lease: ExecutionLease,
+        idempotency_key: str | None = None,
+    ) -> Execution:
         """Report an EXECUTING execution as TIMED_OUT (live route)."""
-        return self._transition(execution_id, "mark_timed_out", {}, idempotency_key)
+        return self._transition(
+            execution_id, "mark_timed_out", {}, idempotency_key, lease=lease,
+        )
 
-    def mark_unknown(self, execution_id: str, *, idempotency_key: str | None = None) -> Execution:
+    def mark_unknown(
+        self, execution_id: str, *, lease: ExecutionLease,
+        idempotency_key: str | None = None,
+    ) -> Execution:
         """Report an EXECUTING execution as UNKNOWN (live route)."""
-        return self._transition(execution_id, "mark_unknown", {}, idempotency_key)
+        return self._transition(
+            execution_id, "mark_unknown", {}, idempotency_key, lease=lease,
+        )
 
     def report_started(  # pylint: disable=too-many-arguments
         self,
@@ -216,7 +241,7 @@ class Executions(Resource):
         server; the SDK never fabricates it). ``external_execution_id`` is merged into
         ``metadata`` under the reserved key (copy-on-merge; a conflicting existing
         value raises before any HTTP). ``approval_id`` is transmitted when supplied and
-        left to the future server to enforce for ESCALATE — the SDK never fabricates it.
+        left to the server to enforce for ESCALATE — the SDK never fabricates it.
 
         **No rollback:** if authorize or start fails after create, the SDK does not
         undo prior steps; any partial progress is server-visible and resolved via the
@@ -233,13 +258,18 @@ class Executions(Resource):
         # idempotency_key seeds the create step; authorize/start use their own keys.
         execution = self.create(action_id, request, idempotency_key=idempotency_key)
         execution = self.authorize(execution.execution_id)
-        execution = self.start(execution.execution_id)
+        owner_digest = hashlib.sha256(
+            f"{executor_type}:{executor_id}".encode("utf-8")
+        ).hexdigest()
+        lease = self.claim(execution.execution_id, lease_owner=f"sdk:{owner_digest}")
+        execution = self.start(execution.execution_id, lease=lease)
         return execution
 
     def report_result(  # pylint: disable=too-many-arguments
         self,
         execution_id: str,
         *,
+        lease: ExecutionLease,
         status: ExecutionStatus,
         result_summary: str | None = None,
         result_reference: str | None = None,
@@ -284,11 +314,12 @@ class Executions(Resource):
         if result_metadata is not None:
             extra["metadata"] = dict(result_metadata)
         return self._transition(
-            execution_id, _RESULT_TRANSITIONS[status], extra, idempotency_key
+            execution_id, _RESULT_TRANSITIONS[status], extra, idempotency_key,
+            lease=lease,
         )
 
     def retry(self, execution_id: str, *, idempotency_key: str | None = None) -> Execution:
-        """Seed a new Execution from a FAILED/CANCELLED one (server route pending — 404)."""
+        """Seed a new Execution from a FAILED/CANCELLED one (live server route)."""
         response = self._transport.request(
             "POST",
             f"/executions/{execution_id}/retry",
@@ -297,15 +328,21 @@ class Executions(Resource):
         )
         return Execution.from_response(response.body, meta=self._meta(response))
 
-    def _transition(
+    def _transition(  # pylint: disable=too-many-arguments
         self,
         execution_id: str,
         transition: str,
         extra: Mapping[str, Any],
         idempotency_key: str | None,
+        *,
+        lease: ExecutionLease | None = None,
     ) -> Execution:
         payload: dict[str, Any] = {"transition": transition}
         payload.update(extra)
+        if lease is not None:
+            if lease.execution_id != execution_id:
+                raise VoscusValidationError("execution lease belongs to another execution")
+            payload["lease"] = lease.to_reference()
         response = self._transport.request(
             "PATCH",
             f"/executions/{execution_id}",

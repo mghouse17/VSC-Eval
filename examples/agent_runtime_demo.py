@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+from uuid import uuid4
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -69,6 +70,10 @@ def _operator_waiter(conn, db: DatabaseService, *, outcome: str) -> ApprovalWait
         db.resolve_approval(
             approval_id=escalation_id, outcome=outcome,
             reason=f"demo operator {outcome}", reviewed_by="operator-1",
+            # What the authenticated /approvals API records. Authorization
+            # refuses cli_self_asserted / api_self_asserted, so resolving any
+            # other way produces an approval no execution is allowed to spend.
+            identity_source="api_authenticated",
         )
         done["resolved"] = True
 
@@ -86,7 +91,9 @@ def _run(db, executions, connector, request, *, operator: str | None = None):
     """Execute one governed operation, optionally with an operator resolving the escalation."""
     waiter = _operator_waiter(executions.connection, db, outcome=operator) if operator else None
     runtime = AgentRuntime(db, executions, waiter=waiter, executor_id="demo-runtime")
-    return runtime.execute(connector, request, CONTEXT)
+    return runtime.execute(
+        connector, request, CONTEXT, operation_key=f"demo-{uuid4()}"
+    )
 
 
 def main() -> int:  # pylint: disable=too-many-locals,too-many-statements

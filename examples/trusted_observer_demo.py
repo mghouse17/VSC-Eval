@@ -19,6 +19,7 @@ from __future__ import annotations
 import subprocess  # nosec B404 - fixed argv, no shell
 import sys
 import tempfile
+from uuid import uuid4
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -98,7 +99,10 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
         print(f"   observer read the staged diff -> facts_source=connector_observed  "
               f"secret_detected={observed['secret_detected']}  decision={decision}")
         try:
-            runtime.execute(_connector(work), GitCommitRequest(message="add settings"), CONTEXT)
+            runtime.execute(
+                _connector(work), GitCommitRequest(message="add settings"), CONTEXT,
+                operation_key=f"observer-demo-{uuid4()}",
+            )
             print("   ERROR: the commit should not have executed")
         except ExecutionBlockedError:
             executed = _git(work, "rev-parse", "HEAD").strip() != head_before

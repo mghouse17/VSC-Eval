@@ -31,6 +31,11 @@ Operator:  GET /approvals            → sees the pending approval
         create → authorize → start → terminal   (reject/cancel/expire → never starts)
 ```
 
+The `voscus approvals` CLI is an HTTP client for this surface. It requires
+`VOSCUS_API_URL` and a named operator credential in `VOSCUS_OPERATOR_KEY`; it
+does not open the database and has no `--reviewed-by` escape hatch. Reviewer
+identity always comes from API authentication.
+
 ## Approval state machine
 
 `PENDING` is the only non-terminal status. All four resolutions are terminal and
@@ -81,11 +86,22 @@ Returns the full governance detail (see below) or `404 approval_not_found`. Carr
 
 ### `POST /approvals/{id}/approve|reject|cancel`
 
-Body: `{"reviewer": "<label>", "reason": "<text>", "conditions": {...}}` — all optional
-(`reviewer` defaults to the admin principal; `reason` defaults to a per-verb label;
-`conditions` is accepted for forward-compatibility). `reviewer` is a **self-asserted**
-audit label — the server performs no identity verification and never treats it as an
-authenticated identity. On success returns the canonical approval record (`200`).
+Body: `{"reason": "<text>"}` — optional (`reason` defaults to a per-verb label).
+Any other field is `400 invalid_request`. On success returns the canonical approval
+record (`200`).
+
+**`reviewer` is not a body field** (audit Gate 1 item 2). The reviewer is the
+authenticated admin principal, recorded unconditionally together with
+`identity_source = "api_authenticated"`. It used to be a caller-supplied label the
+server fell back on, which meant reviewer provenance could not be verified at
+authorization time — and only `api_authenticated` may later authorize an execution,
+so a self-asserted name would have produced an approval nothing could spend.
+
+`conditions` is **rejected**, not accepted-and-ignored: Voscus has no condition
+evaluator, and an approval condition that is silently dropped is a security
+downgrade — the operator believes they constrained the approval when they did not.
+Consumption independently refuses any approval carrying conditions, so the
+guarantee survives the route ever being loosened.
 
 ## Approval detail
 

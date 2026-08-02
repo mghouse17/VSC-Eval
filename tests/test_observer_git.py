@@ -55,7 +55,10 @@ def test_planted_credential_blocks_and_never_executes(tmp_path: Path):
     head_before = git(work, "rev-parse", "HEAD").strip()
 
     with pytest.raises(ExecutionBlockedError) as excinfo:
-        runtime.execute(make_connector(work), GitCommitRequest(message="add config"), CONTEXT)
+        runtime.execute(
+            make_connector(work), GitCommitRequest(message="add config"), CONTEXT,
+            operation_key="observer-git-commit",
+        )
 
     # never executed: HEAD unchanged, no execution row; the decision WAS persisted.
     assert git(work, "rev-parse", "HEAD").strip() == head_before

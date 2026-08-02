@@ -13,11 +13,13 @@ resource/endpoint support matrix (``decisions`` is live; ``approvals`` and
 from __future__ import annotations
 
 from voscus_sdk.client import VoscusClient
+from voscus_sdk.operator_client import VoscusOperatorClient
 from voscus_sdk.config import ClientConfig
 from voscus_sdk.exceptions import (
     VoscusAPIError,
     VoscusApprovalCancelledError,
     VoscusApprovalError,
+    VoscusApprovalPendingError,
     VoscusApprovalExpiredError,
     VoscusApprovalRejectedError,
     VoscusApprovalWaitTimeoutError,
@@ -26,6 +28,7 @@ from voscus_sdk.exceptions import (
     VoscusConfigError,
     VoscusConnectionError,
     VoscusError,
+    VoscusExecutionLeaseError,
     VoscusExecutionTransitionError,
     VoscusIdempotencyConflictError,
     VoscusNotFoundError,
@@ -40,8 +43,6 @@ from voscus_sdk.exceptions import (
 from voscus_sdk.identifiers import (
     generate_idempotency_key,
     generate_request_id,
-    generate_run_id,
-    generate_session_id,
 )
 from voscus_sdk.models.approvals import Approval, ApprovalStatus
 from voscus_sdk.models.common import ResponseMeta
@@ -54,10 +55,28 @@ from voscus_sdk.models.decisions import (
 from voscus_sdk.models.executions import (
     Execution,
     ExecutionCreateRequest,
+    ExecutionLease,
     ExecutionResultRequest,
     ExecutionStatus,
 )
+from voscus_sdk.models.github import (
+    CreatePullRequest,
+    CreateRelease,
+    DeleteBranch,
+    GitHubGatewayResult,
+    GitHubOperation,
+    MergePullRequest,
+    TriggerWorkflow,
+    UpdatePullRequest,
+    UpdateRepositoryContent,
+)
+from voscus_sdk.models.guarded import (
+    FilesystemDelete, FilesystemMkdir, FilesystemMove, FilesystemRead,
+    FilesystemRename, FilesystemResult, FilesystemWrite, GitCommit, GitPush, GitStage,
+    GitResult, ShellResult, ShellRun,
+)
 from voscus_sdk.models.runs import Run, RunStatus
+from voscus_sdk.models.recovery import RecoveryEvidenceObservation, RecoveryOperation
 from voscus_sdk.models.sessions import Session, SessionStatus
 
 __version__ = "0.1.0"
@@ -65,12 +84,11 @@ __version__ = "0.1.0"
 __all__ = [
     "__version__",
     "VoscusClient",
+    "VoscusOperatorClient",
     "ClientConfig",
     # identifiers
     "generate_request_id",
     "generate_idempotency_key",
-    "generate_session_id",
-    "generate_run_id",
     # models
     "ResponseMeta",
     "DecisionOutcome",
@@ -80,13 +98,28 @@ __all__ = [
     "Approval",
     "ApprovalStatus",
     "Execution",
+    "ExecutionLease",
     "ExecutionStatus",
     "ExecutionCreateRequest",
     "ExecutionResultRequest",
+    "GitHubOperation",
+    "CreatePullRequest",
+    "UpdatePullRequest",
+    "MergePullRequest",
+    "DeleteBranch",
+    "UpdateRepositoryContent",
+    "TriggerWorkflow",
+    "CreateRelease",
+    "GitHubGatewayResult",
+    "FilesystemRead", "FilesystemWrite", "FilesystemDelete", "FilesystemMkdir",
+    "FilesystemRename", "FilesystemMove", "FilesystemResult", "ShellRun",
+    "ShellResult", "GitStage", "GitCommit", "GitPush", "GitResult",
     "Session",
     "SessionStatus",
     "Run",
     "RunStatus",
+    "RecoveryOperation",
+    "RecoveryEvidenceObservation",
     # exceptions
     "VoscusError",
     "VoscusConfigError",
@@ -102,9 +135,11 @@ __all__ = [
     "VoscusConflictError",
     "VoscusIdempotencyConflictError",
     "VoscusExecutionTransitionError",
+    "VoscusExecutionLeaseError",
     "VoscusServerError",
     "VoscusServiceUnavailableError",
     "VoscusApprovalError",
+    "VoscusApprovalPendingError",
     "VoscusApprovalRejectedError",
     "VoscusApprovalExpiredError",
     "VoscusApprovalCancelledError",

@@ -19,7 +19,6 @@ __all__ = [
     "ApprovalAlreadyResolvedError",
     "ApprovalValidationError",
     "DatabaseConfigurationError",
-    "ApprovalDatabaseConfigurationError",
     "AuditValidationError",
     "ExecutionTransitionError",
     "ExecutionStaleStateError",
@@ -30,6 +29,11 @@ __all__ = [
     "ApprovalExpiredError",
     "ReauthorizationRequiredError",
     "IdempotencyConflictError",
+    "ExecutionLeaseError",
+    "ExecutionLeaseBusyError",
+    "ExecutionLeaseFencedError",
+    "ExecutionDeadlineExceededError",
+    "ExecutionOutcomeUnknownError",
 ]
 
 
@@ -65,11 +69,6 @@ class DatabaseConfigurationError(Exception):
     infrastructure/operational failure, not a domain-level conflict, and
     maps to CLI exit code 1. Shared by both the approvals and audit CLIs.
     """
-
-
-# Deprecated alias — kept for backward compatibility with any caller still
-# using the old, approval-specific name. Prefer DatabaseConfigurationError.
-ApprovalDatabaseConfigurationError = DatabaseConfigurationError
 
 
 class AuditValidationError(Exception):
@@ -137,6 +136,36 @@ class IdempotencyConflictError(ExecutionServiceError):
     from a materially different request (different request fingerprint)."""
 
     code = "idempotency_conflict"
+
+
+class ExecutionLeaseError(ExecutionServiceError):
+    """Base for durable execution-ownership failures."""
+
+    code = "execution_lease_error"
+
+
+class ExecutionLeaseBusyError(ExecutionLeaseError):
+    """A different worker still owns a live execution lease."""
+
+    code = "execution_lease_busy"
+
+
+class ExecutionLeaseFencedError(ExecutionLeaseError):
+    """A stale, expired, or replaced owner attempted to mutate execution state."""
+
+    code = "execution_lease_fenced"
+
+
+class ExecutionDeadlineExceededError(ExecutionLeaseError):
+    """The absolute execution deadline prevents ownership or more work."""
+
+    code = "execution_deadline_exceeded"
+
+
+class ExecutionOutcomeUnknownError(ExecutionLeaseError):
+    """Possibly-dispatched work cannot be safely reclaimed or redispatched."""
+
+    code = "execution_outcome_unknown"
 
 
 class ExecutionStaleStateError(ExecutionTransitionError):

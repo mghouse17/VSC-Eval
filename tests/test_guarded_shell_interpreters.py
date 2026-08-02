@@ -23,10 +23,13 @@ from voscus.guarded_shell.models import InterpreterMode
         ("pwsh", ("-Command", "ls"), InterpreterMode.SHELL_COMMAND),
         # inline code
         ("python", ("-c", "print(1)"), InterpreterMode.INLINE_CODE),
+        ("python3.12", ("-c", "print(1)"), InterpreterMode.INLINE_CODE),
+        ("python3.12.exe", ("-c", "print(1)"), InterpreterMode.INLINE_CODE),
         ("node", ("-e", "console.log(1)"), InterpreterMode.INLINE_CODE),
         ("ruby", ("-e", "puts 1"), InterpreterMode.INLINE_CODE),
         # interactive
         ("python", (), InterpreterMode.INTERACTIVE),
+        ("python3.12", (), InterpreterMode.INTERACTIVE),
         ("bash", (), InterpreterMode.INTERACTIVE),
         # module / script
         ("python", ("-m", "http.server"), InterpreterMode.MODULE),

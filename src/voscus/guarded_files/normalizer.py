@@ -188,6 +188,14 @@ def build_action_and_observation(
     }
     payload = {
         "event_source": _CONNECTOR_SOURCE,
+        # The two digests make the canonical action a COMPLETE description of
+        # what was requested and what was observed. Without them two actions
+        # that differ only in write content — or in the state they were assessed
+        # against — serialize identically, and a resumed operation could be
+        # substituted for the one that was approved (audit Gate 1 item 2). No
+        # policy rule addresses them; they exist to be compared.
+        "request_fingerprint": assessment.request_fingerprint,
+        "assessment_fingerprint": assessment.assessment_fingerprint,
         # Policy rules address these via nested dot-paths, e.g.
         # payload.observed.git_tracked / payload.requested.overwrite.
         "requested": requested_payload,

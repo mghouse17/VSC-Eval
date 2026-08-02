@@ -8,7 +8,7 @@ from typing import Any
 from voscus.capabilities import ActorIdentity
 from voscus.domain_model.enums import ExecutionStatus
 
-__all__ = ["RuntimeContext", "AgentActionResult"]
+__all__ = ["RuntimeContext", "EvaluatedStage", "AgentActionResult"]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -24,8 +24,31 @@ class RuntimeContext:
     """
 
     actor: ActorIdentity
+    project_id: str | None = None
     session_id: str | None = None
     run_id: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class EvaluatedStage:
+    """What the runtime observed at the decision point, before the branch.
+
+    Handed to ``AgentRuntime.execute``'s optional ``on_evaluated`` callback so a
+    connector facade can emit its own connector-level audit event (the
+    ``guarded_fs_evaluated`` family) for EVERY decision, including the BLOCK and
+    ESCALATE paths that raise. The runtime stays connector-agnostic: it decides
+    nothing here and only reports what it already computed.
+
+    ``assessment`` and ``evaluation`` are the connector's own objects, passed
+    back untouched.
+    """
+
+    assessment: Any
+    evaluation: Any
+    action_id: str
+    decision_id: str
+    decision: str
+    resumed: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)

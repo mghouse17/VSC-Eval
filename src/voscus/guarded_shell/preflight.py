@@ -31,6 +31,7 @@ from voscus.guarded_shell.fingerprint import (
     compute_assessment_fingerprint,
     compute_request_fingerprint,
 )
+from voscus.guarded_shell.git_boundary import reject_unsafe_git_invocation
 from voscus.guarded_shell.models import (
     DriftCoverage,
     InterpreterMode,
@@ -123,6 +124,15 @@ def assess(  # pylint: disable=too-many-locals,too-many-branches,too-many-statem
         raise ExecutableNotFoundError()
     if config.require_allowlisted and not exe_assessment.trusted:
         raise ExecutableUntrustedError()
+
+    # Git execution is owned exclusively by GuardedGit. This invariant is
+    # structural and therefore cannot be weakened by policy or an approval.
+    reject_unsafe_git_invocation(
+        exe_assessment.resolved_path,
+        request.arguments,
+        executable_sha256=exe_assessment.sha256,
+        max_hash_bytes=config.max_hash_bytes,
+    )
 
     # --- working directory + declared paths (D5) ---
     workdir_rel, workdir_git_tracked = filesystem_mod.assess_working_directory(

@@ -19,27 +19,42 @@ from voscus.agent_runtime.connectors import (
 )
 from voscus.agent_runtime.errors import (
     AgentRuntimeError,
+    ApprovalNotRequiredError,
+    ApprovalPendingError,
     ExecutionBlockedError,
     ExecutionCancelledError,
     ExecutionExpiredError,
     ExecutionRejectedError,
     ExecutionTimedOutError,
+    OperationInProgressError,
+    OperationKeyRequiredError,
+    OperationOutcomeUnknownError,
 )
-from voscus.agent_runtime.models import AgentActionResult, RuntimeContext
+from voscus.agent_runtime.models import (
+    AgentActionResult,
+    EvaluatedStage,
+    RuntimeContext,
+)
 from voscus.agent_runtime.runtime import AgentRuntime
 
 __all__ = [
     "AgentRuntime",
     "RuntimeContext",
+    "EvaluatedStage",
     "AgentActionResult",
     "ApprovalWaiter",
     "RuntimeConnector",
     "FilesystemRuntimeConnector",
     "ShellRuntimeConnector",
     "AgentRuntimeError",
+    "ApprovalPendingError",
+    "ApprovalNotRequiredError",
     "ExecutionBlockedError",
     "ExecutionRejectedError",
     "ExecutionExpiredError",
     "ExecutionCancelledError",
     "ExecutionTimedOutError",
+    "OperationKeyRequiredError",
+    "OperationInProgressError",
+    "OperationOutcomeUnknownError",
 ]

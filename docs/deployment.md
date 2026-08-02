@@ -19,6 +19,153 @@ docker compose up -d --build   # build + start (detached)
 docker compose down            # stop and remove the container
 ```
 
+The base Compose file is a local administration/development topology. It does
+not claim to contain an untrusted agent. Phase 1 enforcement deployments must
+also load `docker-compose.containment.yml` as described below.
+
+## Phase 1 containment boundary
+
+The containment overlay separates an untrusted agent, provider-credential-free
+workspace executor, Git-only transport, and credentialed provider gateway at
+Docker's process, mount, credential, route, and network boundaries:
+
+```text
+contained agent -- agent_control --> route-only proxy -- broker_mesh --> workspace executor
+      |                                    |                              +-- workspace/shell HMAC
+      |                                    +---------------------------> Git transport
+      |                                    |                              +-- workspace/Git token
+      |                                    |                              +-- provider_egress
+      |                                    +---------------------------> provider gateway
+      |                                                                   +-- GitHub API token
+      |                                                                   +-- provider_egress
+      +-- no backend network, mounts, Git, or provider/operator credentials
+```
+
+The agent image contains only `voscus_sdk`, `httpx`, and the executable negative
+probe. It has a read-only root filesystem, a small no-exec `/tmp`, all Linux
+capabilities dropped, `no-new-privileges`, and CPU/memory/PID bounds. Arbitrary
+agent subprocesses remain confined to that disposable container: the protected
+workspace and database are not mounted and Git is not installed.
+
+The agent joins only the internal `agent_control` network. An uncredentialed,
+read-only nginx proxy is the sole member of both `agent_control` and the internal
+`broker_mesh`; the agent cannot resolve or connect directly to either backend.
+The proxy sends `/github/operations`, `/recovery/*`, and `/approvals*` to the
+provider role and exactly `/git/operations` to the Git transport; all other API
+paths go to the workspace/control role. The overlay removes the base workspace
+service's host port and publishes only this
+proxy on loopback, so local operators cannot bypass the same route split.
+
+`VOSCUS_SERVICE_ROLE` is enforced by application startup and route registration.
+`workspace_executor` refuses any GitHub token and registers no Git or
+GitHub/recovery routes. `provider_gateway` refuses any workspace and registers
+only health, GitHub, recovery, webhook, and approval routes—there is no filesystem, shell,
+Git, decision, or lifecycle execution surface in that process. The provider
+gateway receives only the GitHub API token. `git_transport_executor` registers
+only health and the typed Git route; it mounts the workspace and a distinct,
+scoped HTTPS Git token but has no filesystem, shell, approval, admin, decision,
+or GitHub API route. The workspace executor alone receives the shell HMAC secret.
+Git metadata is a separate volume mounted read-only at `/workspace/.git` in the
+generic workspace/shell role and read-write only in the Git transport, preventing
+shell children from directly staging, committing, or rewriting refs.
+Backend roles receive only one-way SHA-256 agent/operator authentication
+verifiers, not the corresponding reusable credentials, and use the same SQLite
+volume. The reconciler uses
+`network_mode: none`.
+
+### Secret files
+
+The containment overlay fails Compose interpolation unless these host files are
+provided. Keep them outside the repository with owner-only permissions:
+
+The underlying agent and operator keys must be independently generated,
+high-entropy API credentials; SHA-256 verifiers are not password hashes and do
+not make human-memorable passwords safe.
+
+| Environment variable | File content |
+|---|---|
+| `VOSCUS_AGENT_KEYS_SECRET_FILE` | `agent_id=sha256:<SHA-256-of-broker-key>` verifier mapping consumed by Voscus |
+| `VOSCUS_AGENT_API_KEY_SECRET_FILE` | the matching broker API key only, mounted into the agent |
+| `VOSCUS_OPERATOR_KEYS_SECRET_FILE` | `operator_id=sha256:<SHA-256-of-operator-key>` verifier mappings; never the reusable operator key |
+| `VOSCUS_GITHUB_TOKEN_SECRET_FILE` | scoped GitHub token, provider gateway only |
+| `VOSCUS_GIT_HTTPS_TOKEN_SECRET_FILE` | separate least-privilege HTTPS push token, Git transport only |
+| `VOSCUS_SHELL_HMAC_KEY_SECRET_FILE` | stable random value of at least 32 bytes, workspace executor only |
+
+The application accepts the corresponding `VOSCUS_*_FILE` variables and rejects
+ambiguous direct-value-plus-file configuration, relative paths, symlinks,
+non-regular files, oversized files, invalid UTF-8, and NUL values. Docker mounts
+only the declared secret into each service. A verifier file cannot itself
+authenticate: presenting its `sha256:...` text is rejected. Reusable credentials
+are not embedded in an image or placed in a service environment.
+
+Also set `VOSCUS_GITHUB_ALLOWED_REPOSITORIES` to the exact comma-separated
+`owner/repository` allowlist. Then start the enforcing topology:
+
+```bash
+docker compose \
+  -f docker-compose.yml \
+  -f docker-compose.containment.yml \
+  --profile containment \
+  up --build
+```
+
+`voscus-agent-sandbox` runs `scripts/containment_probe.py`. It exits successfully
+only if an authenticated typed-SDK session lifecycle reaches the broker through the
+router while direct backend connections, workspace/database/policy mounts, provider
+and operator credentials, Git, writable container root, and direct GitHub egress are
+unavailable. The Docker regression also executes inside each trusted role to prove
+that forbidden routes are not registered, the workspace role cannot write Git
+metadata, only the Git role can write the separate `.git` volume, and each role sees
+exactly its declared secret files.
+
+CI runs this as a separate mandatory `docker-containment` job after requiring both
+the Docker daemon and Compose. The ordinary test job explicitly excludes Docker
+tests, so a missing daemon cannot turn the release-boundary job into a successful
+skip. The equivalent release-runner command is:
+
+```bash
+pytest tests/test_containment_boundary.py -m docker -vv
+```
+
+The separate `phase1-release-evidence` job depends on both `lint-test-build` and
+`docker-containment`. It runs all six production-shaped workflow outcomes in
+fresh processes and isolated temporary directories: completion, authenticated
+rejection, post-provider crash recovery, provider preflight outage, database plus
+lost-response replay, and synchronized in-flight duplicates. No real provider or
+reusable credential is used by this matrix.
+
+The same job separately crosses all nine guarded local mutations — filesystem
+write/delete/mkdir/rename/move, shell execute, and Git stage/commit/push — with
+five duplicate/failure adversaries: sequential replay, synchronized concurrent
+replay, conflicting key reuse, expired-owner takeover plus stale-owner fencing,
+and post-dispatch terminal ambiguity. This produces 45 additional cells without
+changing the six production-workflow cases.
+
+Each production case emits a JUnit report and the guarded-mutation matrix emits
+one additional report. `scripts/release_evidence_manifest.py` refuses failed,
+errored, skipped, missing, or extra cases/cells, hashes every report, and binds
+the exact green evidence to the commit, repository, workflow ref, Actions run
+and attempt, runner OS, and Python version. The job retains the reports and manifest
+for 90 days as `phase1-release-evidence-<run>-<attempt>`. Repository branch
+protection must require the named `phase1-release-evidence` check alongside the
+existing two jobs; defining a job in YAML cannot change that GitHub setting.
+
+For a larger real agent workload, build from `Dockerfile.agent` or replace that
+service's command without adding networks, mounts, capabilities, or secrets.
+
+The provider network gives outbound access only to the typed provider gateway
+and Git transport. URL, host, repository, method, operation, and remote-name
+allowlists remain enforced in application code. Neither the agent nor the
+generic workspace/shell executor has a route to that network, and reusable
+provider credentials do not share a filesystem namespace with shell children.
+
+Guarded pushes execute from the immutable source object ID and validated push
+URL captured during assessment, not a mutable source ref or remote name. Git
+uses a fixed askpass helper that reads the bounded token secret only for a
+password prompt; the token is absent from Flask configuration, argv, and the
+service environment. Redirects, ambient helpers, repository hooks, unsafe Git
+configuration, and interactive prompts remain disabled.
+
 The `./policies` directory must exist before `docker compose up` — it is
 bind-mounted read-only into the container, and the mount is configured to
 fail immediately (`create_host_path: false`) rather than let Docker
@@ -268,15 +415,92 @@ four repo-aware ways:
 4. **`wsgi:app` gunicorn target** (the repository's established WSGI
    entrypoint) instead of a `voscus.app:create_app()` factory string.
 
+## Resumable production agent workflow
+
+`scripts/production_agent_workflow.py` is the release workload. It runs inside
+the credential-blind agent image and uses only `VoscusClient` to create a
+session/run, write and read back a file, execute a verification script, stage
+exact bytes, commit, push one branch, and create a pull request. Every mutation
+uses a stable key derived from `VOSCUS_WORKFLOW_KEY_PREFIX`, so rerunning the
+container after an approval or restart replays completed work.
+
+Shell-script execution and staging pause with exit code 75 and a JSON checkpoint.
+A named operator resolves the reported approval from a separate trusted process
+with `scripts/production_operator.py`; the operator credential must never be
+mounted into `voscus-agent-sandbox`. Resume with the returned approval ID in
+`VOSCUS_SHELL_APPROVAL_ID` or `VOSCUS_STAGE_APPROVAL_ID`.
+
+If the supplied approval was rejected, expired, or cancelled, the guarded
+operation returns only that narrow terminal outcome. The runner dispatches no
+downstream operation, marks the run `cancelled`, ends the session, emits a
+`stage=stopped` checkpoint, and exits with code 3. It does not need—and cannot
+use—the operator-only approval-detail API. Rerunning an already successful
+workflow emits `stage=completed_replay` and exits without resubmitting any
+mutation.
+
+The push/PR proof is deliberately opt-in. It requires an explicitly disposable
+repository, a checked-out feature branch in the shared workspace, an `origin`
+HTTPS URL allowed by the Git transport, a scoped Git HTTPS token, and a GitHub
+gateway token/allowlist. Required agent variables are
+`VOSCUS_WORKFLOW_GITHUB_OWNER`, `VOSCUS_WORKFLOW_GITHUB_REPOSITORY`, and
+`VOSCUS_WORKFLOW_BRANCH`; the base defaults to `main`. Do not claim the release
+workflow passed unless the final `stage=completed` checkpoint and server-side
+audit/linkage verification were recorded against that disposable repository.
+
+The credentialed runner is additionally pinned to repository
+`voscus-production-agent-workflow-demo`, branch
+`codex/production-agent-workflow`, base `main`, and path `workflow_change.py`.
+It refuses to start unless `VOSCUS_WORKFLOW_DISPOSABLE_CONFIRMATION` is exactly
+`RUN DISPOSABLE GITHUB WORKFLOW`. This is a structural blast-radius backstop;
+the server-side repository/remote allowlists and scoped credentials remain
+mandatory. PR creation carries the exact OID returned by guarded push. The
+gateway observes that branch OID immediately before dispatch, binds it into the
+capability and recovery evidence, and treats a mismatching GitHub PR response as
+an ambiguous outcome that must not be redispatched.
+
+`tests/test_production_workflow_live.py` is the credential-free production-shaped
+rehearsal. It uses real HTTP SDK clients, authenticated operator API approval and
+rejection, real guarded file/shell/Git executors, a temporary bare remote, two
+stop/resume boundaries, and a stateful provider stand-in. It proves successful
+orchestration/linkage, rejection with no downstream side effect, post-PR terminal-
+report crash recovery through fresh server-owned evidence without redispatch, and
+a pre-dispatch GitHub 503 retry with a fenced replacement owner. Two concurrent
+terminal duplicate callers return `completed_replay`; all failure/replay cases
+retain exactly one provider PR POST. The rehearsal also injects a temporary SQLite
+failure before lifecycle persistence, loses a successful run-creation response
+after commit, and synchronizes two callers after both observe the same RUNNING run.
+Stable keys yield one session, one run, one commit, and one PR in those cases. The
+same runner has also recorded a completed checkpoint against the explicitly
+disposable public GitHub repository with scoped Git and GitHub credentials. A
+green mandatory release-runner record remains the principal environment evidence
+gate. Allowlisted workflow dispatches must implement the documented
+`voscus_correlation_id`/`run-name` contract; lost run-ID responses remain UNKNOWN
+until the read-only verifier finds exactly one correlated run, without redispatch.
+
 ## Limitations
 
 - **One gunicorn worker only.** Policy reloads and in-memory state are
   process-local.
-- **One Voscus application container per SQLite database.** Never mount
-  the same volume into multiple replicas.
+- **No role replicas.** The base topology has one application process. The
+  containment topology has exactly one `workspace_executor`, one
+  `provider_gateway`, one `git_transport_executor`, and one reconciler sharing
+  the WAL-enabled database; the dependent roles wait for the workspace service
+  to finish migrations. Never replicate an application role or run a second
+  instance of the same role.
 - **No horizontal scaling with SQLite.**
 - This Compose configuration is **not a high-availability deployment**.
 - The bind-mounted `./policies` directory must exist before
   `docker compose up`.
 - If you switch to a host bind mount for data, the host directory
   permissions must permit writes by the container's non-root user.
+- The base Compose file alone is not an untrusted-agent containment boundary;
+  production enforcement requires `docker-compose.containment.yml`.
+- Docker daemon administrators and host root remain trusted. Container escape
+  and a compromised Docker daemon are outside the Phase 1 threat model.
+- A Docker CLI/daemon is required. The dedicated CI job fails before pytest if
+  either is unavailable; the gate is complete only after that job records a green
+  container execution, not from static tests alone.
+- The Git transport and workspace executor share the working-tree volume, but
+  Git metadata is a separate volume writable only by the Git transport. A
+  production repository must therefore be initialized or restored into
+  `voscus_git_metadata`, not an underlying `/workspace/.git` directory.

@@ -130,6 +130,7 @@ _UPDATABLE_EXECUTION_COLUMNS = frozenset(
         "unknown_at", "cancelled_at", "last_reconciliation_attempt_at",
         "result_summary", "result_reference", "failure_code", "failure_summary",
         "cancellation_reason", "observed_effects_json",
+        "lease_owner", "lease_expires_at", "heartbeat_at",
     }
 )
 
@@ -175,12 +176,15 @@ def insert_execution(conn: sqlite3.Connection, execution: Execution) -> str:
     return d["execution_id"]
 
 
-def cas_update_execution_status(
+def cas_update_execution_status(  # pylint: disable=too-many-arguments
     conn: sqlite3.Connection,
     execution_id: str,
     *,
     expected_status: str,
     updates: dict[str, Any],
+    lease_owner: str | None = None,
+    fencing_token: int | None = None,
+    lease_valid_at: str | None = None,
 ) -> int:
     """Compare-and-swap an execution's status: ``UPDATE ... WHERE execution_id=?
     AND status=?``. Returns the affected rowcount (0 if the execution is absent
@@ -194,9 +198,19 @@ def cas_update_execution_status(
     if unknown:
         raise DatabaseError(f"Non-updatable execution column(s): {', '.join(unknown)}")
     set_clause = ", ".join(f"{col} = ?" for col in updates)
+    where = "execution_id = ? AND status = ?"
     params = [*updates.values(), execution_id, expected_status]
+    if lease_owner is not None or fencing_token is not None or lease_valid_at is not None:
+        if lease_owner is None or fencing_token is None or lease_valid_at is None:
+            raise DatabaseError("lease CAS requires owner, fencing token, and validation time")
+        where += (
+            " AND lease_owner = ? AND fencing_token = ? "
+            "AND lease_expires_at > ? "
+            "AND (execution_deadline_at IS NULL OR execution_deadline_at > ?)"
+        )
+        params.extend((lease_owner, fencing_token, lease_valid_at, lease_valid_at))
     cur = conn.execute(
-        f"UPDATE executions SET {set_clause} WHERE execution_id = ? AND status = ?",
+        f"UPDATE executions SET {set_clause} WHERE {where}",
         params,
     )
     return cur.rowcount

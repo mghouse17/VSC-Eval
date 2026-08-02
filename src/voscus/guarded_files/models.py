@@ -551,6 +551,14 @@ class FilesystemWriteResult(FilesystemResult):
     new_size: int
     backup_created: bool
 
+    def to_dict(self) -> dict[str, Any]:
+        return {**super().to_dict(), "created": self.created,
+                "overwrote": self.overwrote,
+                "previous_sha256": self.previous_sha256,
+                "new_sha256": self.new_sha256,
+                "previous_size": self.previous_size, "new_size": self.new_size,
+                "backup_created": self.backup_created}
+
 
 @dataclass(frozen=True, kw_only=True)
 class FilesystemDeleteResult(FilesystemResult):
@@ -561,6 +569,12 @@ class FilesystemDeleteResult(FilesystemResult):
     quarantined: bool
     quarantine_id: str | None
 
+    def to_dict(self) -> dict[str, Any]:
+        return {**super().to_dict(), "was_directory": self.was_directory,
+                "entries_removed": self.entries_removed,
+                "quarantined": self.quarantined,
+                "quarantine_id": self.quarantine_id}
+
 
 @dataclass(frozen=True, kw_only=True)
 class FilesystemMkdirResult(FilesystemResult):
@@ -568,6 +582,11 @@ class FilesystemMkdirResult(FilesystemResult):
 
     directories_created: tuple[str, ...]
     already_existed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**super().to_dict(),
+                "directories_created": list(self.directories_created),
+                "already_existed": self.already_existed}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -577,6 +596,10 @@ class FilesystemRenameResult(FilesystemResult):
     overwrote: bool
     quarantined_destination: bool
 
+    def to_dict(self) -> dict[str, Any]:
+        return {**super().to_dict(), "overwrote": self.overwrote,
+                "quarantined_destination": self.quarantined_destination}
+
 
 @dataclass(frozen=True, kw_only=True)
 class FilesystemMoveResult(FilesystemResult):
@@ -585,3 +608,8 @@ class FilesystemMoveResult(FilesystemResult):
     overwrote: bool
     quarantined_destination: bool
     entries_moved: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**super().to_dict(), "overwrote": self.overwrote,
+                "quarantined_destination": self.quarantined_destination,
+                "entries_moved": self.entries_moved}

@@ -35,6 +35,7 @@ from voscus.db.store import (
     record_decision,
     resolve_escalation,
 )
+from voscus.db.txn import unit_of_work
 from voscus.engine.action_schema import Action
 from voscus.engine.decision_engine import DecisionResult
 from voscus.engine.explanation_engine import Explanation
@@ -188,16 +189,10 @@ def _rule_ids_for_display(decoded: list[Any]) -> list[str]:
     return rules
 
 
-def _rules_from_json(triggered_rules_json: str | None) -> list[str]:
-    """Combined decode+normalize entry point for a single rules column
-    (used when there is no separate audit-native/joined snapshot to
-    compare)."""
-    decoded = _decode_rules_snapshot(triggered_rules_json)
-    return [] if decoded is None else _rule_ids_for_display(decoded)
-
-
 _VALID_REVIEW_OUTCOMES: frozenset[str] = frozenset({"approved", "rejected"})
-_SUPPORTED_STORED_IDENTITY_SOURCES: frozenset[str] = frozenset({"cli_self_asserted"})
+_SUPPORTED_STORED_IDENTITY_SOURCES: frozenset[str] = frozenset({
+    "api_authenticated", "api_shared_credential", "cli_self_asserted",
+})
 
 
 def _string_or_none(value: Any) -> str | None:
@@ -382,7 +377,7 @@ class DatabaseService:
         decision_result = evaluation.decision_result
         blast_radius = evaluation.blast_radius
         explanation = evaluation.explanation
-        with self._conn:
+        with unit_of_work(self._conn):
             action_id = record_action(self._conn, action)
             action_meta: dict[str, Any] = {
                 "audit_schema_version": "1.0",
@@ -434,9 +429,13 @@ class DatabaseService:
                         blast_radius.scope,
                     )
                     urgency = "high"
+                # policy_version binds the approval to the policy the decision
+                # was made under, so an approval granted under one policy cannot
+                # be spent under another (audit Gate 1 item 2).
                 escalation_id = create_escalation(
                     self._conn, decision_id, role="admin", urgency=urgency,
                     ttl_seconds=self._approval_ttl_seconds,
+                    policy_version=decision_result.policy_version,
                 )
             return action_id, decision_id, escalation_id
 
@@ -446,7 +445,7 @@ class DatabaseService:
         Lower-level primitive — not atomic with log_decision or log_escalation.
         Prefer persist_evaluation() for route persistence.
         """
-        with self._conn:
+        with unit_of_work(self._conn):
             action_id = record_action(self._conn, action)
             append_audit_event(
                 self._conn,
@@ -469,7 +468,7 @@ class DatabaseService:
         Lower-level primitive — not atomic with log_action or log_escalation.
         Prefer persist_evaluation() for route persistence.
         """
-        with self._conn:
+        with unit_of_work(self._conn):
             decision_id = record_decision(self._conn, action_id, decision_result, explanation)
             meta: dict[str, Any] = {
                 "audit_schema_version": "1.0",
@@ -507,7 +506,7 @@ class DatabaseService:
         action_id is None because policy reloads are not associated with any agent action.
         Returns the generated audit_id.
         """
-        with self._conn:
+        with unit_of_work(self._conn):
             return append_audit_event(
                 self._conn,
                 action_id=None,
@@ -537,7 +536,7 @@ class DatabaseService:
         Lower-level primitive — not atomic with log_action or log_decision.
         Prefer persist_evaluation() for route persistence.
         """
-        with self._conn:
+        with unit_of_work(self._conn):
             return create_escalation(
                 self._conn, decision_id, role, urgency,
                 ttl_seconds=self._approval_ttl_seconds,
@@ -551,7 +550,7 @@ class DatabaseService:
     ) -> bool:
         if not isinstance(human_id, str) or not human_id.strip():
             raise DatabaseError("human_id must be a non-empty string")
-        with self._conn:
+        with unit_of_work(self._conn):
             row = self._conn.execute(
                 "SELECT e.escalation_id, d.action_id FROM escalations e"
                 " JOIN decisions d ON e.decision_id = d.decision_id"
@@ -593,7 +592,7 @@ class DatabaseService:
     ) -> bool:
         if not isinstance(human_id, str) or not human_id.strip():
             raise DatabaseError("human_id must be a non-empty string")
-        with self._conn:
+        with unit_of_work(self._conn):
             row = self._conn.execute(
                 "SELECT e.escalation_id, d.action_id FROM escalations e"
                 " JOIN decisions d ON e.decision_id = d.decision_id"
@@ -721,9 +720,9 @@ class DatabaseService:
         # approval persists even though the resolution below then fails closed (raising
         # inside the resolution transaction would roll the expiry back). No-op when TTL
         # is unset / not due. The store CAS keeps expire-vs-resolve single-winner.
-        with self._conn:
+        with unit_of_work(self._conn):
             expire_escalation_if_due(self._conn, approval_id)
-        with self._conn:
+        with unit_of_work(self._conn):
             try:
                 audit_id = resolve_escalation(
                     self._conn,
@@ -771,11 +770,17 @@ class DatabaseService:
             if row["resolved_at"] is None:
                 raise DatabaseError("Resolved approval timestamp is missing")
 
+            # Every column the hash covers must be selected, plus
+            # hash_protocol_version so canonicalize_audit_row() dispatches on the
+            # SAME field list the row was written with. Omitting execution_id or
+            # the version would silently canonicalize a v2 row under v1 and fail
+            # the read-back check below on a perfectly valid row.
             audit_row = self._conn.execute(
                 "SELECT audit_id, event_type, actor_type, actor_id, decision_id,"
-                " action_id, escalation_id, decision, triggered_rules_json,"
-                " risk_scores_json, blast_radius_json, human_review_json,"
-                " metadata_json, created_at, previous_hash, entry_hash"
+                " action_id, escalation_id, execution_id, decision,"
+                " triggered_rules_json, risk_scores_json, blast_radius_json,"
+                " human_review_json, metadata_json, created_at, previous_hash,"
+                " entry_hash, hash_protocol_version"
                 " FROM audit_log WHERE audit_id = ?",
                 (audit_id,),
             ).fetchone()
@@ -900,7 +905,7 @@ class DatabaseService:
             canonical = str(UUID(approval_id.strip()))
         except ValueError:
             return False
-        with self._conn:
+        with unit_of_work(self._conn):
             return expire_escalation_if_due(self._conn, canonical)
 
     def list_approvals(  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches
@@ -939,7 +944,7 @@ class DatabaseService:
                 f"status must be one of {sorted(_APPROVAL_LIST_STATUSES)!r} or omitted"
             )
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        with self._conn:
+        with unit_of_work(self._conn):
             due = self._conn.execute(
                 "SELECT escalation_id FROM escalations WHERE status = 'pending' "
                 "AND expires_at IS NOT NULL AND datetime(expires_at) <= datetime(?)",
@@ -972,7 +977,8 @@ class DatabaseService:
             params.extend([cur_created, cur_created, cur_id])
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = (
-            "SELECT e.escalation_id, e.decision_id, e.status, e.created_at, e.resolved_at, "
+            "SELECT e.escalation_id, e.decision_id, e.role, e.urgency, e.status, "
+            "e.created_at, e.resolved_at, "
             "e.expires_at, e.project_id, e.reviewer, e.review_outcome, e.reason, "
             "d.decision, a.action_id, a.action_type, a.agent_id, "
             "a.target_system, a.target_resource "

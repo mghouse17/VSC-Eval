@@ -18,6 +18,7 @@ def make_config(db_path: str = ":memory:", ttl: int | None = None):
     class _Cfg(Config):  # pylint: disable=too-few-public-methods,missing-class-docstring
         TESTING = True
         VOSCUS_ADMIN_KEY = ADMIN_KEY
+        VOSCUS_OPERATOR_KEYS = {ADMIN_KEY: "operator-alice"}
         VOSCUS_AGENT_KEYS = {"test-key": "agent-1"}
         VOSCUS_POLICY_PATH = "policies/examples.yaml"
         VOSCUS_DB_PATH = db_path

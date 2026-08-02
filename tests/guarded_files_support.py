@@ -18,6 +18,7 @@ from voscus.guarded_files import (
     GuardedFilesystemConfig,
 )
 from voscus.guarded_files.git_inspector import GitCommandResult, GitInspector
+from tests.subprocess_support import run_isolated
 
 AGENT = ActorIdentity(actor_type="agent", actor_id="agent-1")
 APPROVER = ActorIdentity(actor_type="human", actor_id="approver-1")
@@ -104,11 +105,19 @@ def make_gfs(
     return gfs, conn
 
 
+def executor_of(gfs: GuardedFilesystem):
+    """The FilesystemExecutor the facade drives, for fault injection.
+
+    The facade no longer owns an executor — it delegates to the runtime, and the
+    runtime connector owns it. Tests that inject execution faults reach it here
+    so that coupling to internals lives in one place.
+    """
+    _runtime, connector = gfs._runtime()  # pylint: disable=protected-access
+    return connector._executor  # pylint: disable=protected-access
+
+
 def _git(path: Path, *args: str) -> None:
-    subprocess.run(
-        ["git", *args], cwd=path, check=True,
-        capture_output=True, stdin=subprocess.DEVNULL,
-    )
+    run_isolated(["git", *args], cwd=path)
 
 
 def make_git_repo(path: Path) -> None:

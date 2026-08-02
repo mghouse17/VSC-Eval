@@ -171,6 +171,43 @@ re-checked immediately before dispatch. If it expired after authorization,
 `start_execution` transitions the Execution to **CANCELLED** with reason
 `approval_expired_before_dispatch` instead of starting it.
 
+### Durable dispatch ownership and deadlines
+
+Migration 025 adds a lease owner, lease expiry, heartbeat timestamp, monotonic
+fencing token, and absolute execution deadline to every Execution. The governed
+`AgentRuntime` and GitHub gateway paths claim an `AUTHORIZED` execution before
+connector dispatch and pass the returned `ExecutionLease` to `start_execution`
+and every normal terminal transition.
+
+- A live lease excludes a different worker. An expired `AUTHORIZED` lease may
+  be taken over with an incremented fencing token because dispatch has not
+  started.
+- An expired `EXECUTING` lease is never reclaimed or redispatched. The claimant
+  receives `execution_outcome_unknown`; the reconciler later moves the row to
+  `UNKNOWN` for evidence-based recovery.
+- `heartbeat_execution` extends only the current owner/token and never beyond
+  the absolute deadline. A stale token, expired lease, or elapsed deadline
+  cannot start or finalize an execution.
+- A past-deadline `AUTHORIZED` execution is cancelled by reconciliation with
+  `execution_deadline_elapsed`. A stranded `EXECUTING` execution is quarantined
+  as `UNKNOWN`, never guessed to have failed.
+- Terminal transitions clear the active owner and lease expiry while retaining
+  the fencing token, last heartbeat, and deadline as durable diagnostic state.
+
+These primitives are enforced by both in-process governed dispatch and the
+authenticated remote-worker API. A remote worker claims through
+`POST /executions/{id}/lease`, renews through `/lease/heartbeat`, and supplies
+the owner/token reference to `start` and every post-dispatch terminal report.
+The server reloads expiry/deadline timestamps; callers cannot assert them.
+For file-backed databases, AgentRuntime automatically renews both the execution
+and outer operation ledger while a synchronous connector is active; the GitHub
+gateway likewise renews the execution and gateway ledger during provider I/O.
+Renewal uses a separate connection created inside the heartbeat thread and is
+stopped before terminal persistence. A lost heartbeat quarantines the outcome
+as `UNKNOWN`. External SDK workers remain responsible for calling `heartbeat()`
+during their own long-running work because the server cannot observe that work's
+lifetime.
+
 ## 8. Retry rules
 
 `create_retry` creates a **new PENDING Execution** only from `FAILED` or
@@ -236,6 +273,15 @@ execution (`execution_not_found`) from a **stale/concurrent** one
 (`invalid_execution_transition`). No process-local locks are used — this is the
 same conditional-UPDATE pattern Phase 0 established for approval resolution.
 
+For governed dispatch, the compare-and-swap additionally matches
+`lease_owner`, `fencing_token`, a live `lease_expires_at`, and an unelapsed
+`execution_deadline_at`. This prevents a replaced or delayed worker from
+starting or recording a terminal result after losing ownership. Claim and
+heartbeat state is durable, but dedicated claim/heartbeat audit event types and
+a periodic heartbeat loop for long-running connector calls remain follow-up
+work; transition success and stale-lease rejection continue through the normal
+execution audit vocabulary.
+
 ## 13. Audit events
 
 New `audit_log.event_type` values (migration 009): `execution_recorded`,
@@ -272,6 +318,10 @@ codes **by exception type / `.code` only** — never by parsing the message text
 | `ApprovalExpiredError` | `approval_expired` |
 | `ReauthorizationRequiredError` | `reauthorization_required` |
 | `IdempotencyConflictError` | `idempotency_conflict` |
+| `ExecutionLeaseBusyError` | `execution_lease_busy` |
+| `ExecutionLeaseFencedError` | `execution_lease_fenced` |
+| `ExecutionDeadlineExceededError` | `execution_deadline_exceeded` |
+| `ExecutionOutcomeUnknownError` | `execution_outcome_unknown` |
 
 `ExecutionStaleStateError` is a **subclass** of `ExecutionTransitionError` (so callers
 catching the parent still catch it) carrying a distinct `code`. It is raised only when a
@@ -287,8 +337,11 @@ they never reproduce the transition matrix. Full HTTP contract in `docs/api.md`.
 - `POST /actions/{action_id}/executions` → `create_execution` (idempotency-keyed;
   201 new / 200 idempotent replay). The route selects new-vs-replay from the
   service-owned `ExecutionCreationResult.replayed` flag, never by inference.
+- `POST /executions/{execution_id}/lease` claims authorized work for the owning
+  agent and returns the owner/token plus server-owned expiry and deadline.
+- `POST /executions/{execution_id}/lease/heartbeat` renews that fenced claim.
 - `GET /executions/{execution_id}` → `get_execution`.
-- `PATCH /executions/{execution_id}` → one transition, selected by the `transition`
+- `PATCH /executions/{execution_id}` → one agent transition, selected by the `transition`
   verb in the body (no client `expected_status`; compare-and-swap is server-owned):
 
   | `transition` | Service method |
@@ -301,14 +354,15 @@ they never reproduce the transition matrix. Full HTTP contract in `docs/api.md`.
   | `confirm_cancelled` | `confirm_execution_cancelled` (`confirmed_by_executor=True`) |
   | `mark_timed_out` | `mark_execution_timed_out` |
   | `mark_unknown` | `mark_execution_unknown` |
-  | `reconcile` | `reconcile_execution` |
 
 Request IDs on these routes are **header-only** (`X-Request-ID`); a body `request_id`
-is rejected. SDK `report_execution_started` composes `create`→`authorize`→`start`;
-`report_execution_result` dispatches the terminal status to `complete`/`fail`/
-`confirm_cancelled`/`mark_timed_out`/`mark_unknown`. **`retry`
-(`POST /executions/{id}/retry`) remains a pending server route** (404 today);
-`create_retry` exists on the service but is not yet HTTP-exposed.
+is rejected. SDK `report_execution_started` composes create, authorize, claim,
+and start, returning the lease on the Execution. `report_execution_result`
+requires that lease and dispatches the terminal status to `complete`/`fail`/
+`confirm_cancelled`/`mark_timed_out`/`mark_unknown`. Reconciliation is excluded
+from this agent-authenticated route: uncertain outcomes are resolved only by
+the dual-authenticated `/recovery/operations` surface. **`retry`
+(`POST /executions/{id}/retry`) is live** and requires an idempotency key.
 
 ## 15. Request IDs
 

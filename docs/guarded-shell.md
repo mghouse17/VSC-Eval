@@ -17,6 +17,8 @@ Agents are untrusted. The capability prevents an agent from:
   (`python -c`, `node -e`) or an interactive REPL;
 - escaping the workspace (working directory or declared paths);
 - mutating `.git`/`.voscus` protected state;
+- bypassing guarded Git with branch, checkout, reset, rebase, merge, tag,
+  staging, commit, push, or any unknown Git subcommand;
 - leaking credentials via arguments, environment, stdin, or command output;
 - injecting loader/resolution environment variables (`LD_PRELOAD`, `PATH`, …);
 - running unknown/untrusted executables without approval;
@@ -31,12 +33,16 @@ Shell effects are **irreversible** — there is no rollback. The guarantees are
 
 ```python
 GuardedShell(conn).run(
-    executable, arguments, *, actor,
+    executable, arguments, *, actor, operation_key,
     working_directory=".", environment=None, timeout_seconds=None,
     declared_paths=(), declared_network=NetworkDeclaration(),
-    stdin_policy=StdinPolicy(), capability=None,
+    stdin_policy=StdinPolicy(), approval_id=None,
 )
 ```
+
+`operation_key` is caller-owned and must be reused for retries and approval
+resumption. `approval_id` resumes a command that previously escalated; there is no
+`capability=` argument (see below).
 
 There is **no raw command-string parameter**. Literal shell metacharacters in
 ordinary argv elements (`["git","grep","feature/*"]`) are passed through verbatim
@@ -59,6 +65,23 @@ Interpreter commands are classified: `script_file` / `module` → **ESCALATE**
 `inline_code` (`-c`/`-e`) / `interactive` / `shell_command` (`-c`, `/c`,
 `-Command`) → **BLOCK**. Benign info flags (`--version`, `--help`) are not
 interpreter execution.
+
+## Git boundary
+
+The shell facade is not a second Git API. After resolving the executable to its
+canonical path, preflight structurally rejects every directly requested Git CLI
+invocation. This
+includes branch, checkout/switch, reset, rebase, merge, tag, all staging/index
+commands, commit, fetch/pull/push, aliases, and mutation-capable plumbing. It also
+includes apparent inspections: Git configuration can activate external helpers,
+and commands such as status can perform optional index refreshes, so a durable
+read-only exception cannot be inferred from argv alone.
+
+These failures use `git_shell_mutation_denied` and occur before normalization,
+policy evaluation, approval creation, or subprocess launch. Commit and push are
+available only through the typed guarded Git facade/API. Other meaningful Git
+mutations are intentionally unsupported until they receive their own structured,
+observed, idempotent contracts.
 
 ## Environment
 
@@ -85,10 +108,17 @@ binding + declared network/paths) and an **assessment fingerprint** (executable
 identity/hash/trust, interpreter mode, working-dir + Git state, declared-path
 facts, privilege, network). Every execution requires a single-use, expiring
 `ShellExecutionCapability`. ALLOW/WARN mint one internally; ESCALATE raises
-`AuthorizationRequiredError` and a trusted approver mints one via
-`authorize(assessment, approver=...)`. The executor claims the capability, then
-re-runs preflight and rejects if either fingerprint changed (`preflight_stale` /
-`authorization_mismatch`).
+`AuthorizationRequiredError` carrying the **persisted** `approval_id`, which an
+operator resolves through the authenticated approvals API. The caller then
+re-invokes the same command with `approval_id=`, and an approver capability is
+minted only from that committed consumption. The executor claims the capability,
+then re-runs preflight and rejects if either fingerprint changed
+(`preflight_stale` / `authorization_mismatch`).
+
+There is no `authorize()` method and no `capability=` argument (audit Gate 1
+items 1-2): the first minted authority from a caller-chosen identity, letting an
+agent approve its own escalation; the second skipped preflight, policy and audit
+for anyone holding a capability object.
 
 ## Execution, containment, output
 
@@ -122,7 +152,7 @@ independently observed this phase.
 | **ALLOW** | trusted, hash-verified executable; read-only inspection; no network/mutation/interpreter/sensitive inputs |
 | **WARN** | trusted build/test/lint/format; workspace-local; no network/tracked/sensitive |
 | **ESCALATE** | untrusted-but-resolvable executable; script/module execution; declared network; declared filesystem interaction; Git-tracked/sensitive; secrets present |
-| **BLOCK** (structural, pre-policy) | raw shell strings; shell/inline/interactive interpreter; privilege escalation; workspace escape; `.git`/`.voscus` mutation; catastrophic destructive command; dangerous env loader; invalid stdin; missing executable; untrusted executable when `require_allowlisted` |
+| **BLOCK** (structural, pre-policy) | raw shell strings; shell/inline/interactive interpreter; privilege escalation; workspace escape; `.git`/`.voscus` mutation; any Git CLI invocation; catastrophic destructive command; dangerous env loader; invalid stdin; missing executable; untrusted executable when `require_allowlisted` |
 
 ## Audit
 
@@ -152,6 +182,7 @@ secret values, environment values, or raw argv/stdin.
 `unsupported_shell_behavior`, `interpreter_mode_blocked`, `privilege_denied`,
 `executable_not_found`, `executable_untrusted`, `workspace_escape`,
 `sensitive_path`, `dangerous_environment`, `invalid_stdin`, `destructive_command`,
+`git_shell_mutation_denied`,
 `timeout`, `output_limit_exceeded`, `preflight_stale`, `termination_unverified`,
 `operation_blocked`, `capability_unavailable`, `execution_failed`,
 `authorization_required`, `authorization_mismatch`, `authorization_expired`,

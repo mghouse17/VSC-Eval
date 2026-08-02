@@ -1,12 +1,21 @@
 name: CI
+run-name: "voscus:${{ inputs.voscus_correlation_id }}"
 
 on:
   push:
     branches:
       - main
+      - master
   pull_request:
     branches:
       - main
+      - master
+  workflow_dispatch:
+    inputs:
+      voscus_correlation_id:
+        description: Server-owned Voscus recovery correlation
+        required: true
+        type: string
 
 jobs:
   lint-test-build:
@@ -31,7 +40,128 @@ jobs:
         run: pylint src/
 
       - name: Test
-        run: pytest --cov=src/
+        run: pytest -m "not performance and not docker" --cov=src/
 
       - name: Build Docker image
         run: docker build -t voscus-core:ci .
+
+      # Runs INSIDE the built 3.12 image. The audit found the Dockerfile on
+      # python:3.12-slim while core called uuid.uuid7() (3.14+), so the deployed
+      # image could not mint a single canonical identifier — and the test suite
+      # missed it entirely because it ran on a local 3.14 interpreter. This step
+      # is mandatory and fails the build; it never skips.
+      - name: Container smoke (production image)
+        run: |
+          docker run --rm \
+            -e VOSCUS_POLICY_PATH=/app/policies/default.yaml \
+            -e PYTHONPATH=/app/src \
+            voscus-core:ci \
+            python /app/scripts/container_smoke.py
+
+  # This is a separate mandatory release-boundary job. The ordinary unit job
+  # excludes Docker tests, so an unavailable daemon cannot turn containment
+  # proof into a successful skip.
+  docker-containment:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Require Docker and Compose
+        run: |
+          docker info
+          docker compose version
+
+      - name: Execute containment boundary proof
+        run: >-
+          pytest tests/test_containment_boundary.py
+          -m docker
+          --basetemp=.pytest-tmp-docker-containment
+          -vv
+
+  # This named check is the Phase 1 release record. Repository branch protection
+  # must require it in addition to lint-test-build and docker-containment.
+  phase1-release-evidence:
+    runs-on: ubuntu-latest
+    needs:
+      - lint-test-build
+      - docker-containment
+    permissions:
+      contents: read
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout exact release candidate
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up release Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install release test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      # Run each case in a fresh process and basetemp. This preserves failure
+      # attribution and prevents one rehearsal server from affecting another.
+      - name: Execute Phase 1 production workflow matrix
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          mkdir -p release-evidence
+          pytest tests/test_production_workflow_live.py::test_complete_production_workflow_rehearsal -q --basetemp=.pytest-tmp-release-complete --junitxml=release-evidence/01-complete.xml
+          pytest tests/test_production_workflow_live.py::test_rejected_production_workflow_stops_before_shell_git_or_github -q --basetemp=.pytest-tmp-release-rejected --junitxml=release-evidence/02-rejected.xml
+          pytest tests/test_production_workflow_live.py::test_post_pr_reporting_crash_is_recovered_without_redispatch -q --basetemp=.pytest-tmp-release-crash --junitxml=release-evidence/03-crash-recovery.xml
+          pytest tests/test_production_workflow_live.py::test_github_preflight_outage_retries_without_provider_mutation -q --basetemp=.pytest-tmp-release-provider-outage --junitxml=release-evidence/04-provider-outage.xml
+          pytest tests/test_production_workflow_live.py::test_database_outage_and_lost_api_response_replay_one_lifecycle -q --basetemp=.pytest-tmp-release-database-api --junitxml=release-evidence/05-database-api.xml
+          pytest tests/test_production_workflow_live.py::test_two_inflight_workflows_share_one_mutation_pipeline -q --basetemp=.pytest-tmp-release-inflight --junitxml=release-evidence/06-inflight.xml
+
+      # Keep the six production workflow cases stable while binding the full
+      # 9 mutations x 5 failure boundaries matrix into the same artifact.
+      - name: Execute guarded mutation adversarial matrix
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: >-
+          pytest tests/test_mutation_adversarial_matrix.py -q
+          --basetemp=.pytest-tmp-release-adversarial
+          --junitxml=release-evidence/adversarial-matrix.xml
+
+      - name: Validate and bind release evidence manifest
+        run: >-
+          python scripts/release_evidence_manifest.py
+          --junit release-evidence/0[1-6]-*.xml
+          --adversarial-junit release-evidence/adversarial-matrix.xml
+          --output release-evidence/manifest.json
+          --commit "${{ github.sha }}"
+          --repository "${{ github.repository }}"
+          --run-id "${{ github.run_id }}"
+          --run-attempt "${{ github.run_attempt }}"
+          --workflow-ref "${{ github.workflow_ref }}"
+          --runner-os "${{ runner.os }}"
+          --python-version "3.12"
+
+      - name: Preserve Phase 1 release evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase1-release-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-evidence/
+          if-no-files-found: error
+          retention-days: 90

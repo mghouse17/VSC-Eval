@@ -24,6 +24,7 @@ from voscus.engine.orchestrator import evaluate_action
 from voscus_sdk import VoscusClient
 from voscus_sdk.exceptions import (
     VoscusConflictError,
+    VoscusExecutionLeaseError,
     VoscusExecutionTransitionError,
     VoscusIdempotencyConflictError,
     VoscusNotFoundError,
@@ -141,6 +142,7 @@ def test_report_result_succeeded(live_server):
         )
         final = client.report_execution_result(
             execution.execution_id, status=ExecutionStatus.SUCCEEDED,
+            lease=execution.lease,
             result_summary="completed", result_reference="commit:abc",
         )
     assert final.status is ExecutionStatus.SUCCEEDED
@@ -156,7 +158,8 @@ def test_report_result_failed(live_server):
             executor_type="claude_code", executor_id="tool-1",
         )
         final = client.report_execution_result(
-            execution.execution_id, status=ExecutionStatus.FAILED, failure_code="tool_error",
+            execution.execution_id, status=ExecutionStatus.FAILED,
+            lease=execution.lease, failure_code="tool_error",
         )
     assert final.status is ExecutionStatus.FAILED
     assert final.failure_code == "tool_error"
@@ -170,10 +173,14 @@ def test_terminal_transition_conflict(live_server):
             action_id=action_id, decision_id=decision_id,
             executor_type="claude_code", executor_id="tool-1",
         )
-        client.report_execution_result(execution.execution_id, status=ExecutionStatus.SUCCEEDED)
-        with pytest.raises(VoscusExecutionTransitionError):
+        client.report_execution_result(
+            execution.execution_id, status=ExecutionStatus.SUCCEEDED,
+            lease=execution.lease,
+        )
+        with pytest.raises(VoscusExecutionLeaseError):
             client.report_execution_result(
-                execution.execution_id, status=ExecutionStatus.SUCCEEDED
+                execution.execution_id, status=ExecutionStatus.SUCCEEDED,
+                lease=execution.lease,
             )
 
 

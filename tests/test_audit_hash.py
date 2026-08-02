@@ -319,8 +319,14 @@ def test_verify_audit_chain_valid_after_multiple_events(conn, svc):
 
 
 def test_hash_protocol_version_constant():
+    """Migration 016 added execution_id to the hashed field set → protocol 2.
+
+    Bumping this constant is the deliberate signal that the canonical field list
+    changed. v1 rows written before 016 remain verifiable; see
+    tests/test_audit_protocol_v2.py.
+    """
     from voscus.db.audit_hash import HASH_PROTOCOL_VERSION
-    assert HASH_PROTOCOL_VERSION == 1
+    assert HASH_PROTOCOL_VERSION == 2
 
 
 def test_verify_audit_chain_detects_missing_hash(conn, saved_action):

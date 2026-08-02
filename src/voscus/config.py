@@ -1,7 +1,53 @@
 """Runtime configuration for Voscus Core."""
 
 import os
+import re
 from pathlib import Path
+
+_MAX_SECRET_FILE_BYTES = 65_536
+_SHA256_KEY_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def is_sha256_credential_verifier(value: object) -> bool:
+    """Return whether a configured API credential is a canonical verifier."""
+    return isinstance(value, str) and _SHA256_KEY_RE.fullmatch(value) is not None
+
+
+def _validate_configured_key(value: str, *, variable: str) -> str:
+    if value.startswith("sha256:") and not is_sha256_credential_verifier(value):
+        raise ValueError(f"Invalid {variable} SHA-256 credential verifier")
+    return value
+
+
+def _secret_from_env(name: str) -> str | None:
+    """Read one secret from ``NAME`` or an absolute ``NAME_FILE`` path.
+
+    File-backed values keep credentials out of container configuration and
+    process environments. A non-empty direct value and file reference are
+    ambiguous and therefore rejected. Secret files are bounded regular files;
+    symlinks and NUL-bearing values fail closed.
+    """
+    direct = os.getenv(name)
+    file_name = os.getenv(f"{name}_FILE")
+    if direct and direct.strip() and file_name and file_name.strip():
+        raise ValueError(f"Configure only one of {name} or {name}_FILE")
+    if not file_name or not file_name.strip():
+        return direct
+
+    path = Path(file_name.strip())
+    if not path.is_absolute():
+        raise ValueError(f"{name}_FILE must be an absolute path")
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"{name}_FILE must reference a regular non-symlink file")
+    if path.stat().st_size > _MAX_SECRET_FILE_BYTES:
+        raise ValueError(f"{name}_FILE exceeds the secret size limit")
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"{name}_FILE could not be read") from exc
+    if "\x00" in value:
+        raise ValueError(f"{name}_FILE contains an invalid value")
+    return value
 
 
 def _int_from_env(name: str, default: int) -> int:
@@ -65,7 +111,25 @@ def _parse_agent_keys(raw: str) -> dict[str, str]:
             raise ValueError("Invalid VOSCUS_AGENT_KEYS entry: agent_id must not be empty")
         if not api_key:
             raise ValueError("Invalid VOSCUS_AGENT_KEYS entry: api_key must not be empty")
-        result[api_key] = agent_id
+        result[_validate_configured_key(api_key, variable="VOSCUS_AGENT_KEYS")] = agent_id
+    return result
+
+
+def _parse_operator_keys(raw: str) -> dict[str, str]:
+    """Parse ``operator_id=credential`` pairs into credential -> identity."""
+    result: dict[str, str] = {}
+    if not raw.strip():
+        return result
+    for pair in raw.split(","):
+        operator_id, separator, credential = pair.strip().partition("=")
+        if not separator or not operator_id.strip() or not credential.strip():
+            raise ValueError(
+                "Invalid VOSCUS_OPERATOR_KEYS entry; expected operator_id=credential"
+            )
+        normalized = _validate_configured_key(
+            credential.strip(), variable="VOSCUS_OPERATOR_KEYS"
+        )
+        result[normalized] = operator_id.strip()
     return result
 
 
@@ -73,16 +137,41 @@ class Config:
     """Default Flask configuration."""
 
     VOSCUS_ENV = os.getenv("VOSCUS_ENV", "local")
-    VOSCUS_ADMIN_KEY = os.getenv("VOSCUS_ADMIN_KEY")
+    # ``all`` preserves the local/development monolith. Production containment
+    # uses mutually exclusive workspace_executor/provider_gateway roles.
+    VOSCUS_SERVICE_ROLE = os.getenv("VOSCUS_SERVICE_ROLE", "all")
+    VOSCUS_ADMIN_KEY = _secret_from_env("VOSCUS_ADMIN_KEY")
+    VOSCUS_OPERATOR_KEYS: dict[str, str] = _parse_operator_keys(
+        _secret_from_env("VOSCUS_OPERATOR_KEYS") or ""
+    )
     VOSCUS_AGENT_KEYS: dict[str, str] = _parse_agent_keys(
-        os.getenv("VOSCUS_AGENT_KEYS", "")
+        _secret_from_env("VOSCUS_AGENT_KEYS") or ""
     )
     VOSCUS_POLICY_PATH = os.getenv("VOSCUS_POLICY_PATH", str(Path("policies/default.yaml")))
     # No default: absent means GitHub webhook verification is unavailable. The
     # verifier is constructed from this validated config at the composition root.
-    VOSCUS_GITHUB_WEBHOOK_SECRET = os.getenv("VOSCUS_GITHUB_WEBHOOK_SECRET")
+    VOSCUS_GITHUB_WEBHOOK_SECRET = _secret_from_env("VOSCUS_GITHUB_WEBHOOK_SECRET")
     VOSCUS_DB_PATH = os.getenv("VOSCUS_DB_PATH", "data/voscus.db")
     MAX_CONTENT_LENGTH = _int_from_env("VOSCUS_MAX_CONTENT_LENGTH", 1_048_576)
+    # --- SQLite concurrency substrate (audit P1-21) -----------------------------
+    # Production connections previously set only `PRAGMA foreign_keys = ON`: no
+    # WAL, no busy_timeout. That is safe for exactly one writer and unsafe the
+    # moment a second process touches the same file, which the reconciler does.
+    # WAL lets readers proceed during a write; busy_timeout makes a contended
+    # write wait instead of failing instantly. Both are applied by connect_db to
+    # EVERY connection, production and test, so the two never diverge.
+    VOSCUS_SQLITE_BUSY_TIMEOUT_MS: int = _int_from_env(
+        "VOSCUS_SQLITE_BUSY_TIMEOUT_MS", 5_000
+    )
+    # Bounded application-level retry on SQLITE_BUSY, on top of busy_timeout.
+    # Scoped to short, database-only, idempotent transactions — never to a
+    # transaction spanning a connector, Git or HTTP side effect.
+    VOSCUS_SQLITE_BUSY_MAX_RETRIES: int = _int_from_env(
+        "VOSCUS_SQLITE_BUSY_MAX_RETRIES", 5
+    )
+    VOSCUS_SQLITE_BUSY_RETRY_BASE_MS: int = _int_from_env(
+        "VOSCUS_SQLITE_BUSY_RETRY_BASE_MS", 25
+    )
     # --- Approval expiration (opt-in) -------------------------------------------
     # Unset (default) => approvals never expire (expires_at stays NULL), preserving
     # today's behavior exactly. A positive int stamps expires_at = created_at + TTL
@@ -175,7 +264,7 @@ class Config:
     # Server key for secret HMAC binding. No default: when guarded shell is
     # enabled and secret bindings may be processed, a stable >=32-byte key is
     # required or GuardedShellConfig init fails closed. Never emitted.
-    VOSCUS_SHELL_HMAC_KEY = os.getenv("VOSCUS_SHELL_HMAC_KEY")
+    VOSCUS_SHELL_HMAC_KEY = _secret_from_env("VOSCUS_SHELL_HMAC_KEY")
 
     # --- Guarded git capability -------------------------------------------------
     # Reuses VOSCUS_WORKSPACE_ROOT. Unset workspace root => capability unavailable.
@@ -189,6 +278,23 @@ class Config:
     )
     # Comma-separated allowlist of remote NAMES a push may target (never raw URLs).
     VOSCUS_GIT_REMOTE_NAMES = os.getenv("VOSCUS_GIT_REMOTE_NAMES", "origin")
+    # Network Git is fail-closed twice: the remote name and its effective push
+    # URL must both be server-allowlisted. Local/file transports are never
+    # enabled from production configuration.
+    VOSCUS_GIT_REMOTE_PROTOCOLS = os.getenv(
+        "VOSCUS_GIT_REMOTE_PROTOCOLS", "https,ssh"
+    )
+    VOSCUS_GIT_REMOTE_HOSTS = os.getenv("VOSCUS_GIT_REMOTE_HOSTS", "")
+    VOSCUS_GIT_AUTHOR_NAME = os.getenv("VOSCUS_GIT_AUTHOR_NAME", "Voscus Guarded Git")
+    VOSCUS_GIT_AUTHOR_EMAIL = os.getenv(
+        "VOSCUS_GIT_AUTHOR_EMAIL", "voscus@localhost"
+    )
+    # The Git transport receives only a path to a read-only Docker secret. The
+    # token itself is never loaded into Flask configuration or process argv/env.
+    VOSCUS_GIT_HTTPS_TOKEN_FILE = os.getenv("VOSCUS_GIT_HTTPS_TOKEN_FILE")
+    VOSCUS_GIT_ASKPASS_EXECUTABLE = os.getenv(
+        "VOSCUS_GIT_ASKPASS_EXECUTABLE", "/app/scripts/git_askpass.py"
+    )
     VOSCUS_GIT_LS_REMOTE_TIMEOUT_SECONDS: int = _int_from_env(
         "VOSCUS_GIT_LS_REMOTE_TIMEOUT_SECONDS", 15
     )
@@ -215,7 +321,7 @@ class Config:
     # The gateway is the sole holder of the GitHub token. No default: absent means
     # the gateway is unavailable and GitHubGatewayConfig.from_config fails closed.
     # Never serialized, logged, audited, or returned.
-    VOSCUS_GITHUB_TOKEN = os.getenv("VOSCUS_GITHUB_TOKEN")
+    VOSCUS_GITHUB_TOKEN = _secret_from_env("VOSCUS_GITHUB_TOKEN")
     VOSCUS_GITHUB_API_BASE = os.getenv("VOSCUS_GITHUB_API_BASE", "https://api.github.com")
     # Comma-separated owner/repository allowlist (the only repositories the gateway
     # may operate on).
@@ -243,6 +349,13 @@ class Config:
     VOSCUS_GITHUB_MAX_CAPABILITY_TTL_SECONDS: int = _int_from_env(
         "VOSCUS_GITHUB_MAX_CAPABILITY_TTL_SECONDS", 1800  # 30 minutes
     )
+    # Trusted injection seam used by tests/embedders. Production create_app
+    # composes the gateway only from server-owned token + repository allowlist.
+    VOSCUS_GITHUB_GATEWAY = None
+    # Server-owned callable for attesting bounded recovery evidence before an
+    # operator may resolve UNKNOWN to a terminal outcome. Deliberately has no
+    # environment-string form: production composition must inject trusted code.
+    VOSCUS_RECOVERY_EVIDENCE_VERIFIER = None
 
     # --- Trusted content observers (bounded pre-execution content inspection) ---
     # Scan bounds (fail closed on any limit hit) + magnitude thresholds. The

@@ -20,7 +20,7 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Callable, ClassVar
+from typing import Callable, ClassVar, Protocol
 from uuid import uuid4
 
 __all__ = [
@@ -33,6 +33,7 @@ __all__ = [
     "ActorIdentity",
     "ExecutionCapability",
     "CapabilityRegistry",
+    "ConsumedApprovalProtocol",
 ]
 
 # Module-private minting token. Held only by CapabilityRegistry; external code
@@ -91,6 +92,26 @@ class InvalidActorError(CapabilityError):
 
     code = "invalid_actor"
     _default_message = "The actor identity is invalid."
+
+
+class ConsumedApprovalProtocol(Protocol):
+    """The shape ``issue_approver`` needs from a consumed approval.
+
+    Declared structurally so this module does not import
+    ``voscus.approvals.authorization``, which would invert the layering — the
+    approvals package builds on capabilities, not the reverse. The only real
+    implementation is ``ConsumedApproval``, which cannot be constructed outside
+    its own module.
+    """
+
+    @property
+    def approval_id(self) -> str: ...
+
+    @property
+    def reviewer(self) -> str: ...
+
+    @property
+    def capability_id(self) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -317,7 +338,7 @@ class CapabilityRegistry:
         self._lock = threading.Lock()
         self._entries: dict[str, _RegistryEntry] = {}
 
-    def _issue(  # pylint: disable=too-many-arguments
+    def _issue(  # pylint: disable=too-many-arguments,too-many-locals
         self,
         *,
         request_fingerprint: str,
@@ -332,11 +353,17 @@ class CapabilityRegistry:
         approval_reference: str | None,
         ttl_seconds: int,
         warnings: tuple[str, ...],
+        capability_id: str | None = None,
     ) -> ExecutionCapability:
         now = self._clock()
         capability = self._capability_cls(
             _CONSTRUCTION_TOKEN,
-            capability_id=f"cap_{uuid4()}",
+            # An approver capability reuses the id generated BEFORE the claim
+            # transaction and stamped onto the approval during consumption, so
+            # escalations.authorization_capability_id, the execution metadata
+            # and the capability object all name the same thing. Minting a
+            # fresh id here would break that linkage silently.
+            capability_id=capability_id or f"cap_{uuid4()}",
             operation_id=f"op_{uuid4()}",
             request_fingerprint=request_fingerprint,
             assessment_fingerprint=assessment_fingerprint,
@@ -361,12 +388,23 @@ class CapabilityRegistry:
         return self._issue(issuer=_ENGINE_ISSUER, approver=None, **kwargs)  # type: ignore[arg-type]
 
     def issue_approver(
-        self, *, approver: ActorIdentity, **kwargs: object
+        self, *, consumed_approval: "ConsumedApprovalProtocol", **kwargs: object
     ) -> ExecutionCapability:
-        """Mint an approver-issued capability for an approved ESCALATE decision."""
+        """Mint an approver-issued capability for a CONSUMED persisted approval.
+
+        Takes proof of consumption, never a caller-supplied identity. The
+        approver recorded on the capability is derived from the persisted
+        approval's reviewer, so an agent cannot nominate itself: it has no way
+        to obtain a ConsumedApproval (audit Gate 1 items 1-2).
+        """
+        approver = ActorIdentity(
+            actor_type="human", actor_id=consumed_approval.reviewer
+        )
         return self._issue(  # type: ignore[arg-type]
-            issuer=f"{approver.actor_type}:{approver.actor_id}",
+            issuer=f"approval:{consumed_approval.approval_id}",
             approver=approver,
+            approval_reference=consumed_approval.approval_id,
+            capability_id=consumed_approval.capability_id,
             **kwargs,
         )
 

@@ -85,7 +85,10 @@ def _operator_waiter(conn, db: DatabaseService, *, outcome: str) -> ApprovalWait
         escalation_id = db.list_pending_approvals()[0]["escalation_id"]
         print(f"    [operator] resolving escalation {escalation_id} -> {outcome}")
         db.resolve_approval(approval_id=escalation_id, outcome=outcome,
-                            reason=f"demo operator {outcome}", reviewed_by="operator-1")
+                            reason=f"demo operator {outcome}", reviewed_by="operator-1",
+                            # What the authenticated /approvals API records;
+                            # authorization refuses self-asserted provenance.
+                            identity_source="api_authenticated")
         done["resolved"] = True
 
     return ApprovalWaiter(conn, sleep=operator_acts)

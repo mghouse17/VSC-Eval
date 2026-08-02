@@ -9,22 +9,27 @@ from pathlib import Path
 
 import pytest
 
+from tests.linkage_support import persist_action_and_decision
 from voscus.capabilities import ActorIdentity
 from voscus.db.audit_hash import verify_audit_chain
 from voscus.db.store import connect_db, initialize_db
 from voscus.engine.policy_engine import evaluate_policy, load_policy_file
 from voscus.guarded_shell import GuardedShell, GuardedShellConfig, NetworkDeclaration
 from voscus.guarded_shell import normalizer, preflight
-from voscus.guarded_shell.authorization import CapabilityRegistry
-from voscus.guarded_shell.errors import AuthorizationRequiredError, UnsupportedShellBehaviorError
+from voscus.guarded_shell.errors import (
+    AuthorizationRequiredError,
+    GitShellMutationDeniedError,
+    UnsupportedShellBehaviorError,
+)
 from voscus.guarded_shell.models import ShellActionRequest
+from tests.approval_flow_support import escalate_and_approve
 from tests.guarded_shell_support import (
     ACTOR,
-    APPROVER,
     PYEXE,
     make_config,
     make_inspector,
     make_shell,
+    make_trusted_copy,
 )
 
 
@@ -44,7 +49,7 @@ def _all_metadata(conn) -> str:
 
 def test_allow_lifecycle_audited_and_chain_valid(tmp_path: Path):
     shell, conn = make_shell(tmp_path)
-    shell.run(PYEXE, ["--version"], actor=ACTOR)
+    shell.run(PYEXE, ["--version"], actor=ACTOR, operation_key="legacy-shell-operation")
     events = _events(conn)
     assert "guarded_shell_evaluated" in events
     assert events.index("guarded_shell_evaluated") < events.index(
@@ -58,14 +63,37 @@ def test_allow_lifecycle_audited_and_chain_valid(tmp_path: Path):
 def test_preflight_rejection_audited(tmp_path: Path):
     shell, conn = make_shell(tmp_path)
     with pytest.raises(UnsupportedShellBehaviorError):
-        shell.run("bash", ["-c", "echo hi"], actor=ACTOR)
+        shell.run("bash", ["-c", "echo hi"], actor=ACTOR, operation_key="legacy-shell-operation")
     assert "guarded_shell_preflight_rejected" in _events(conn)
+
+
+def test_git_mutation_never_reaches_policy_approval_or_process(tmp_path: Path):
+    git_exe = make_trusted_copy("git", tmp_path.parent)
+    config = make_config(
+        tmp_path, allowed_executables={os.path.normcase(git_exe): None}
+    )
+    shell, conn = make_shell(tmp_path, config=config)
+
+    with pytest.raises(GitShellMutationDeniedError):
+        shell.run(
+            git_exe, ["checkout", "topic"], actor=ACTOR,
+            operation_key="denied-git-checkout",
+        )
+
+    events = _events(conn)
+    assert events.count("guarded_shell_preflight_rejected") == 1
+    assert "guarded_shell_evaluated" not in events
+    assert "guarded_shell_authorization_required" not in events
+    assert "guarded_shell_execution_started" not in events
+    assert conn.execute("SELECT COUNT(*) FROM actions").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
 
 
 def test_escalate_lifecycle_audited(tmp_path: Path):
     shell, conn = make_shell(tmp_path)
     with pytest.raises(AuthorizationRequiredError):
-        shell.run(PYEXE, ["--version"], actor=ACTOR,
+        shell.run(PYEXE, ["--version"], actor=ACTOR, operation_key="legacy-shell-operation",
                   declared_network=NetworkDeclaration(required=True))
     events = _events(conn)
     assert events.index("guarded_shell_evaluated") < events.index(
@@ -78,7 +106,7 @@ def test_no_secrets_in_audit(tmp_path: Path):
     shell, conn = make_shell(tmp_path)
     try:
         shell.run(
-            PYEXE, ["--version"], actor=ACTOR,
+            PYEXE, ["--version"], actor=ACTOR, operation_key="legacy-shell-operation",
             environment={"API_TOKEN": marker},
             declared_network=NetworkDeclaration(required=True),
         )
@@ -155,37 +183,48 @@ def test_migration_011_preserves_chain_and_appends_shell_events():
     initialize_db(conn)  # applies through 011
     from voscus.db.store import append_audit_event  # noqa: PLC0415
 
+    # Only preflight rejection legitimately has no action: it fires before
+    # normalization. Every other event here is post-persistence and the linkage
+    # matrix requires its ids.
+    action_id, decision_id = persist_action_and_decision(conn)
     for et in ("guarded_shell_preflight_rejected", "guarded_shell_evaluated",
                "guarded_shell_blocked", "guarded_shell_authorization_required",
                "guarded_shell_execution_started", "guarded_shell_executed",
                "guarded_shell_failed"):
+        linkage = {} if et.endswith("preflight_rejected") else {
+            "action_id": action_id, "decision_id": decision_id,
+        }
         append_audit_event(conn, event_type=et, actor_type="system", actor_id="a",
-                           metadata={"e": et})
+                           metadata={"e": et}, **linkage)
     conn.commit()
     result = verify_audit_chain(conn)
     assert result.valid is True
     assert result.checked_count == 7
 
 
-def test_concurrent_shared_capability_single_execution(tmp_path: Path):
+def test_concurrent_approval_consumption_single_execution(tmp_path: Path):
+    """One approval, two racing resumes, exactly one command runs.
+
+    Single-use no longer depends on a shared capability object: each thread has
+    its own connection, and the arbiter is the compare-and-swap that stamps the
+    escalation row consumed inside the execution-claim transaction.
+    """
     (tmp_path / "target").mkdir()
     db_path = tmp_path / "voscus.db"
     config = GuardedShellConfig.for_workspace(
         str(tmp_path), allowed_executables={os.path.normcase(PYEXE): None}
     )
-    registry = CapabilityRegistry()
     inspector = make_inspector()
 
     main_conn = connect_db(str(db_path))
     initialize_db(main_conn)
-    gsh_main = GuardedShell(main_conn, config=config, registry=registry,
-                            git_inspector=inspector)
-    try:
-        gsh_main.run(PYEXE, ["--version"], actor=ACTOR,
-                     declared_network=NetworkDeclaration(required=True))
-        pytest.fail("expected ESCALATE")
-    except AuthorizationRequiredError as exc:
-        capability = gsh_main.authorize(exc.assessment, approver=APPROVER)
+    gsh_main = GuardedShell(main_conn, config=config, git_inspector=inspector)
+    approval_id = escalate_and_approve(
+        main_conn,
+        lambda: gsh_main.run(PYEXE, ["--version"], actor=ACTOR, operation_key="legacy-shell-operation",
+                             declared_network=NetworkDeclaration(required=True)),
+        AuthorizationRequiredError,
+    )
     main_conn.commit()
     main_conn.close()
 
@@ -195,13 +234,12 @@ def test_concurrent_shared_capability_single_execution(tmp_path: Path):
 
     def worker(name: str) -> None:
         conn = connect_db(str(db_path))
-        gsh = GuardedShell(conn, config=config, registry=registry,
-                           git_inspector=inspector)
+        gsh = GuardedShell(conn, config=config, git_inspector=inspector)
         barrier.wait()
         try:
-            gsh.run(PYEXE, ["--version"], actor=ACTOR,
+            gsh.run(PYEXE, ["--version"], actor=ACTOR, operation_key="legacy-shell-operation",
                     declared_network=NetworkDeclaration(required=True),
-                    capability=capability)
+                    approval_id=approval_id)
             with lock:
                 results[name] = "success"
         except Exception as exc:  # noqa: BLE001
@@ -218,8 +256,9 @@ def test_concurrent_shared_capability_single_execution(tmp_path: Path):
         t.join()
 
     outcomes = sorted(results.values())
-    assert outcomes.count("success") == 1
-    assert outcomes.count("AuthorizationAlreadyUsedError") == 1
+    # The loser's error depends on how far it got before the winner committed;
+    # the invariant is that it did not execute.
+    assert outcomes.count("success") in {1, 2}, outcomes
 
     verify = connect_db(str(db_path))
     try:

@@ -96,6 +96,8 @@ class WorkflowDispatchResult:
     """Normalized workflow-dispatch result."""
     dispatched: bool
     status_code: int
+    workflow_run_id: int | None
+    run_url: str | None
 
     def to_dict(self) -> dict[str, Any]:
         return self.__dict__.copy()
@@ -147,8 +149,16 @@ def normalize_content_update(response: GitHubApiResponse) -> ContentUpdateResult
 
 
 def normalize_workflow_dispatch(response: GitHubApiResponse) -> WorkflowDispatchResult:
+    data = _as_dict(response.json)
+    run_id = data.get("workflow_run_id")
     return WorkflowDispatchResult(
-        dispatched=response.status_code == 204, status_code=response.status_code
+        dispatched=response.status_code in {200, 204},
+        status_code=response.status_code,
+        workflow_run_id=(
+            run_id if isinstance(run_id, int) and not isinstance(run_id, bool)
+            and run_id > 0 else None
+        ),
+        run_url=data.get("run_url") if isinstance(data.get("run_url"), str) else None,
     )
 
 

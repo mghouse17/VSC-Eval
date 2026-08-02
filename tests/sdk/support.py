@@ -188,6 +188,21 @@ def execution_body(
     return body
 
 
+def execution_lease_body(
+    *, execution_id: str = "ex_1", lease_owner: str = "sdk:test-worker",
+    fencing_token: int = 1,
+) -> dict[str, Any]:
+    """A canonical execution lease response body."""
+    return {
+        "execution_id": execution_id,
+        "lease_owner": lease_owner,
+        "fencing_token": fencing_token,
+        "lease_expires_at": "2026-08-01T12:05:00Z",
+        "execution_deadline_at": "2026-08-01T13:00:00Z",
+        "request_id": "req_lease",
+    }
+
+
 class FakeClock:
     """Deterministic monotonic clock + sleeper for polling tests (no real sleep).
 

@@ -7,6 +7,7 @@ in-memory DB and deterministic approval waiters.
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 
@@ -28,6 +29,7 @@ class FakeTransport:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
+        self.requests: list[HttpRequest] = []
         self._routes: dict[tuple[str, str], tuple[int, object]] = {}
         self._default_get = (404, {"message": "Not Found"})
 
@@ -36,11 +38,16 @@ class FakeTransport:
         return self
 
     def send(self, request: HttpRequest) -> HttpResponse:
+        self.requests.append(request)
         self.calls.append((request.method, request.url))
         path = request.url.split("?", 1)[0]
         for (method, fragment), (status, body) in self._routes.items():
             if request.method == method and path.endswith(fragment):
                 return self._response(status, body)
+        if request.method == "GET" and path.endswith("/pulls"):
+            return self._response(200, [])
+        if request.method == "GET" and "/contents/.github/workflows/" in path:
+            return self._response(200, correlated_workflow_content())
         if request.method == "GET":
             return self._response(*self._default_get)
         return self._response(200, {})
@@ -56,8 +63,8 @@ class FakeTransport:
         )
 
 
-def new_conn():
-    conn = connect_db(":memory:")
+def new_conn(path: str = ":memory:"):
+    conn = connect_db(path)
     initialize_db(conn)
     return conn
 
@@ -73,10 +80,12 @@ def make_config(**overrides) -> GitHubGatewayConfig:
     return GitHubGatewayConfig.for_test(**params)
 
 
-def make_gateway(conn, transport, *, config=None, waiter=None, registry=None) -> GitHubGateway:
+def make_gateway(
+    conn, transport, *, config=None, waiter=None, registry=None, **kwargs,
+) -> GitHubGateway:
     return GitHubGateway(
         conn, GitHubCredential.for_test(), transport,
-        config=config or make_config(), waiter=waiter, registry=registry,
+        config=config or make_config(), waiter=waiter, registry=registry, **kwargs,
     )
 
 
@@ -92,6 +101,10 @@ def resolving_waiter(conn, db: DatabaseService, *, outcome: str) -> ApprovalWait
         db.resolve_approval(
             approval_id=pending[0]["escalation_id"], outcome=outcome,
             reason="operator decision", reviewed_by="approver-1",
+            # Mirrors the authenticated operator API. Authorization refuses
+            # cli_self_asserted / api_self_asserted, so a fixture that used the
+            # default would be approving through a path no execution may use.
+            identity_source="api_authenticated",
         )
         state["resolved"] = True
 
@@ -121,3 +134,26 @@ def pr_json(number=7, *, state="open", mergeable=True, draft=False, head="abc", 
 
 def branch_json(sha="s1"):
     return {"commit": {"sha": sha}}
+
+
+def correlated_workflow_content() -> dict[str, str]:
+    workflow = (
+        'name: Correlated CI\n'
+        'run-name: "voscus:${{ inputs.voscus_correlation_id }}"\n'
+        'on:\n'
+        '  workflow_dispatch:\n'
+        '    inputs:\n'
+        '      voscus_correlation_id:\n'
+        '        required: true\n'
+        '        type: string\n'
+        'jobs:\n'
+        '  proof:\n'
+        '    runs-on: ubuntu-latest\n'
+        '    steps:\n'
+        '      - run: echo ok\n'
+    ).encode("utf-8")
+    return {
+        "encoding": "base64",
+        "content": base64.b64encode(workflow).decode("ascii"),
+        "sha": "workflow-blob-sha",
+    }

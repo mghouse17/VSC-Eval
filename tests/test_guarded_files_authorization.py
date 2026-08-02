@@ -26,6 +26,29 @@ class _Clock:
         return self.now
 
 
+class _StubConsumedApproval:
+    """Structural stand-in for ConsumedApproval (registry unit tests only).
+
+    ``CapabilityRegistry`` is governance-neutral: it accepts anything matching
+    ``ConsumedApprovalProtocol`` and never imports the approvals package. So
+    this stub exercises the registry's own contract and proves nothing about
+    the authority boundary — that is enforced one layer up, where the only
+    obtainable ConsumedApproval comes from a committed consumption. See
+    ``tests/test_approval_authorization.py``.
+    """
+
+    def __init__(self, *, approval_id: str, reviewer: str, capability_id: str) -> None:
+        self.approval_id = approval_id
+        self.reviewer = reviewer
+        self.capability_id = capability_id
+
+
+def _consumed_approval(*, approval_id: str, reviewer: str, capability_id: str):
+    return _StubConsumedApproval(
+        approval_id=approval_id, reviewer=reviewer, capability_id=capability_id
+    )
+
+
 def _issue(registry: CapabilityRegistry, **overrides):
     params = {
         "request_fingerprint": "reqfp",
@@ -100,17 +123,43 @@ def test_release_returns_to_issued():
     reg.claim(cap)  # claimable again after release
 
 
-def test_approver_issued_capability_records_approver():
+def test_issue_approver_rejects_a_raw_actor_identity():
+    """The minting chain no longer accepts an identity a caller chose.
+
+    This is the shape of the audit Gate 1 bypass: an ``ActorIdentity`` was all
+    it took to mint an approver capability. The keyword is gone, so the call
+    does not merely fail a check — it does not typecheck.
+    """
     reg = CapabilityRegistry(clock=_Clock())
-    approver = ActorIdentity(actor_type="human", actor_id="ap-1")
+    with pytest.raises(TypeError):
+        reg.issue_approver(  # type: ignore[call-arg]
+            approver=ActorIdentity(actor_type="human", actor_id="ap-1"),
+            request_fingerprint="r", assessment_fingerprint="a",
+            action_id="act", decision_id="dec", decision="ESCALATE",
+            policy_version="v", policy_digest="d",
+            approval_reference="ticket-9", ttl_seconds=120, warnings=(),
+        )
+
+
+def test_approver_issued_capability_derives_everything_from_the_consumption():
+    """Issuer, approver and approval_reference come from the consumed approval.
+
+    None of the three is a caller input any more, and the capability id is the
+    one stamped onto the escalation row during consumption — so the row, the
+    execution metadata and the capability object all name the same thing.
+    """
+    reg = CapabilityRegistry(clock=_Clock())
+    consumed = _consumed_approval(
+        approval_id="esc-7", reviewer="ap-1", capability_id="cap-fixed"
+    )
     cap = reg.issue_approver(
-        approver=approver,
+        consumed_approval=consumed,
         request_fingerprint="r", assessment_fingerprint="a",
         action_id="act", decision_id="dec", decision="ESCALATE",
-        policy_version="v", policy_digest="d",
-        approval_reference="ticket-9", ttl_seconds=120, warnings=(),
+        policy_version="v", policy_digest="d", ttl_seconds=120, warnings=(),
     )
-    assert cap.issuer == "human:ap-1"
-    assert cap.approver == approver
-    assert cap.approval_reference == "ticket-9"
+    assert cap.capability_id == "cap-fixed"
+    assert cap.issuer == "approval:esc-7"
+    assert cap.approver == ActorIdentity(actor_type="human", actor_id="ap-1")
+    assert cap.approval_reference == "esc-7"
     assert cap.single_use is True

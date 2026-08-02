@@ -6,6 +6,7 @@ The guarded git layer is a trusted observer: it owns both the engine
 driven by ``payload.observed`` signals so ordinary commits/pushes stay ALLOW/WARN.
 """
 
+# pylint: disable=mixed-line-endings
 from __future__ import annotations
 
 from voscus.engine.action_schema import (
@@ -20,6 +21,7 @@ from voscus.guarded_git.models import (
     GitOperation,
     GitPreflightAssessment,
     GitPushRequest,
+    GitStageRequest,
 )
 
 __all__ = ["build_action_and_observation"]
@@ -32,6 +34,8 @@ def build_action_and_observation(
     assessment: GitPreflightAssessment,
 ) -> tuple[Action, ConnectorObservation]:
     """Build the canonical (Action, ConnectorObservation) for the engine."""
+    if assessment.operation is GitOperation.STAGE:
+        return _build_stage(assessment)
     if assessment.operation is GitOperation.COMMIT:
         return _build_commit(assessment)
     return _build_push(assessment)
@@ -128,6 +132,15 @@ def _build_push(assessment: GitPreflightAssessment) -> tuple[Action, ConnectorOb
 def _action(
     assessment: GitPreflightAssessment, resource: str, payload: dict, *, is_reversible: bool
 ) -> Action:
+    # See guarded_files.normalizer: the digests make the canonical action a
+    # complete, comparable description of the request and the state it was
+    # assessed against, so a resumed operation cannot be substituted for the one
+    # that was approved (audit Gate 1 item 2).
+    payload = {
+        "request_fingerprint": assessment.request_fingerprint,
+        "assessment_fingerprint": assessment.assessment_fingerprint,
+        **payload,
+    }
     return Action(
         agent_id=assessment.actor_id,
         action_type=assessment.action_type,
@@ -144,4 +157,30 @@ def _action(
             time_estimate=None,
         ),
         payload=payload,
+    )
+def _build_stage(assessment: GitPreflightAssessment) -> tuple[Action, ConnectorObservation]:
+    obs = assessment.stage
+    assert obs is not None
+    request = assessment.request
+    assert isinstance(request, GitStageRequest)
+    payload = {
+        "event_source": _CONNECTOR_SOURCE,
+        "requested": {"operation": "stage", "paths": list(request.paths)},
+        "observed": {
+            "operation": "stage", "index_mutation": True,
+            "sensitive_files": bool(obs.sensitive_files),
+            "force_intent": False, "non_fast_forward": False,
+            "history_rewrite": False, "protected_branch": False,
+            "lease_unknown": False, "remote_unverified": False,
+            "large_commit": False, "large_push": False,
+            "binary_present": False, "new_branch": False,
+        },
+    }
+    return (
+        _action(assessment, "index", payload, is_reversible=True),
+        ConnectorObservation(
+            source=_CONNECTOR_SOURCE, is_reversible=True, environment="local",
+            target_files=tuple(path for path, _digest, _mode in obs.files),
+            critical=True,
+        ),
     )

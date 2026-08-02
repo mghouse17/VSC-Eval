@@ -57,6 +57,11 @@ class GuardedGitConfig:
     policy_path: Path
     protected_branches: tuple[str, ...]
     remote_names: frozenset[str]
+    remote_protocols: frozenset[str]
+    remote_hosts: frozenset[str]
+    allow_local_remotes: bool
+    author_name: str
+    author_email: str
     git_executable: str
     ls_remote_timeout_seconds: int
     command_timeout_seconds: int
@@ -65,6 +70,8 @@ class GuardedGitConfig:
     large_push_commits: int
     default_capability_ttl_seconds: int
     max_capability_ttl_seconds: int
+    https_token_file: Path | None = None
+    askpass_executable: Path | None = None
     workspace_root: Path = field(init=False)
 
     def __post_init__(self) -> None:
@@ -84,6 +91,33 @@ class GuardedGitConfig:
             self, "default_capability_ttl_seconds",
             _clamp(self.default_capability_ttl_seconds, 1, self.max_capability_ttl_seconds),
         )
+        if not self.remote_protocols:
+            raise CapabilityUnavailableError(
+                detail="at least one Git remote protocol must be configured"
+            )
+        if not self.author_name.strip() or not self.author_email.strip():
+            raise CapabilityUnavailableError(
+                detail="Git author name and email must be configured"
+            )
+        if any(char in self.author_name + self.author_email for char in "\r\n\x00"):
+            raise CapabilityUnavailableError(detail="Git author identity is invalid")
+        self._validate_https_credential_files()
+
+    def _validate_https_credential_files(self) -> None:
+        if self.https_token_file is None:
+            return
+        if self.askpass_executable is None:
+            raise CapabilityUnavailableError(detail="Git askpass executable is required")
+        for label, path in (
+            ("HTTPS token", self.https_token_file),
+            ("askpass executable", self.askpass_executable),
+        ):
+            if not path.is_absolute() or path.is_symlink() or not path.is_file():
+                raise CapabilityUnavailableError(
+                    detail=f"Git {label} path must be an absolute regular non-symlink file"
+                )
+        if self.https_token_file.stat().st_size > 65_536:
+            raise CapabilityUnavailableError(detail="Git HTTPS token file is oversized")
 
     @classmethod
     def from_config(cls, config: type[Config] = Config) -> "GuardedGitConfig":
@@ -99,6 +133,19 @@ class GuardedGitConfig:
             policy_path=Path(getattr(config, "VOSCUS_GIT_POLICY_PATH")),
             protected_branches=_split_csv(getattr(config, "VOSCUS_GIT_PROTECTED_BRANCHES", "")),
             remote_names=frozenset(_split_csv(getattr(config, "VOSCUS_GIT_REMOTE_NAMES", ""))),
+            remote_protocols=frozenset(
+                item.lower() for item in _split_csv(
+                    getattr(config, "VOSCUS_GIT_REMOTE_PROTOCOLS", "")
+                )
+            ),
+            remote_hosts=frozenset(
+                item.lower() for item in _split_csv(
+                    getattr(config, "VOSCUS_GIT_REMOTE_HOSTS", "")
+                )
+            ),
+            allow_local_remotes=False,
+            author_name=str(getattr(config, "VOSCUS_GIT_AUTHOR_NAME")),
+            author_email=str(getattr(config, "VOSCUS_GIT_AUTHOR_EMAIL")),
             git_executable=_resolve_git_executable(),
             ls_remote_timeout_seconds=int(getattr(config, "VOSCUS_GIT_LS_REMOTE_TIMEOUT_SECONDS")),
             command_timeout_seconds=int(getattr(config, "VOSCUS_GIT_COMMAND_TIMEOUT_SECONDS")),
@@ -110,6 +157,16 @@ class GuardedGitConfig:
             ),
             max_capability_ttl_seconds=int(
                 getattr(config, "VOSCUS_GIT_MAX_CAPABILITY_TTL_SECONDS")
+            ),
+            https_token_file=(
+                Path(value) if (value := getattr(
+                    config, "VOSCUS_GIT_HTTPS_TOKEN_FILE", None
+                )) else None
+            ),
+            askpass_executable=(
+                Path(value) if (value := getattr(
+                    config, "VOSCUS_GIT_ASKPASS_EXECUTABLE", None
+                )) else None
             ),
         )
 
@@ -124,6 +181,13 @@ class GuardedGitConfig:
             "policy_path": Path("policies/git.yaml"),
             "protected_branches": ("refs/heads/main", "refs/heads/master"),
             "remote_names": frozenset({"origin"}),
+            "remote_protocols": frozenset({"https", "ssh"}),
+            "remote_hosts": frozenset(),
+            # Explicit test/embedder constructor only. Production from_config
+            # always refuses local/file transports.
+            "allow_local_remotes": True,
+            "author_name": "Voscus Guarded Git",
+            "author_email": "voscus@localhost",
             "git_executable": _resolve_git_executable(),
             "ls_remote_timeout_seconds": 15,
             "command_timeout_seconds": 120,
@@ -132,6 +196,8 @@ class GuardedGitConfig:
             "large_push_commits": 50,
             "default_capability_ttl_seconds": 300,
             "max_capability_ttl_seconds": 1800,
+            "https_token_file": None,
+            "askpass_executable": None,
         }
         params.update(overrides)
         params["files_config"] = files_config
