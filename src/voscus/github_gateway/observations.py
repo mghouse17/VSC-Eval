@@ -9,10 +9,13 @@ Unverifiable security-relevant state sets ``status_unknown`` (fail closed).
 
 from __future__ import annotations
 
+import base64
 import hashlib
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Mapping
+
+import yaml
 
 from voscus.github_gateway.client import GitHubApiResponse, GitHubClient
 from voscus.github_gateway.config import GitHubGatewayConfig
@@ -26,6 +29,8 @@ from voscus.github_gateway.models import (
     TriggerWorkflow,
     UpdatePullRequest,
     UpdateRepositoryContent,
+    WORKFLOW_CORRELATION_INPUT,
+    WORKFLOW_RUN_NAME_PREFIX,
 )
 from voscus.guarded_files.sensitivity import classify
 
@@ -107,9 +112,24 @@ def _repo(request: GitHubRequest) -> str:
     return f"{request.owner}/{request.repository}"
 
 
-def _observe_create_pr(
-    request: CreatePullRequest, config: GitHubGatewayConfig, _client: GitHubClient
+def _observe_create_pr(  # pylint: disable=too-many-locals
+    request: CreatePullRequest, config: GitHubGatewayConfig, client: GitHubClient
 ) -> GitHubObservation:
+    query_head = request.head if ":" in request.head else f"{request.owner}:{request.head}"
+    data, exists, unknown = _read(client.list_pull_requests(
+        request.owner, request.repository, head=query_head, base=request.base,
+    ))
+    valid_listing = exists and isinstance(data, list)
+    matches = data if valid_listing else []
+    head_sha = None
+    head_unknown = False
+    if request.expected_head_sha is not None:
+        head_branch = request.head.partition(":")[2] if ":" in request.head else request.head
+        branch_data, branch_exists, head_unknown = _read(client.get_branch(
+            request.owner, request.repository, head_branch,
+        ))
+        commit = branch_data.get("commit", {}) if isinstance(branch_data, dict) else {}
+        head_sha = commit.get("sha") if branch_exists else None
     protected = config.is_protected_branch(request.base)
     cross_repo = ":" in request.head  # "owner:branch" denotes a fork head
     signals = {
@@ -117,13 +137,21 @@ def _observe_create_pr(
         "protected_base": protected,
         "cross_repo_head": cross_repo,
         "draft": request.draft,
-        "status_unknown": False,
+        "duplicate_pull": bool(matches),
+        "status_unknown": unknown or not valid_listing,
+        "head_status_unknown": head_unknown,
+        "head_sha_stale": (
+            request.expected_head_sha is not None
+            and (head_unknown or head_sha != request.expected_head_sha)
+        ),
     }
     return GitHubObservation(
         operation=request.operation, repository=_repo(request),
         resource=f"pull:{request.head}->{request.base}", signals=signals,
-        requested={"title_present": bool(request.title), "draft": request.draft},
-        expected_remote={"base": request.base},
+        requested={"title_present": bool(request.title), "draft": request.draft,
+                   "expected_head_sha": request.expected_head_sha},
+        expected_remote={"base": request.base, "open_match_count": len(matches),
+                         "observed_head_sha": head_sha},
     )
 
 
@@ -253,14 +281,22 @@ def _observe_workflow(
     data, exists, unknown = _read(client.get_workflow(
         request.owner, request.repository, request.workflow_id
     ))
+    content, content_exists, content_unknown = _read(client.get_content(
+        request.owner, request.repository,
+        f".github/workflows/{request.workflow_id}", request.ref,
+    ))
     workflow = data if isinstance(data, dict) else {}
     name = str(workflow.get("name", "")).lower()
     production = any(token in name for token in ("deploy", "release", "prod", "production"))
+    correlation_contract = _workflow_correlation_contract(content)
     signals = {
         "operation": "trigger_workflow",
         "deployment_workflow": production,
         "protected_ref": config.is_protected_branch(request.ref),
-        "status_unknown": unknown or not exists,
+        "status_unknown": (
+            unknown or not exists or content_unknown or not content_exists
+        ),
+        "correlation_contract": correlation_contract,
     }
     return GitHubObservation(
         operation=request.operation, repository=_repo(request),
@@ -268,7 +304,39 @@ def _observe_workflow(
         requested={"workflow_id": request.workflow_id, "ref": request.ref,
                    "input_names": sorted(request.inputs.keys()),
                    "input_digests": _input_digests(request.inputs)},
-        expected_remote={"workflow_id": request.workflow_id},
+        expected_remote={
+            "workflow_id": request.workflow_id,
+            "correlation_contract": correlation_contract,
+        },
+    )
+
+
+def _workflow_correlation_contract(content: Any) -> bool:
+    if not isinstance(content, dict) or content.get("encoding") != "base64":
+        return False
+    try:
+        encoded = "".join(str(content.get("content", "")).split())
+        document = base64.b64decode(encoded, validate=True).decode("utf-8")
+        loaded = yaml.load(document, Loader=yaml.BaseLoader)  # nosec B506 - safe scalar loader
+    except (ValueError, UnicodeDecodeError, yaml.YAMLError):
+        return False
+    if not isinstance(loaded, dict):
+        return False
+    triggers = loaded.get("on", {})
+    dispatch = (
+        triggers.get("workflow_dispatch", {}) if isinstance(triggers, dict) else {}
+    )
+    inputs = dispatch.get("inputs", {}) if isinstance(dispatch, dict) else {}
+    correlation = (
+        inputs.get(WORKFLOW_CORRELATION_INPUT, {})
+        if isinstance(inputs, dict) else {}
+    )
+    expected_name = f"{WORKFLOW_RUN_NAME_PREFIX}${{{{ inputs.{WORKFLOW_CORRELATION_INPUT} }}}}"
+    return (
+        isinstance(correlation, dict)
+        and correlation.get("required") == "true"
+        and correlation.get("type") == "string"
+        and loaded.get("run-name") == expected_name
     )
 
 

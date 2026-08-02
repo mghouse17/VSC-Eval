@@ -47,7 +47,7 @@ Typed, immutable requests (no raw HTTP): `CreatePullRequest`, `UpdatePullRequest
 `MergePullRequest`, `DeleteBranch`, `UpdateRepositoryContent`, `TriggerWorkflow`,
 `CreateRelease`. Each maps to exactly one fixed GitHub method+path the client
 constructs; the agent controls only validated typed fields. `GitHubClient` owns the
-`Accept` + pinned `X-GitHub-Api-Version` headers in one place.
+`Accept` + pinned `X-GitHub-Api-Version: 2026-03-10` headers in one place.
 
 ## Governed run sequence
 
@@ -65,11 +65,12 @@ constructs; the agent controls only validated typed fields. `GitHubClient` owns 
 3. **Decide + persist** — build the canonical `Action` (`target_system="github"`,
    `payload.requested` vs `payload.observed`), `evaluate_action` against
    `policies/github.yaml`, and `persist_evaluation`.
-4. **Respect the decision** — ALLOW/WARN forward automatically; ESCALATE waits for a
-   human approval (`ApprovalWaiter`), forwarding only if approved; **BLOCK returns a
-   typed result** (`forwarded=False`, no execution, **no capability**). An escalation
-   that is rejected/expired/cancelled/timed-out **raises** (`ExecutionRejectedError`
-   / …).
+4. **Respect the decision** — ALLOW/WARN forward automatically; ESCALATE either
+   waits through the direct in-process API or returns a persisted approval link
+   immediately through the production HTTP API, forwarding only if approved;
+   **BLOCK returns a typed result** (`forwarded=False`, no execution, **no
+   capability**). An escalation that is rejected/expired/cancelled/timed-out
+   **raises** (`ExecutionRejectedError` / …).
 5. **Report + forward** — `ExecutionService` create → authorize → start; the executor
    **re-observes** the security-critical state (revalidating both fingerprints + the
    caller lease — stale ⇒ reject **before** any mutation), forwards one fixed GitHub
@@ -82,6 +83,9 @@ Before deciding, the gateway independently reads GitHub state (PR state/head/bas
 mergeability/author; branch SHA/protection/default; content blob SHA/size/sensitivity;
 workflow identity; release/tag presence) and derives `payload.observed` signals.
 Unverifiable security-relevant state sets `status_unknown` ⇒ ESCALATE (fail closed).
+Creating a pull request first lists open pull requests for the exact head/base pair;
+an existing match is structurally rejected, and an unavailable or malformed listing
+is rejected as unavailable rather than treated as an empty result.
 The **expected remote state** (observed head/branch/blob SHA, tag presence) is bound
 into the capability; the executor re-reads it immediately before mutating and rejects
 any drift or a broken caller lease (`expected_head_sha`/`expected_sha`) as
@@ -98,8 +102,8 @@ claim** — stale revalidation, GitHub/transport error, or success.
 - **WARN** — ordinary PR create/update/merge, feature-branch content, non-deployment
   workflow dispatch, draft/prerelease.
 - Structural rejections (malformed/non-allowlisted repo or workflow, oversized
-  content, missing expected-SHA for overwrite, duplicate release) fail closed in
-  preflight.
+  content, missing expected-SHA for overwrite, duplicate open pull request, duplicate
+  release) fail closed in preflight.
 
 ## Result (real status + normalized) — R5
 
@@ -130,6 +134,40 @@ the status code, the safe GitHub `message`, and the GitHub request-id.
 auto-retry a mutation — the caller re-submits with the **same** idempotency key, so a
 later retry is deduped.
 
+## Ambiguous-outcome recovery
+
+The gateway never retries a mutation whose dispatch outcome is uncertain. It stores
+safe desired-state evidence and moves both execution records to `unknown`. A
+server-owned, repository-allowlisted verifier may then perform only fixed GETs.
+
+Pull-request creation records that the exact head/base pair was empty before
+dispatch. Recovery lists that pair again and accepts success only when exactly one
+open pull request matches the bound head, base, draft flag, and title/body digests.
+Multiple or mismatched candidates remain unknown. If the create response was
+received, its pull number is stored as `pull:<number>` and verification reads that
+exact pull request.
+
+With API version `2026-03-10`, a successful workflow dispatch returns a provider
+`workflow_run_id`. The gateway stores it as `workflow-run:<id>` before attempting
+terminal persistence; recovery reads that exact run and verifies its workflow,
+ref, and `workflow_dispatch` event. This establishes that dispatch occurred, not
+that workflow jobs ultimately succeeded.
+
+Phase 1 also closes the lost-response window with a required workflow contract.
+Every allowlisted dispatch workflow must declare the required string input
+`voscus_correlation_id` and the exact top-level value
+`run-name: "voscus:${{ inputs.voscus_correlation_id }}"`. Before authorization,
+the gateway reads the workflow file at the requested ref and rejects a missing or
+malformed contract. The input is reserved: callers cannot supply it. Immediately
+before dispatch, the gateway generates an opaque `vc_...` value, durably stores it
+as `workflow-correlation:<value>`, and injects that same value into the request.
+If the response or run ID is lost, the read-only recovery verifier lists runs for
+the exact workflow/ref and accepts success only when exactly one
+`workflow_dispatch` run has the exact `voscus:<value>` display title and matching
+workflow identity. Zero or multiple matches remain UNKNOWN, and recovery never
+redispatches. A legacy 204/missing-ID response is therefore quarantined and uses
+the same correlation recovery path rather than being reported as success.
+
 ## Audit (migration 013)
 
 Eight event types (`github_gateway_preflight_rejected`, `…_evaluated`, `…_blocked`,
@@ -147,6 +185,26 @@ Metadata carries the id set + operation/repository/resource + GitHub status/requ
 `VOSCUS_GITHUB_ALLOWED_WORKFLOWS`, `VOSCUS_GITHUB_TIMEOUT_SECONDS`,
 `VOSCUS_GITHUB_MAX_RESPONSE_BYTES`, `VOSCUS_GITHUB_MAX_CONTENT_BYTES`, and capability
 TTLs.
+
+## Production HTTP and SDK surface
+
+The application factory constructs `GitHubCredential`, `HttpxTransport`, and
+`GitHubGateway` only when a non-empty server token and repository allowlist are both
+configured. It registers authenticated `POST /github/operations` in all cases so
+partial configuration fails closed with `503 github_gateway_unavailable`.
+
+The route accepts the same seven operation shapes as the in-process models, requires
+`Idempotency-Key`, binds the authenticated agent identity and optional
+`X-Voscus-Project-ID` server-side, and always uses non-blocking approval behavior.
+`409 approval_pending` includes the persisted linkage ids. Retrying the same request
+and key before resolution returns the same approval; retrying after authenticated
+approval resumes; terminal replay returns the stored result. Tests exercise this
+with the real gateway and prove exactly one fake-transport mutation.
+
+The standalone SDK exposes `client.github.execute(typed_request, ...)`. Its typed
+models contain no credential, method, URL, or header fields. The SDK may select an
+operation key and project scope, but authorization and repository admission remain
+server-owned.
 
 ## Demo
 

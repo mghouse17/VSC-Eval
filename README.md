@@ -46,6 +46,15 @@ expectation intentionally.
 docker compose up --build
 ```
 
+That command is the local/development topology. The Phase 1 containment boundary
+uses the production overlay, which isolates the agent from the workspace,
+database, provider credentials, Git binary, and direct provider egress:
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.containment.yml `
+  --profile containment up --build
+```
+
 Open `http://localhost:5000/health`. The container runs gunicorn with a
 single worker as a non-root user; SQLite data persists in the
 `voscus_data` named volume and `./policies` is mounted read-only. The
@@ -55,8 +64,9 @@ same image runs the CLI against the same database and policy:
 docker compose run --rm voscus python -m voscus approvals list
 ```
 
-See [docs/deployment.md](docs/deployment.md) for configuration, volumes,
-backup, upgrade steps, CLI write-safety rules, and limitations.
+See [docs/deployment.md](docs/deployment.md) for containment secret files,
+configuration, volumes, backup, upgrade steps, CLI write-safety rules, and
+limitations.
 
 > Voscus currently requires single-worker deployment, enforced at startup:
 > `gunicorn.conf.py` pins `workers = 1` and its `on_starting` hook aborts the
@@ -176,8 +186,8 @@ alongside a force push to a protected branch being escalated and rejected). See
 
 The trusted content observers (`voscus.observers`) are a narrow, high-signal layer
 that inspects the **actual proposed content** of a guarded operation — the staged
-Git diff, the bytes about to be written, the parsed shell command — **before it
-executes**, and folds derived risk facts (credential detection, sensitive paths,
+Git diff, the bytes about to be written, and non-Git parsed shell commands — **before
+it executes**, and folds derived risk facts (credential detection, sensitive paths,
 diff magnitude, force-push / history-rewrite) into the connectors' **existing**
 `ConnectorObservation` / `payload.observed` seam (`facts_source = connector_observed`)
 so the existing policy engine decides. It adds **no** second policy/risk/execution/
@@ -288,7 +298,11 @@ gate and suppression convention, the golden cases, and the performance budgets.
 
 ## CI/CD
 
-GitHub Actions runs on every push and pull request to `main`. The workflow installs dependencies, runs `pylint src/`, runs `pytest --cov=src/`, and builds the Docker image.
+GitHub Actions runs on every push and pull request to `main` or `master`. The
+ordinary job installs dependencies, runs lint and non-Docker tests, builds the
+production image, and runs its container smoke test. A separate mandatory
+`docker-containment` job starts the split-role Compose topology and runs the
+authenticated SDK/negative-authority boundary proof with a required Docker daemon.
 
 ## Branch Protection
 

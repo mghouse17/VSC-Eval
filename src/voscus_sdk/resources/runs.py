@@ -1,102 +1,61 @@
-"""LOCAL-ONLY Runs resource.
-
-Performs **no HTTP** — runs are client-side correlation objects nested under a
-local `Session` (there is no server run route). `start` accepts the frozen
-`Session` model (not a raw id) and stores `session.session_id`. Completion is a
-pure, history-preserving transition (see `complete`). Clock injectable for tests.
-"""
+"""Live authenticated Runs HTTP resource."""
 
 from __future__ import annotations
 
-from dataclasses import replace
-from datetime import UTC, datetime
-from typing import Any, Callable, Mapping
+from typing import Any, Mapping
 
 from voscus_sdk.exceptions import VoscusValidationError
-from voscus_sdk.identifiers import generate_run_id
-from voscus_sdk.logging import logger
+from voscus_sdk.identifiers import generate_idempotency_key
 from voscus_sdk.models.runs import TERMINAL_RUN_STATUSES, Run, RunStatus
 from voscus_sdk.models.sessions import Session
+from voscus_sdk.resources.base import Resource
 
 __all__ = ["RunsResource"]
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
+class RunsResource(Resource):
+    """Create, fetch, and terminally complete persisted runs."""
 
-
-class RunsResource:
-    """Create and complete local-only `Run` correlation objects."""
-
-    __slots__ = ("_clock",)
-
-    def __init__(self, *, clock: Callable[[], datetime] = _utc_now) -> None:
-        self._clock = clock
-
-    def start(
-        self,
-        *,
-        session: Session,
-        objective: str,
+    def start(  # pylint: disable=too-many-arguments
+        self, *, session: Session, objective: str,
         metadata: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None, project_id: str | None = None,
     ) -> Run:
-        """Create a new local `Run` (RUNNING) under ``session``. No HTTP performed.
-
-        Accepts the frozen `Session` model (not a raw id) and stores
-        ``session.session_id`` — the SDK cannot validate a raw session identifier
-        it has no registry for.
-        """
         if not isinstance(session, Session):
             raise VoscusValidationError("start() requires a Session model, not a raw id")
         if not isinstance(objective, str) or not objective.strip():
             raise VoscusValidationError("objective must be a non-empty string")
-        run = Run(
-            run_id=generate_run_id(),
-            session_id=session.session_id,
-            objective=objective,
-            status=RunStatus.RUNNING,
-            started_at=self._clock(),
-            completed_at=None,
-            summary=None,
-            metadata=dict(metadata or {}),  # copy — never alias the caller's dict
+        response = self._transport.request(
+            "POST", f"/sessions/{session.session_id}/runs",
+            json={"objective": objective, "metadata": dict(metadata or {})},
+            idempotency_key=idempotency_key or generate_idempotency_key(),
+            project_id=self._scope(project_id),
         )
-        logger.info(
-            "voscus_sdk.run_started",
-            extra={"run_id": run.run_id, "session_id": run.session_id},
-        )
-        return run
+        return Run.from_response(response.body, meta=self._meta(response))
 
-    def complete(
-        self, run: Run, *, status: RunStatus, summary: str | None = None
+    def get(self, run_id: str, *, project_id: str | None = None) -> Run:
+        response = self._transport.request(
+            "GET", f"/runs/{run_id}", project_id=self._scope(project_id),
+        )
+        return Run.from_response(response.body, meta=self._meta(response))
+
+    def complete(  # pylint: disable=too-many-arguments
+        self, run: Run, *, status: RunStatus, summary: str | None = None,
+        idempotency_key: str | None = None, project_id: str | None = None,
     ) -> Run:
-        """Complete a local `Run` with a terminal status.
-
-        Model-only (never a raw id). History-preserving:
-        - non-terminal → a new frozen terminal model (identifier, start timestamp,
-          objective, copied metadata, and parent ``session_id`` preserved; only
-          status/completed_at/summary set);
-        - already-terminal with the **same** status → the **same** model unchanged
-          (original ``completed_at`` and ``summary`` preserved);
-        - already-terminal with a **different** status → ``VoscusValidationError``.
-        """
         if not isinstance(run, Run):
             raise VoscusValidationError("complete() requires a Run model, not a raw id")
         if status not in TERMINAL_RUN_STATUSES:
-            raise VoscusValidationError(
-                f"run completion status must be terminal "
-                f"({', '.join(sorted(s.value for s in TERMINAL_RUN_STATUSES))})"
-            )
-        if run.is_terminal:
-            if run.status is status:
-                return run  # idempotent: same terminal status returns the same model
-            raise VoscusValidationError(
-                "run is already terminal in a different status; cannot re-complete"
-            )
-        completed = replace(
-            run, status=status, completed_at=self._clock(), summary=summary
+            raise VoscusValidationError("run completion status must be terminal")
+        body: dict[str, Any] = {"status": status.value}
+        if summary is not None:
+            body["summary"] = summary
+        response = self._transport.request(
+            "PATCH", f"/runs/{run.run_id}", json=body,
+            idempotency_key=idempotency_key or generate_idempotency_key(),
+            project_id=self._scope(project_id),
         )
-        logger.info(
-            "voscus_sdk.run_completed",
-            extra={"run_id": completed.run_id, "status": status.value},
-        )
-        return completed
+        return Run.from_response(response.body, meta=self._meta(response))
+
+    def _scope(self, project_id: str | None) -> str | None:
+        return project_id if project_id is not None else self._config.default_project_id

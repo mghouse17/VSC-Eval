@@ -16,6 +16,7 @@ import pytest
 from tests.sdk.support import (
     error_body,
     execution_body,
+    execution_lease_body,
     make_client,
     make_executions,
 )
@@ -25,7 +26,18 @@ from voscus_sdk.exceptions import (
     VoscusValidationError,
 )
 from voscus_sdk.interceptors.idempotency import IDEMPOTENCY_KEY_HEADER
-from voscus_sdk.models.executions import ExecutionStatus
+from voscus_sdk.models.common import ResponseMeta
+from voscus_sdk.models.executions import ExecutionLease, ExecutionStatus
+
+
+def _lease() -> ExecutionLease:
+    body = execution_lease_body()
+    return ExecutionLease.from_response(
+        body,
+        meta=ResponseMeta(
+            request_id="req_lease", idempotency_key=None, status_code=200, raw=body,
+        ),
+    )
 
 
 def _started_handler(record: list[httpx.Request]):
@@ -37,6 +49,8 @@ def _started_handler(record: list[httpx.Request]):
         body = json.loads(request.content) if request.content else {}
         if request.method == "POST" and request.url.path.endswith("/executions"):
             return httpx.Response(201, json=execution_body(status="pending"))
+        if request.method == "POST" and request.url.path.endswith("/lease"):
+            return httpx.Response(200, json=execution_lease_body())
         if request.method == "PATCH":
             verb = body.get("transition")
             if verb == "authorize":
@@ -65,6 +79,7 @@ def test_report_started_composes_create_authorize_start():
     assert [(r.method, r.url.path) for r in record] == [
         ("POST", "/actions/act_1/executions"),
         ("PATCH", "/executions/ex_1"),
+        ("POST", "/executions/ex_1/lease"),
         ("PATCH", "/executions/ex_1"),
     ]
     create_body = json.loads(record[0].content)
@@ -116,10 +131,12 @@ def test_report_started_maps_pending_contract_stale_state_error():
     # The (pending) start transition returns a stale-state/transition conflict.
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content) if request.content else {}
-        if request.method == "POST":
+        if request.method == "POST" and request.url.path.endswith("/executions"):
             return httpx.Response(201, json=execution_body(status="pending"))
         if body.get("transition") == "authorize":
             return httpx.Response(200, json=execution_body(status="authorized"))
+        if request.method == "POST" and request.url.path.endswith("/lease"):
+            return httpx.Response(200, json=execution_lease_body())
         # start -> stale/invalid transition (future server contract; fixture only)
         return httpx.Response(
             409, json=error_body("invalid_execution_transition", "stale state")
@@ -162,7 +179,7 @@ def _capture_patch():
 def test_report_result_dispatches_to_transition(status, verb):
     handler, captured = _capture_patch()
     executions = make_executions(handler)
-    executions.report_result("ex_1", status=status)
+    executions.report_result("ex_1", status=status, lease=_lease())
     assert captured["method"] == "PATCH"
     assert captured["path"] == "/executions/ex_1"
     assert captured["body"]["transition"] == verb
@@ -172,14 +189,14 @@ def test_report_result_failed_requires_failure_code():
     handler, _ = _capture_patch()
     executions = make_executions(handler)
     with pytest.raises(VoscusValidationError):
-        executions.report_result("ex_1", status=ExecutionStatus.FAILED)
+        executions.report_result("ex_1", status=ExecutionStatus.FAILED, lease=_lease())
 
 
 def test_report_result_failed_dispatches_with_failure_fields():
     handler, captured = _capture_patch()
     executions = make_executions(handler)
     executions.report_result(
-        "ex_1", status=ExecutionStatus.FAILED, failure_code="E_BOOM",
+        "ex_1", status=ExecutionStatus.FAILED, lease=_lease(), failure_code="E_BOOM",
         failure_summary="it broke", evidence={"log": "..."}, result_metadata={"attempt": 1},
     )
     assert captured["body"]["transition"] == "fail"
@@ -192,7 +209,7 @@ def test_report_result_success_serializes_result_fields():
     handler, captured = _capture_patch()
     executions = make_executions(handler)
     executions.report_result(
-        "ex_1", status=ExecutionStatus.SUCCEEDED,
+        "ex_1", status=ExecutionStatus.SUCCEEDED, lease=_lease(),
         result_summary="done", result_reference="commit:abc123",
     )
     assert captured["body"]["transition"] == "complete"
@@ -210,7 +227,7 @@ def test_report_result_non_terminal_status_raises_before_http():
 
     executions = make_executions(counting_handler)
     with pytest.raises(VoscusValidationError):
-        executions.report_result("ex_1", status=ExecutionStatus.EXECUTING)
+        executions.report_result("ex_1", status=ExecutionStatus.EXECUTING, lease=_lease())
     assert not record  # validated before any network call
 
 
@@ -218,7 +235,9 @@ def test_report_result_non_member_status_raises():
     handler, _ = _capture_patch()
     executions = make_executions(handler)
     with pytest.raises(VoscusValidationError):
-        executions.report_result("ex_1", status="succeeded")  # type: ignore[arg-type]
+        executions.report_result(  # type: ignore[arg-type]
+            "ex_1", status="succeeded", lease=_lease()
+        )
 
 
 def test_report_result_maps_pending_contract_terminal_conflict():
@@ -229,7 +248,7 @@ def test_report_result_maps_pending_contract_terminal_conflict():
 
     executions = make_executions(handler)
     with pytest.raises(VoscusExecutionTransitionError):
-        executions.report_result("ex_1", status=ExecutionStatus.SUCCEEDED)
+        executions.report_result("ex_1", status=ExecutionStatus.SUCCEEDED, lease=_lease())
 
 
 def test_report_result_maps_pending_contract_404_no_route():
@@ -238,7 +257,7 @@ def test_report_result_maps_pending_contract_404_no_route():
 
     executions = make_executions(handler)
     with pytest.raises(VoscusNotFoundError):
-        executions.report_result("ex_1", status=ExecutionStatus.SUCCEEDED)
+        executions.report_result("ex_1", status=ExecutionStatus.SUCCEEDED, lease=_lease())
 
 
 # ---------------------------------------------------------------------------
@@ -254,7 +273,7 @@ def test_report_execution_started_wrapper_delegates():
             executor_type="connector", executor_id="gh1",
         )
     assert result.status is ExecutionStatus.EXECUTING
-    assert len(record) == 3  # create + authorize + start
+    assert len(record) == 4  # create + authorize + claim + start
 
 
 def test_report_execution_result_wrapper_delegates():
@@ -265,5 +284,7 @@ def test_report_execution_result_wrapper_delegates():
         return httpx.Response(200, json=execution_body(status="succeeded"))
 
     with make_client(handler) as client:
-        client.report_execution_result("ex_1", status=ExecutionStatus.SUCCEEDED)
+        client.report_execution_result(
+            "ex_1", status=ExecutionStatus.SUCCEEDED, lease=_lease()
+        )
     assert captured["body"]["transition"] == "complete"

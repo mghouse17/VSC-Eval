@@ -108,13 +108,14 @@ class HttpTransport:
 
     # -- request -----------------------------------------------------------
 
-    def request(
+    def request(  # pylint: disable=too-many-arguments
         self,
         method: str,
         path: str,
         *,
         json: Any = None,
         idempotency_key: str | None = None,
+        project_id: str | None = None,
     ) -> TransportResponse:
         """Execute a request with retries and return the decoded response.
 
@@ -131,6 +132,10 @@ class HttpTransport:
                 json=json,
                 idempotency_key=idempotency_key,
                 attempt=attempt,
+                headers=(
+                    {"X-Voscus-Project-ID": project_id}
+                    if project_id is not None else {}
+                ),
             )
             for interceptor in self._interceptors:
                 interceptor.before_request(ctx)

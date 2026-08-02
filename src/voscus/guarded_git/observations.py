@@ -12,7 +12,10 @@ from __future__ import annotations
 from voscus.guarded_files.sensitivity import classify
 from voscus.observers import ObserverLimits, TrustedObserverService
 from voscus.guarded_git.config import GuardedGitConfig, canonicalize_ref
-from voscus.guarded_git.errors import CorruptRepositoryError, InvalidGitArgumentError
+from voscus.guarded_git.errors import (
+    CorruptRepositoryError,
+    InvalidGitArgumentError,
+)
 from voscus.guarded_git.models import (
     CommitObservation,
     GitCommitRequest,
@@ -22,6 +25,7 @@ from voscus.guarded_git.models import (
     message_digest,
 )
 from voscus.guarded_git.repository import GitRepositoryInspector
+from voscus.guarded_git.transport_security import validate_remote_url
 
 __all__ = ["observe_commit", "observe_push"]
 
@@ -39,6 +43,11 @@ def observe_commit(  # pylint: disable=too-many-locals
     if head_unknown:
         raise CorruptRepositoryError(detail="HEAD could not be resolved")
     unborn = head_before is None
+    parent_oids: tuple[str, ...] = ()
+    if head_before is not None:
+        parent_oids, parents_unknown = inspector.commit_parents(repo_root, head_before)
+        if parents_unknown:
+            raise CorruptRepositoryError(detail="HEAD parents could not be resolved")
 
     staged_tree, tree_unknown = inspector.write_tree(repo_root)
     if tree_unknown or staged_tree is None:
@@ -80,6 +89,7 @@ def observe_commit(  # pylint: disable=too-many-locals
         large_commit=summary.files_changed > config.large_commit_files,
         history_rewrite=request.amend,
         unborn=unborn,
+        parent_oids=parent_oids,
         observer=findings,
     )
 
@@ -102,7 +112,10 @@ def observe_push(  # pylint: disable=too-many-locals
     if source_oid is None:
         raise InvalidGitArgumentError(detail="the push source ref does not resolve to a commit")
 
-    remote_url, _url_unknown = inspector.remote_url(repo_root, request.remote)
+    remote_url, url_unknown = inspector.remote_url(repo_root, request.remote)
+    if url_unknown or remote_url is None:
+        raise CorruptRepositoryError(detail="the effective push URL could not be resolved")
+    validate_remote_url(remote_url, config)
     observed_remote_oid, remote_unverified = inspector.ls_remote_oid(
         repo_root, request.remote, destination_ref
     )

@@ -70,44 +70,26 @@ def _rule(required: tuple[str, ...] = (), permitted: tuple[str, ...] = ()) -> Li
 
 
 # ---------------------------------------------------------------------------
-# Event types that SHOULD require action_id but cannot yet.
+# Empty, and it must stay that way.
 #
-# The standalone guarded facades and the GitHub gateway do not currently create
-# canonical action rows before auditing, which is the very defect Gate 3
-# ("consolidate all orchestration into AgentRuntime") removes. Listing them
-# explicitly — rather than weakening the matrix for everyone — keeps the debt
-# visible and makes the eventual tightening a one-line deletion per entry.
+# This once listed the guarded-facade and gateway events that SHOULD require
+# action_id but could not, because those services audited with action_id=None
+# even after a canonical action existed. Every one of them now threads the real
+# ids, so the debt is paid and the rules below REQUIRE the linkage instead of
+# merely permitting it.
+#
+# Re-adding an entry here would silently re-open the audit's "weak audit
+# linkage" finding, so test_action_linkage_debt_stays_paid fails if this set is
+# ever non-empty again.
 # ---------------------------------------------------------------------------
-ACTION_LINKAGE_PENDING: Final[frozenset[str]] = frozenset({
-    "guarded_fs_evaluated",
-    "guarded_fs_blocked",
-    "guarded_fs_authorization_required",
-    "guarded_fs_execution_started",
-    "guarded_fs_executed",
-    "guarded_fs_failed",
-    "guarded_shell_evaluated",
-    "guarded_shell_blocked",
-    "guarded_shell_authorization_required",
-    "guarded_shell_execution_started",
-    "guarded_shell_executed",
-    "guarded_shell_failed",
-    "guarded_git_evaluated",
-    "guarded_git_blocked",
-    "guarded_git_authorization_required",
-    "guarded_git_execution_started",
-    "guarded_git_executed",
-    "guarded_git_failed",
-    "github_gateway_evaluated",
-    "github_gateway_blocked",
-    "github_gateway_authorization_required",
-    "github_gateway_execution_started",
-    "github_gateway_forwarded",
-    "github_gateway_succeeded",
-    "github_gateway_failed",
-})
+ACTION_LINKAGE_PENDING: Final[frozenset[str]] = frozenset()
 
-_GOVERNED_STAGE = _rule(permitted=("action_id", "decision_id", "escalation_id",
-                                   "execution_id"))
+# A connector stage event is emitted only after the action and decision are
+# persisted, so both ids are always available and are now mandatory.
+_GOVERNED_STAGE = _rule(
+    required=("action_id", "decision_id"),
+    permitted=("escalation_id", "execution_id"),
+)
 
 AUDIT_LINKAGE: Final[dict[str, LinkageRule]] = {
     # --- canonical governance chain -------------------------------------
@@ -126,6 +108,13 @@ AUDIT_LINKAGE: Final[dict[str, LinkageRule]] = {
     "approval_authorization_superseded": _rule(
         required=("escalation_id",), permitted=("action_id", "decision_id"),
     ),
+    # Stricter than consumption, which permits execution_id. A re-issue exists
+    # only to recover a capability for one specific already-claimed execution,
+    # and the whole safety argument rests on that execution's status, so an
+    # event that cannot name it is not reviewable.
+    "approval_capability_reissued": _rule(
+        required=("escalation_id", "action_id", "decision_id", "execution_id"),
+    ),
 
     # --- no action exists, by design -------------------------------------
     # Fires at startup / on reload; there is no action.
@@ -135,6 +124,13 @@ AUDIT_LINKAGE: Final[dict[str, LinkageRule]] = {
     "payload_rejected_unsafe": _rule(),
     # Describes a schema migration, not an agent operation.
     "legacy_ledger_migrated": _rule(),
+    # Recovery listing can return zero rows; inspection may target a stranded
+    # pre-evaluation claim. Linkage is carried whenever the row has it, but is
+    # not required because those two valid cases have no canonical action.
+    "recovery_operations_listed": _rule(),
+    "recovery_operation_inspected": _rule(
+        permitted=("action_id", "decision_id", "escalation_id", "execution_id")
+    ),
 
     # --- execution state machine -----------------------------------------
     "execution_recorded": _rule(required=("action_id", "decision_id", "execution_id"),
@@ -151,15 +147,21 @@ AUDIT_LINKAGE: Final[dict[str, LinkageRule]] = {
     "execution_reconciliation_attempted": _rule(
         permitted=("execution_id", "action_id", "decision_id", "escalation_id"),
     ),
-    "execution_reconciliation_resolved": _rule(required=("execution_id",),
-                                               permitted=("action_id", "decision_id")),
+    "execution_reconciliation_resolved": _rule(
+        required=("execution_id",),
+        permitted=("action_id", "decision_id", "escalation_id"),
+    ),
 
     # --- operation ledger lifecycle --------------------------------------
     # The ledger claims a key BEFORE anything is evaluated, so early lifecycle
     # events legitimately have no action yet.
     "operation_ledger_claimed": _rule(),
+    # Used when a ledger response is finalized, both for a no-dispatch policy
+    # response and for a terminal execution result. The latter must carry the
+    # execution id so the operation-key digest is relationally reconstructable
+    # even when the caller never performs a replay.
     "operation_ledger_responded": _rule(permitted=("action_id", "decision_id",
-                                                   "escalation_id")),
+                                                   "escalation_id", "execution_id")),
     "operation_ledger_replayed": _rule(permitted=("action_id", "decision_id",
                                                   "escalation_id", "execution_id")),
     "operation_ledger_resumed": _rule(permitted=("action_id", "decision_id",
@@ -169,7 +171,7 @@ AUDIT_LINKAGE: Final[dict[str, LinkageRule]] = {
     "operation_ledger_fenced": _rule(permitted=("action_id", "decision_id",
                                                 "escalation_id", "execution_id")),
     "operation_ledger_abandoned": _rule(permitted=("action_id", "decision_id",
-                                                   "escalation_id")),
+                                                   "escalation_id", "execution_id")),
     "operation_ledger_restarted": _rule(permitted=("action_id", "decision_id",
                                                    "escalation_id")),
 

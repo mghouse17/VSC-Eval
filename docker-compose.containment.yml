@@ -1,0 +1,282 @@
+# Production enforcement overlay. Use together with docker-compose.yml:
+#   docker compose -f docker-compose.yml -f docker-compose.containment.yml up
+
+services:
+  voscus:
+    # Remove the base file's direct host publication. All host and agent traffic
+    # must enter through voscus-router's route allowlist.
+    ports: !reset []
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    networks:
+      - broker_mesh
+    volumes:
+      - voscus_workspace:/workspace
+      - voscus_git_metadata:/workspace/.git:ro
+    environment:
+      VOSCUS_SERVICE_ROLE: workspace_executor
+      VOSCUS_ADMIN_KEY: ""
+      VOSCUS_AGENT_KEYS: ""
+      VOSCUS_GITHUB_WEBHOOK_SECRET: ""
+      VOSCUS_WORKSPACE_ROOT: /workspace
+      VOSCUS_FILES_POLICY_PATH: /app/policies/filesystem.yaml
+      VOSCUS_SHELL_POLICY_PATH: /app/policies/shell.yaml
+      VOSCUS_SHELL_REQUIRE_ALLOWLISTED: "true"
+      VOSCUS_SHELL_ALLOWED_EXECUTABLES: /usr/local/bin/python3.12
+      VOSCUS_SHELL_HMAC_KEY_FILE: /run/secrets/shell_hmac_key
+      VOSCUS_AGENT_KEYS_FILE: /run/secrets/agent_keys
+      VOSCUS_OPERATOR_KEYS_FILE: /run/secrets/operator_keys
+    secrets:
+      - agent_keys
+      - operator_keys
+      - shell_hmac_key
+
+  voscus-provider-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    networks:
+      - broker_mesh
+      - provider_egress
+    environment:
+      VOSCUS_SERVICE_ROLE: provider_gateway
+      VOSCUS_DB_PATH: /app/data/voscus.db
+      VOSCUS_POLICY_PATH: /app/policies/default.yaml
+      VOSCUS_GITHUB_POLICY_PATH: /app/policies/github.yaml
+      VOSCUS_WORKERS: "1"
+      VOSCUS_ENV: ${VOSCUS_ENV:-local}
+      VOSCUS_AGENT_KEYS_FILE: /run/secrets/agent_keys
+      VOSCUS_OPERATOR_KEYS_FILE: /run/secrets/operator_keys
+      VOSCUS_GITHUB_TOKEN_FILE: /run/secrets/github_token
+      VOSCUS_GITHUB_ALLOWED_REPOSITORIES: ${VOSCUS_GITHUB_ALLOWED_REPOSITORIES:?set an owner/repository allowlist}
+      VOSCUS_GITHUB_PROTECTED_BRANCHES: main
+    volumes:
+      - voscus_data:/app/data
+      - type: bind
+        source: ./policies
+        target: /app/policies
+        read_only: true
+        bind:
+          create_host_path: false
+    secrets:
+      - agent_keys
+      - operator_keys
+      - github_token
+    depends_on:
+      voscus:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import json, urllib.request; data = json.load(urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)); raise SystemExit(0 if data.get('status') == 'ok' and data.get('policy', {}).get('loaded') is True else 1)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  voscus-git-transport:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    networks:
+      - broker_mesh
+      - provider_egress
+    environment:
+      VOSCUS_SERVICE_ROLE: git_transport_executor
+      VOSCUS_DB_PATH: /app/data/voscus.db
+      VOSCUS_POLICY_PATH: /app/policies/default.yaml
+      VOSCUS_WORKSPACE_ROOT: /workspace
+      VOSCUS_FILES_POLICY_PATH: /app/policies/filesystem.yaml
+      VOSCUS_GIT_POLICY_PATH: /app/policies/git.yaml
+      VOSCUS_WORKERS: "1"
+      VOSCUS_ENV: ${VOSCUS_ENV:-local}
+      VOSCUS_ADMIN_KEY: ""
+      VOSCUS_AGENT_KEYS_FILE: /run/secrets/agent_keys
+      VOSCUS_GIT_REMOTE_NAMES: origin
+      VOSCUS_GIT_REMOTE_PROTOCOLS: https
+      VOSCUS_GIT_REMOTE_HOSTS: github.com
+      VOSCUS_GIT_HTTPS_TOKEN_FILE: /run/secrets/git_https_token
+      VOSCUS_GIT_ASKPASS_EXECUTABLE: /app/scripts/git_askpass.py
+    volumes:
+      - voscus_data:/app/data
+      - voscus_workspace:/workspace
+      - voscus_git_metadata:/workspace/.git
+      - type: bind
+        source: ./policies
+        target: /app/policies
+        read_only: true
+        bind:
+          create_host_path: false
+    secrets:
+      - agent_keys
+      - git_https_token
+    depends_on:
+      voscus:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import json, urllib.request; data = json.load(urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)); raise SystemExit(0 if data.get('status') == 'ok' and data.get('policy', {}).get('loaded') is True else 1)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  voscus-router:
+    image: nginx:1.27-alpine
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    command: []
+    read_only: true
+    user: nginx
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+    ports:
+      - "127.0.0.1:${VOSCUS_HTTP_PORT:-5000}:8080"
+    networks:
+      - agent_control
+      - broker_mesh
+    volumes:
+      - type: bind
+        source: ./containment/nginx.conf
+        target: /etc/nginx/nginx.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      voscus:
+        condition: service_healthy
+      voscus-provider-gateway:
+        condition: service_healthy
+      voscus-git-transport:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8080/router-health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  voscus-reconciler:
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    network_mode: none
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+
+  voscus-agent-sandbox:
+    profiles: ["containment"]
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 1.0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+    environment:
+      VOSCUS_API_URL: http://voscus-router:8080
+      VOSCUS_PROJECT_ID: ${VOSCUS_PROJECT_ID:-contained-project}
+      VOSCUS_AGENT_API_KEY_FILE: /run/secrets/agent_api_key
+    secrets:
+      - agent_api_key
+    networks:
+      - agent_control
+    depends_on:
+      voscus-router:
+        condition: service_healthy
+    restart: "no"
+
+  # Opt-in release workload. This is a separate service so the ordinary
+  # containment probe remains immutable and can never accidentally mutate the
+  # disposable repository. Like the probe, it has no workspace, Git binary,
+  # provider network, operator credential, or provider/Git token.
+  voscus-production-agent:
+    profiles: ["production-workflow"]
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+    command: ["python", "/opt/agent/production_agent_workflow.py"]
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 1.0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+    environment:
+      VOSCUS_API_URL: http://voscus-router:8080
+      VOSCUS_PROJECT_ID: ${VOSCUS_PROJECT_ID:-production-workflow-proof}
+      VOSCUS_AGENT_API_KEY_FILE: /run/secrets/agent_api_key
+      VOSCUS_WORKFLOW_GITHUB_OWNER: mghouse17
+      VOSCUS_WORKFLOW_GITHUB_REPOSITORY: voscus-production-agent-workflow-demo
+      VOSCUS_WORKFLOW_BRANCH: codex/production-agent-workflow
+      VOSCUS_WORKFLOW_BASE_BRANCH: main
+      VOSCUS_WORKFLOW_PATH: workflow_change.py
+      VOSCUS_WORKFLOW_DISPOSABLE_CONFIRMATION: RUN DISPOSABLE GITHUB WORKFLOW
+      VOSCUS_WORKFLOW_KEY_PREFIX: ${VOSCUS_WORKFLOW_KEY_PREFIX:-production-github-proof-v1}
+      VOSCUS_SHELL_APPROVAL_ID: ${VOSCUS_SHELL_APPROVAL_ID:-}
+      VOSCUS_STAGE_APPROVAL_ID: ${VOSCUS_STAGE_APPROVAL_ID:-}
+    secrets:
+      - agent_api_key
+    networks:
+      - agent_control
+    depends_on:
+      voscus-router:
+        condition: service_healthy
+    restart: "no"
+
+networks:
+  agent_control:
+    internal: true
+  broker_mesh:
+    internal: true
+  provider_egress:
+
+volumes:
+  voscus_workspace:
+  voscus_git_metadata:
+
+secrets:
+  agent_keys:
+    file: ${VOSCUS_AGENT_KEYS_SECRET_FILE:?path to agent_id=sha256 verifier file}
+  agent_api_key:
+    file: ${VOSCUS_AGENT_API_KEY_SECRET_FILE:?path to agent credential secret file}
+  operator_keys:
+    file: ${VOSCUS_OPERATOR_KEYS_SECRET_FILE:?path to operator_id=sha256 verifier file}
+  github_token:
+    file: ${VOSCUS_GITHUB_TOKEN_SECRET_FILE:?path to GitHub token secret file}
+  git_https_token:
+    file: ${VOSCUS_GIT_HTTPS_TOKEN_SECRET_FILE:?path to scoped Git HTTPS token secret file}
+  shell_hmac_key:
+    file: ${VOSCUS_SHELL_HMAC_KEY_SECRET_FILE:?path to 32-byte shell HMAC secret file}

@@ -29,33 +29,68 @@ with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as 
 
 ## Support matrix
 
-`decisions` and `executions` are end-to-end functional against today's server —
-the one exception is `executions.retry` (`POST /executions/{id}/retry`), whose
-server route is not implemented yet. The `approvals` resource is **client contract
-complete** — request building and response parsing are implemented and unit-tested
-against mocked responses — but its **server routes do not exist yet**. Calling a
-pending route against a live server returns `404`, which the SDK raises as
-`VoscusNotFoundError`.
+`decisions`, `executions`, typed GitHub operations, and guarded filesystem,
+shell, and Git operations are end-to-end functional
+against today's server. Approval reads and resolution routes are live and require a
+named operator credential; a shared legacy operator credential may inspect but
+cannot authorize execution. Sessions and runs are authenticated, server-persisted
+resources with project ownership and outer idempotency.
 
-There is also a **high-level workflow surface**: local-only `sessions`/`runs`
-correlation helpers (no HTTP, no persistence), a live `decisions.request`, live
-`executions.report_started` / `executions.report_result`, and pending-route
+Operator authority is deliberately separate. Use `VoscusOperatorClient` for
+approvals; add `agent_api_key=` only for the dual-authenticated recovery resource.
+The agent-facing `VoscusClient` must never be initialized with an operator key.
+
+There is also a **high-level workflow surface**: live `sessions`/`runs`, a live
+linked `decisions.request`, live
+`executions.report_started` / `executions.report_result`, and live
 `approvals.wait`. Each top-level `client.<verb>` method is a thin wrapper that
 delegates to the canonical resource method below.
 
 | Resource | Method | Intended endpoint | Status |
 |---|---|---|---|
-| `sessions` | `start / complete(…)` — also `client.start_session/complete_session` | *(none — local)* | **Local-only, non-persisted** correlation object |
-| `runs` | `start / complete(…)` — also `client.start_run/complete_run` | *(none — local)* | **Local-only, non-persisted** correlation object |
+| `sessions` | `start / get / complete(…)` — also `client.start_session/complete_session` | `POST/GET/PATCH /sessions[...]` | **Live** — authenticated, project-scoped, persisted, idempotent mutations |
+| `runs` | `start / get / complete(…)` — also `client.start_run/complete_run` | `POST /sessions/{id}/runs`, `GET/PATCH /runs/{id}` | **Live** — authenticated child ownership and immutable terminal state |
 | `decisions` | `create(action, *, idempotency_key=None)` | `POST /decisions` | **Live** — evaluates + persists |
 | `decisions` | `evaluate(action)` | `POST /evaluate` | **Live** — preview, no persistence |
 | `decisions` | `request(action, *, session_id=None, run_id=None, …)` — also `client.request_decision` | `POST /decisions` | **Live** — composes `create`; exposes derived `requires_approval` |
-| `approvals` | `wait(approval_id, *, timeout=300.0, poll_interval=2.0)` — also `client.wait_for_approval` | `GET /approvals/{id}` (bounded poll) | Requires a future server route |
-| `approvals` | `list / get / approve / reject(…)` | `GET`/`POST /approvals[...]` | Requires a future server route |
-| `executions` | `report_started(*, action_id, decision_id, executor_type, executor_id, …)` — also `client.report_execution_started` | `POST /actions/{id}/executions` → `PATCH /executions/{id}` ×2 | **Live** — composes create→authorize→start |
-| `executions` | `report_result(execution_id, *, status, …)` — also `client.report_execution_result` | `PATCH /executions/{id}` | **Live** — dispatches the terminal transition |
-| `executions` | `create / get / authorize / start / complete / fail / cancel / confirm_cancelled / mark_timed_out / mark_unknown / reconcile(…)` | `POST /actions/{id}/executions`, `GET`/`PATCH /executions/{id}` | **Live** |
-| `executions` | `retry(execution_id, …)` | `POST /executions/{id}/retry` | Requires a future server route |
+| `approvals` | `wait(approval_id, *, timeout=300.0, poll_interval=2.0)` — also `client.wait_for_approval` | `GET /approvals/{id}` (bounded poll) | **Live** — named operator credential required |
+| `approvals` | `list / get / approve / reject(…)` | `GET`/`POST /approvals[...]` | **Live** — named operator credential required for authorizing resolution |
+| `executions` | `report_started(*, action_id, decision_id, executor_type, executor_id, …)` — also `client.report_execution_started` | create → authorize → claim → start | **Live** — returns an EXECUTING record carrying its lease |
+| `executions` | `report_result(execution_id, *, lease, status, …)` — also `client.report_execution_result` | `PATCH /executions/{id}` | **Live** — fenced terminal reporting |
+| `executions` | `claim(execution_id, lease_owner=…) / heartbeat(lease)` | `POST /executions/{id}/lease[...]` | **Live** — authenticated remote-worker ownership |
+| `executions` | `create / get / authorize / start / complete / fail / cancel / confirm_cancelled / mark_timed_out / mark_unknown` | `POST /actions/{id}/executions`, `GET`/`PATCH /executions/{id}` | **Live** |
+| `executions` | `retry(execution_id, …)` | `POST /executions/{id}/retry` | **Live**; requires an idempotency key |
+| `github` | `execute(typed_operation, idempotency_key=…, project_id=…)` | `POST /github/operations` | **Live** — all seven governed operations; server-owned credential and allowlist |
+| `filesystem` | `execute(FilesystemRead/Write/Delete/Mkdir/Rename/Move, …)` | `POST /filesystem/operations` | **Live** — server-owned workspace and policy; bytes use base64 |
+| `shell` | `execute(ShellRun, …)` | `POST /shell/operations` | **Live** — argv-only; server-owned executable policy and process controls |
+| `git` | `execute(GitCommit/GitPush, …)` | `POST /git/operations` | **Live** — structured operations; server-owned repository, binary, and remotes |
+
+Guarded Git accepts `GitStage`, `GitCommit`, and `GitPush`; staging always
+requires named-operator approval and selects explicit paths only. The operator
+client also exposes typed recovery `list`, `get`, `reconcile`, and `resolve`
+methods when constructed with both operator and owning-agent credentials.
+
+GitHub mutations use immutable SDK request models such as `CreatePullRequest`,
+`DeleteBranch`, and `UpdateRepositoryContent`. The models serialize only typed
+operation fields; they expose no token, arbitrary URL, method, or header controls.
+An escalation raises `VoscusApprovalPendingError`, carrying `approval_id`,
+`action_id`, and `decision_id`. Resolve that approval through the authenticated
+operator API, then invoke the same request with the same idempotency key to resume
+safely.
+
+```python
+from voscus_sdk import DeleteBranch, VoscusClient, VoscusApprovalPendingError
+
+operation = DeleteBranch(
+    owner="octocat", repository="hello-world", branch="feature",
+    expected_sha="0123456789abcdef0123456789abcdef01234567",
+)
+with VoscusClient(api_key="vsk_live_...", base_url="https://voscus.example") as client:
+    try:
+        result = client.github.execute(operation, idempotency_key="delete-feature-42")
+    except VoscusApprovalPendingError as exc:
+        # Resolve through the named-operator API, then retry this exact call/key.
+```
 
 **Execution route limitations (server v0.1).** Transition `PATCH`es are
 CAS-protected but **not** deduplicated by `Idempotency-Key`: a repeated request
@@ -66,19 +101,24 @@ no result/evidence fields — so `report_result(…, result_metadata=…)` and e
 on the timed-out/unknown transitions are not yet server-supported. Request IDs on
 these routes are header-only (`X-Request-ID`); a body `request_id` is rejected.
 
-**Local-only semantics.** `Session`/`Run` ids are client-generated (`sess_…`/`run_…`)
-and never sent to the server; their timestamps are SDK-local convenience metadata,
-**not** authoritative server timestamps, and must not be compared with server
-lifecycle timestamps. `session_id`/`run_id` passed to `request_decision` are
-**correlation-only** — logged, never transmitted (the server accepts no such field).
+Dispatch-capable transitions require the `ExecutionLease` returned by `claim`.
+`report_started` claims automatically and exposes that lease as
+`execution.lease`; callers performing long external work should call
+`client.executions.heartbeat(execution.lease)` before its expiry. Automatic
+background heartbeat scheduling is not yet provided.
+
+**Lifecycle semantics.** Session/Run ids and timestamps are server-issued and
+authoritative. Every mutation carries an outer idempotency key; agent and project
+ownership are checked without disclosing cross-tenant existence. A run belongs to
+one active session, terminal records are immutable, and decision requests may carry
+`session_id`/`run_id`; the server verifies that linkage and updates the action and
+decision hierarchy in the same transaction as decision persistence.
 
 ## End-to-end workflow
 
 The high-level methods compose the lower-level resources. `request_decision` and
 execution reporting (`report_execution_started` / `report_execution_result`) are
-live; approval waiting still targets a **pending server route** (it raises
-`VoscusNotFoundError` against the current server), and sessions/runs are
-**local-only** correlation helpers.
+live, including authenticated approval reads and persistent session/run linkage.
 
 ```python
 from voscus_sdk import (
@@ -88,11 +128,11 @@ from voscus_sdk import (
 )
 
 with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as client:
-    # Local-only correlation (no HTTP; ids are client-side only):
+    # Live, authenticated and persisted:
     session = client.start_session(agent_name="claude-code", metadata={"repo": "org/x"})
     run = client.start_run(session=session, objective="Update repository configuration")
 
-    # Live decision (POST /decisions). session_id/run_id are logged, never sent:
+    # Live decision with server-verified session/run linkage:
     decision = client.request_decision(action, session_id=session.session_id,
                                        run_id=run.run_id)
 
@@ -121,7 +161,8 @@ with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as 
 
     # Report the terminal result (live) — status must be terminal:
     client.report_execution_result(
-        execution.execution_id, status=ExecutionStatus.SUCCEEDED,
+        execution.execution_id, lease=execution.lease,
+        status=ExecutionStatus.SUCCEEDED,
         result_summary="Configuration updated", result_metadata={"commit": "abc123"},
     )
 

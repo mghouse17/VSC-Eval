@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 import hmac
@@ -228,7 +229,7 @@ def check_agent_api_key() -> AuthResult:
     # No early break on match — always evaluate every key.
     matched_agent_id: str | None = None
     for known_key, agent_id in agent_keys.items():
-        if hmac.compare_digest(supplied, known_key):
+        if _credential_matches(supplied, known_key):
             matched_agent_id = agent_id
     if matched_agent_id is None:
         return AuthResult(error=error_response(403, "invalid_api_key", "Invalid API key"))
@@ -236,8 +237,9 @@ def check_agent_api_key() -> AuthResult:
 
 
 def authorize_admin() -> AuthResult:
-    expected = current_app.config.get("VOSCUS_ADMIN_KEY")
-    if not expected:
+    operator_keys: dict[str, str] = current_app.config.get("VOSCUS_OPERATOR_KEYS") or {}
+    legacy_shared = current_app.config.get("VOSCUS_ADMIN_KEY")
+    if not operator_keys and not legacy_shared:
         return AuthResult(
             error=error_response(
                 503, "admin_key_not_configured", "Admin key is not configured"
@@ -248,9 +250,30 @@ def authorize_admin() -> AuthResult:
         return AuthResult(
             error=error_response(401, "missing_admin_key", "Missing X-Voscus-Admin-Key header")
         )
-    if not hmac.compare_digest(supplied, expected):
-        return AuthResult(error=error_response(403, "invalid_admin_key", "Invalid admin key"))
-    return AuthResult(principal=AuthenticatedPrincipal(kind="admin", id="admin"))
+    matched_operator: str | None = None
+    for known_key, operator_id in operator_keys.items():
+        if _credential_matches(supplied, known_key):
+            matched_operator = operator_id
+    if matched_operator is not None:
+        return AuthResult(
+            principal=AuthenticatedPrincipal(kind="admin", id=matched_operator)
+        )
+    if legacy_shared and hmac.compare_digest(supplied, legacy_shared):
+        # Compatibility only.  This identity is explicitly shared and approval
+        # persistence marks it as such; it must never be presented as individual
+        # human provenance.
+        return AuthResult(
+            principal=AuthenticatedPrincipal(kind="admin", id="shared:legacy-admin")
+        )
+    return AuthResult(error=error_response(403, "invalid_admin_key", "Invalid admin key"))
+
+
+def _credential_matches(supplied: str, configured: str) -> bool:
+    """Constant-time plaintext or ``sha256:<hex>`` credential verification."""
+    if configured.startswith("sha256:"):
+        digest = hashlib.sha256(supplied.encode("utf-8")).hexdigest()
+        return hmac.compare_digest(digest, configured.removeprefix("sha256:"))
+    return hmac.compare_digest(supplied, configured)
 
 
 def require_admin_principal(principal: AuthenticatedPrincipal) -> AuthResult:

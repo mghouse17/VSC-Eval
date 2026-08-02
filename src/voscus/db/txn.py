@@ -31,27 +31,43 @@ from typing import Iterator
 
 __all__ = ["owned_transaction", "unit_of_work", "transaction_is_owned"]
 
-_OWNED: ContextVar[bool] = ContextVar("voscus_transaction_owned", default=False)
+# Ownership is tracked PER CONNECTION, not as one flag.
+#
+# The first version of this module used a single boolean. That was wrong in a
+# way that loses data rather than raising: with `owned_transaction(conn_a)` on
+# the stack, a `unit_of_work(conn_b)` on a DIFFERENT connection saw "owned" and
+# skipped its commit — so conn_b's write was silently dropped when its scope
+# exited, and conn_a's commit never covered it because it is a different
+# connection with a different transaction. Two connections are two
+# transactions; only the connection that was actually claimed may defer.
+#
+# The set holds the connection objects themselves rather than id()s: a live
+# reference is guaranteed for anything on the stack, so an id cannot be reused
+# by a different connection mid-scope.
+_OWNED: ContextVar[frozenset] = ContextVar(
+    "voscus_owned_connections", default=frozenset()
+)
 
 
-def transaction_is_owned() -> bool:
-    """Whether an enclosing scope has taken ownership of the transaction."""
-    return _OWNED.get()
+def transaction_is_owned(conn: sqlite3.Connection) -> bool:
+    """Whether an enclosing scope owns the transaction FOR THIS CONNECTION."""
+    return conn in _OWNED.get()
 
 
 @contextmanager
 def owned_transaction(conn: sqlite3.Connection) -> Iterator[None]:
-    """Take ownership: nested :func:`unit_of_work` scopes stop committing.
+    """Take ownership of ``conn``: nested scopes on it stop committing.
 
     Everything inside commits together on clean exit, or rolls back together on
-    any exception. Re-entrant: nesting one owned scope inside another is a
-    no-op rather than an error, so a helper that needs atomicity can be called
-    both standalone and from a larger transaction.
+    any exception. Re-entrant per connection: nesting an owned scope for the
+    same connection is a no-op, so a helper needing atomicity can be called both
+    standalone and from a larger transaction. A scope for a DIFFERENT connection
+    nests normally and commits on its own — it is a separate transaction.
     """
-    if _OWNED.get():
+    if conn in _OWNED.get():
         yield
         return
-    token = _OWNED.set(True)
+    token = _OWNED.set(_OWNED.get() | {conn})
     try:
         with conn:
             yield
@@ -61,13 +77,13 @@ def owned_transaction(conn: sqlite3.Connection) -> Iterator[None]:
 
 @contextmanager
 def unit_of_work(conn: sqlite3.Connection) -> Iterator[None]:
-    """Commit this write, unless an outer scope owns the transaction.
+    """Commit this write, unless an outer scope owns THIS connection.
 
     Drop-in for ``with conn:`` inside a service. On its own it behaves
-    identically; inside an :func:`owned_transaction` it defers commit and
-    rollback to the owner.
+    identically; inside an :func:`owned_transaction` for the same connection it
+    defers commit and rollback to the owner.
     """
-    if _OWNED.get():
+    if conn in _OWNED.get():
         yield
         return
     with conn:

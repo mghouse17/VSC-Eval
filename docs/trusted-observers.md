@@ -151,14 +151,14 @@ into added / removed line counts, deleted files, touched paths, and the
 `large_change` / `large_deletion` booleans from the `VOSCUS_OBSERVER_*` thresholds
 (single config source) — the policy language matches booleans, not numeric `>`.
 
-### Force-push / history-rewrite
+### Shell Git defense in depth
 
-[shell_analysis.py](../src/voscus/observers/shell_analysis.py) inspects the guarded
-shell's **canonical** `(executable, argv)` (never re-splitting raw text): a git
-executable with `push --force` / `-f` / `--force-with-lease` / `--mirror`, or
-history-rewrite subcommands (`reset --hard`, `rebase`, `commit --amend`,
-`filter-branch`) sets `force_push` / `history_rewrite`; a narrow set of privilege
-commands (`sudo`, `doas`, `chmod 777`, …) sets `permission_signal`.
+[shell_analysis.py](../src/voscus/observers/shell_analysis.py) can still classify
+force-push/history-rewrite facts from canonical `(executable, argv)` as defense in
+depth. In the guarded shell path every Git CLI invocation is now structurally
+rejected before observer or policy evaluation. A narrow set of privilege commands
+(`sudo`, `doas`, `chmod 777`, …) continues to set
+`permission_signal` where the structural privilege boundary has not rejected first.
 
 ## TOCTOU: observed equals executed
 
@@ -197,15 +197,11 @@ any rule matches; the `hard_block` rules take a detected secret to BLOCK.
 | `payload.observed.secret_detected` | git, filesystem | `git-block-secret-in-diff`, `fs-block-secret-in-write` (`hard_block`) | **BLOCK** |
 | `payload.observed.sensitive_path_touched` | git | `git-approval-sensitive-path` (`require_approval`) | **ESCALATE** |
 | `payload.observed.scan_truncated` | git | `git-approval-scan-truncated` (`require_approval`) | **ESCALATE** |
-| `payload.observed.force_push` | shell | `shell-approval-force-push` (`require_approval`) | **ESCALATE** |
-| `payload.observed.history_rewrite` | shell | `shell-approval-history-rewrite` (`require_approval`) | **ESCALATE** |
 | `payload.observed.large_deletion` | git | `git-warn-large-deletion` (`warn`) | **WARN** |
 | benign (no fact set) | all | — | configured low-risk decision (ALLOW) |
 
-> **Force-push / history-rewrite escalate** (a deliberate design decision, consistent
-> with `guarded_git`'s own force-push handling). A detected secret is the only content
-> fact that BLOCKs; every other observed fact escalates or warns so a human stays in
-> the loop.
+> Shell force-push and history-rewrite commands are denied before policy. Guarded
+> Git push/amend requests retain their typed observation and approval behavior.
 
 ## Configuration
 
@@ -267,7 +263,8 @@ pytest only:
   false` while real content has a secret) → observed wins → **BLOCK**.
 - **`tests/test_observer_files.py`** — write bytes containing an AWS key →
   `secret_detected` → BLOCK.
-- **`tests/test_observer_shell.py`** — canonical `git push --force` → `force_push` →
-  ESCALATE.
+- **`tests/test_observer_shell.py`** — branch/checkout/reset/rebase/merge/tag/staging,
+  commit/push, unsafe global options, aliases, and external-effect inspection flags
+  are structurally denied; apparent inspections such as `git status` are denied too.
 
 Branch coverage on `src/voscus/observers` is ≥ 85%; the package lints 10.00/10.

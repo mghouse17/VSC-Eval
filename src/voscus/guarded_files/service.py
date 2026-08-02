@@ -1,43 +1,58 @@
 """GuardedFilesystem facade — the agent-facing entry point (D3, D9, D10, D14).
 
-Wires the pipeline together: preflight → canonical Action + ConnectorObservation
-→ ``evaluate_action`` (through this capability's own filesystem PolicyProvider) →
-decision branch → executor → hash-chained audit. Every attempt is audited,
-including structural preflight rejections, policy blocks, and escalations that
-have no execution.
+A thin, typed front door onto :class:`~voscus.agent_runtime.AgentRuntime`. The
+facade owns the connector-level audit trail and the guarded-files exception
+contract; the runtime owns the pipeline (preflight → canonical Action +
+ConnectorObservation → ``evaluate_action`` → persisted decision → execution
+reporting → connector executor). There is exactly one orchestrator, so a caller
+cannot reach the executor by a route the governed path does not control.
 
 Decision semantics (R23): ALLOW executes; WARN executes and returns/records
-warnings; ESCALATE raises ``AuthorizationRequiredError`` (a trusted approver mints
-a capability via :meth:`authorize`); BLOCK never executes. Credential reads and
-other structural conditions are refused before evaluation.
+warnings; BLOCK never executes; ESCALATE raises ``AuthorizationRequiredError``
+carrying the **persisted** ``approval_id``. Credential reads and other
+structural conditions are refused before evaluation.
+
+Approval (audit Gate 1 items 1-3)
+---------------------------------
+There is no ``authorize()`` method and no ``capability=`` argument, and their
+absence is the point:
+
+* ``authorize(approver=...)`` minted an approver capability from an identity the
+  caller chose, so an agent could nominate itself and execute its own ESCALATE;
+* ``capability=`` short-circuited straight to the executor, skipping preflight,
+  policy and audit for any caller holding a capability object.
+
+The supported flow is: call → ``ESCALATE`` → ``AuthorizationRequiredError``
+carrying ``approval_id`` → an operator approves through the authenticated API →
+the caller re-invokes the **same** operation with ``approval_id=``. Authority
+comes only from that persisted, authenticated, approved record.
+
+A refused ``approval_id`` raises a
+:class:`~voscus.approvals.authorization.ApprovalAuthorizationError` subclass —
+deliberately NOT flattened into a ``GuardedFilesystemError``. The reason an
+approval may not be spent (not approved, wrong binding, self-asserted reviewer,
+conditioned, stale policy, expired, already consumed) belongs to the approval,
+not to the filesystem, and a caller acts on those differently. This is the one
+documented exception to "every public failure is a ``GuardedFilesystemError``".
 """
 
 from __future__ import annotations
 
-import hashlib
 import sqlite3
 from datetime import UTC, datetime
-from typing import Callable
-from uuid import uuid4
+from typing import Any, Callable
 
+from voscus.db.execution_service import ExecutionService
+from voscus.db.service import DatabaseService
 from voscus.db.store import append_audit_event
-from voscus.engine.orchestrator import EvaluationResult, evaluate_action
-from voscus.engine.policy_engine import PolicySet
-from voscus.engine.provenance import CONNECTOR_OBSERVED
-from voscus.engine.types import FinalDecision
 from voscus.policy_provider import PolicyProvider
-from voscus.guarded_files import normalizer, preflight
-from voscus.guarded_files.authorization import (
-    CapabilityRegistry,
-    FilesystemExecutionCapability,
-)
+from voscus.guarded_files.authorization import CapabilityRegistry
 from voscus.guarded_files.config import GuardedFilesystemConfig
 from voscus.guarded_files.errors import (
     AuthorizationRequiredError,
     GuardedFilesystemError,
     OperationBlockedError,
 )
-from voscus.guarded_files.executor import FilesystemExecutor
 from voscus.guarded_files.git_inspector import GitInspector
 from voscus.guarded_files.models import (
     ActorIdentity,
@@ -46,7 +61,6 @@ from voscus.guarded_files.models import (
     FilesystemMkdirResult,
     FilesystemMoveResult,
     FilesystemOperation,
-    FilesystemPreflightAssessment,
     FilesystemReadResult,
     FilesystemRenameResult,
     FilesystemResult,
@@ -60,20 +74,6 @@ _VALID_ACTOR_TYPES = frozenset({"agent", "human", "system", "admin"})
 
 def _audit_actor_type(actor: ActorIdentity) -> str:
     return actor.actor_type if actor.actor_type in _VALID_ACTOR_TYPES else "system"
-
-
-def _policy_digest(policy_set: PolicySet) -> str:
-    """Stable digest of the loaded filesystem policy (stronger than version, C2)."""
-    material = "|".join(
-        [
-            policy_set.name,
-            policy_set.policy_version,
-            *(r.id for r in policy_set.hard_blocks),
-            *(r.id for r in policy_set.require_approval),
-            *(r.id for r in policy_set.warn),
-        ]
-    )
-    return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 class GuardedFilesystem:
@@ -98,192 +98,174 @@ class GuardedFilesystem:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._registry = registry or CapabilityRegistry(clock=self._clock)
         self._git = git_inspector or GitInspector()
-        self._executor = FilesystemExecutor(
-            self._config, self._registry, clock=self._clock
-        )
+        self._driver: Any = None
 
     # --- public operations ---
-    def read(
-        self, path: str, *, actor: ActorIdentity,
-        capability: FilesystemExecutionCapability | None = None,
+    def read(  # pylint: disable=too-many-arguments
+        self, path: str, *, actor: ActorIdentity, operation_key: str,
+        approval_id: str | None = None, runtime_context: Any | None = None,
     ) -> FilesystemReadResult:
         """Guarded ``guarded_files.read``."""
         request = FilesystemActionRequest(
             operation=FilesystemOperation.READ, path=path
         )
-        return self._run(request, actor, capability)  # type: ignore[return-value]
+        return self._run(  # type: ignore[return-value]
+            request, actor, operation_key, approval_id, runtime_context
+        )
 
     def write(  # pylint: disable=too-many-arguments
         self, path: str, content: bytes | str, *, actor: ActorIdentity,
+        operation_key: str,
         overwrite: bool = False, create_parents: bool = False,
-        capability: FilesystemExecutionCapability | None = None,
+        approval_id: str | None = None, runtime_context: Any | None = None,
     ) -> FilesystemWriteResult:
         """Guarded ``guarded_files.write``."""
         request = FilesystemActionRequest(
             operation=FilesystemOperation.WRITE, path=path, content=content,
             overwrite=overwrite, create_parents=create_parents,
         )
-        return self._run(request, actor, capability)  # type: ignore[return-value]
+        return self._run(  # type: ignore[return-value]
+            request, actor, operation_key, approval_id, runtime_context
+        )
 
-    def delete(
-        self, path: str, *, actor: ActorIdentity, recursive: bool = False,
-        capability: FilesystemExecutionCapability | None = None,
+    def delete(  # pylint: disable=too-many-arguments
+        self, path: str, *, actor: ActorIdentity, operation_key: str,
+        recursive: bool = False,
+        approval_id: str | None = None, runtime_context: Any | None = None,
     ) -> FilesystemDeleteResult:
         """Guarded ``guarded_files.delete``."""
         request = FilesystemActionRequest(
             operation=FilesystemOperation.DELETE, path=path, recursive=recursive
         )
-        return self._run(request, actor, capability)  # type: ignore[return-value]
+        return self._run(  # type: ignore[return-value]
+            request, actor, operation_key, approval_id, runtime_context
+        )
 
-    def mkdir(
-        self, path: str, *, actor: ActorIdentity, create_parents: bool = False,
-        capability: FilesystemExecutionCapability | None = None,
+    def mkdir(  # pylint: disable=too-many-arguments
+        self, path: str, *, actor: ActorIdentity, operation_key: str,
+        create_parents: bool = False,
+        approval_id: str | None = None, runtime_context: Any | None = None,
     ) -> FilesystemMkdirResult:
         """Guarded ``guarded_files.mkdir``."""
         request = FilesystemActionRequest(
             operation=FilesystemOperation.MKDIR, path=path, create_parents=create_parents
         )
-        return self._run(request, actor, capability)  # type: ignore[return-value]
+        return self._run(  # type: ignore[return-value]
+            request, actor, operation_key, approval_id, runtime_context
+        )
 
     def rename(  # pylint: disable=too-many-arguments
         self, path: str, destination: str, *, actor: ActorIdentity,
+        operation_key: str,
         overwrite: bool = False, create_parents: bool = False,
-        capability: FilesystemExecutionCapability | None = None,
+        approval_id: str | None = None, runtime_context: Any | None = None,
     ) -> FilesystemRenameResult:
         """Guarded ``guarded_files.rename``."""
         request = FilesystemActionRequest(
             operation=FilesystemOperation.RENAME, path=path, destination=destination,
             overwrite=overwrite, create_parents=create_parents,
         )
-        return self._run(request, actor, capability)  # type: ignore[return-value]
+        return self._run(  # type: ignore[return-value]
+            request, actor, operation_key, approval_id, runtime_context
+        )
 
     def move(  # pylint: disable=too-many-arguments
         self, path: str, destination: str, *, actor: ActorIdentity,
+        operation_key: str,
         overwrite: bool = False, recursive: bool = False, create_parents: bool = False,
-        capability: FilesystemExecutionCapability | None = None,
+        approval_id: str | None = None, runtime_context: Any | None = None,
     ) -> FilesystemMoveResult:
         """Guarded ``guarded_files.move``."""
         request = FilesystemActionRequest(
             operation=FilesystemOperation.MOVE, path=path, destination=destination,
             overwrite=overwrite, recursive=recursive, create_parents=create_parents,
         )
-        return self._run(request, actor, capability)  # type: ignore[return-value]
-
-    # --- approval ---
-    def authorize(
-        self,
-        assessment: FilesystemPreflightAssessment,
-        *,
-        approver: ActorIdentity,
-        approval_reference: str | None = None,
-        ttl_seconds: int | None = None,
-    ) -> FilesystemExecutionCapability:
-        """Mint an approver-issued capability for an escalated assessment (R3/R30).
-
-        Re-evaluates the assessment to obtain the current decision; refuses to
-        authorize a BLOCK. The returned capability is bound to the assessment's
-        request and assessment fingerprints and is single-use.
-        """
-        evaluation, action, decision, decision_id = self._evaluate(assessment)
-        if decision is FinalDecision.BLOCK:
-            raise OperationBlockedError()
-        ttl = self._clamp_ttl(ttl_seconds)
-        policy_set = self._policy_provider.get()
-        return self._registry.issue_approver(
-            approver=approver,
-            request_fingerprint=assessment.request_fingerprint,
-            assessment_fingerprint=assessment.assessment_fingerprint,
-            action_id=str(action.id),
-            decision_id=decision_id,
-            decision=decision.value,
-            policy_version=policy_set.policy_version,
-            policy_digest=_policy_digest(policy_set),
-            approval_reference=approval_reference,
-            ttl_seconds=ttl,
-            warnings=self._warnings(assessment, evaluation),
+        return self._run(  # type: ignore[return-value]
+            request, actor, operation_key, approval_id, runtime_context
         )
 
     # --- pipeline ---
-    def _run(
+    def _runtime(self) -> tuple[Any, Any]:
+        """Build (and cache) the runtime + connector adapter over this connection.
+
+        The ``agent_runtime`` import is deliberately inside the method:
+        ``agent_runtime.connectors`` imports this module, so a module-level
+        import would be circular.
+        """
+        if self._driver is None:
+            from voscus.agent_runtime import (  # noqa: PLC0415  pylint: disable=import-outside-toplevel
+                AgentRuntime,
+                FilesystemRuntimeConnector,
+            )
+
+            connector = FilesystemRuntimeConnector(
+                self._config, policy_provider=self._policy_provider,
+                registry=self._registry, git_inspector=self._git, clock=self._clock,
+            )
+            runtime = AgentRuntime(
+                DatabaseService(self._conn), ExecutionService(self._conn)
+            )
+            self._driver = (runtime, connector)
+        return self._driver
+
+    def _run(  # pylint: disable=too-many-arguments,too-many-locals
         self,
         request: FilesystemActionRequest,
         actor: ActorIdentity,
-        capability: FilesystemExecutionCapability | None,
+        operation_key: str,
+        approval_id: str | None,
+        runtime_context: Any | None,
     ) -> FilesystemResult:
-        if capability is not None:
-            return self._executor.execute(
-                request, capability, actor=actor, conn=self._conn,
-                git_inspector=self._git,
-            )
+        from voscus.agent_runtime import (  # noqa: PLC0415  pylint: disable=import-outside-toplevel
+            ApprovalPendingError,
+            EvaluatedStage,
+            ExecutionBlockedError,
+            RuntimeContext,
+        )
+
+        runtime, connector = self._runtime()
+        # Whether the decision point was reached. A guarded-files error raised
+        # before it came from preflight (which this facade audits); one raised
+        # after came from the executor (which audits itself).
+        reached: list[EvaluatedStage] = []
+
+        def _on_evaluated(stage: EvaluatedStage) -> None:
+            reached.append(stage)
+            self._audit_evaluated(stage, actor)
+
         try:
-            assessment = preflight.assess(
-                request, actor, self._config, git_inspector=self._git
+            result = runtime.execute(
+                connector, request, runtime_context or RuntimeContext(actor=actor),
+                operation_key=operation_key,
+                approval_id=approval_id,
+                # ESCALATE must raise immediately: waiting out the runtime's
+                # 300 s approval_timeout would turn this facade's long-standing
+                # "raises AuthorizationRequiredError" contract into a hang.
+                wait_for_approval=False,
+                on_evaluated=_on_evaluated,
             )
+        except ExecutionBlockedError as exc:
+            self._audit_stage(
+                exc.assessment, actor, "guarded_fs_blocked", "BLOCK",
+                {"decision_id": exc.decision_id},
+                action_id=exc.action_id, decision_id=exc.decision_id,
+            )
+            raise OperationBlockedError() from exc
+        except ApprovalPendingError as exc:
+            self._audit_stage(
+                exc.assessment, actor, "guarded_fs_authorization_required", "ESCALATE",
+                {"decision_id": exc.decision_id, "approval_id": exc.approval_id},
+                action_id=exc.action_id, decision_id=exc.decision_id,
+                escalation_id=exc.approval_id,
+            )
+            raise AuthorizationRequiredError(
+                assessment=exc.assessment, approval_id=exc.approval_id
+            ) from exc
         except GuardedFilesystemError as exc:
-            self._audit_preflight_rejected(request, actor, exc)
+            if not reached:
+                self._audit_preflight_rejected(request, actor, exc)
             raise
-
-        evaluation, action, decision, decision_id = self._evaluate(assessment)
-        self._audit_evaluated(assessment, actor, decision, decision_id, evaluation)
-
-        if decision is FinalDecision.BLOCK:
-            self._audit_stage(
-                assessment, actor, "guarded_fs_blocked", decision.value,
-                {"decision_id": decision_id},
-            )
-            raise OperationBlockedError()
-        if decision is FinalDecision.ESCALATE:
-            self._audit_stage(
-                assessment, actor, "guarded_fs_authorization_required",
-                decision.value, {"decision_id": decision_id},
-            )
-            raise AuthorizationRequiredError(assessment=assessment)
-
-        # ALLOW / WARN: mint an engine capability and execute.
-        policy_set = self._policy_provider.get()
-        capability = self._registry.issue_engine(
-            request_fingerprint=assessment.request_fingerprint,
-            assessment_fingerprint=assessment.assessment_fingerprint,
-            action_id=str(action.id),
-            decision_id=decision_id,
-            decision=decision.value,
-            policy_version=policy_set.policy_version,
-            policy_digest=_policy_digest(policy_set),
-            approval_reference=None,
-            ttl_seconds=self._config.default_capability_ttl_seconds,
-            warnings=self._warnings(assessment, evaluation),
-        )
-        return self._executor.execute(
-            request, capability, actor=actor, conn=self._conn, git_inspector=self._git
-        )
-
-    def _evaluate(
-        self, assessment: FilesystemPreflightAssessment
-    ) -> tuple[EvaluationResult, object, FinalDecision, str]:
-        action, observation = normalizer.build_action_and_observation(assessment)
-        policy_set = self._policy_provider.get()
-        evaluation = evaluate_action(
-            action=action,
-            policy_set=policy_set,
-            observation=observation,
-            facts_source=CONNECTOR_OBSERVED,
-        )
-        decision = evaluation.decision_result.decision
-        decision_id = f"fsdec_{uuid4()}"
-        return evaluation, action, decision, decision_id
-
-    def _clamp_ttl(self, ttl_seconds: int | None) -> int:
-        if ttl_seconds is None:
-            return self._config.default_capability_ttl_seconds
-        return max(1, min(int(ttl_seconds), self._config.max_capability_ttl_seconds))
-
-    @staticmethod
-    def _warnings(
-        assessment: FilesystemPreflightAssessment, evaluation: EvaluationResult
-    ) -> tuple[str, ...]:
-        return tuple(assessment.warnings) + tuple(
-            evaluation.decision_result.reasons
-        )
+        return result.connector_result
 
     # --- audit helpers ---
     def _audit_preflight_rejected(
@@ -302,44 +284,62 @@ class GuardedFilesystem:
             "guarded_fs_preflight_rejected", actor, metadata, decision=None
         )
 
-    def _audit_evaluated(  # pylint: disable=too-many-arguments
-        self, assessment: FilesystemPreflightAssessment, actor: ActorIdentity,
-        decision: FinalDecision, decision_id: str, evaluation: EvaluationResult,
-    ) -> None:
+    def _audit_evaluated(self, stage: Any, actor: ActorIdentity) -> None:
         metadata = {
             "audit_schema_version": "1.0",
             "actor": actor.to_dict(),
             "stage": "evaluated",
-            "decision": decision.value,
-            "decision_id": decision_id,
-            "triggered_rules": list(evaluation.decision_result.triggered_rules),
-            **assessment.to_audit_metadata(),
+            "decision": stage.decision,
+            "decision_id": stage.decision_id,
+            "action_id": stage.action_id,
+            "resumed": stage.resumed,
+            "triggered_rules": list(stage.evaluation.decision_result.triggered_rules),
+            **stage.assessment.to_audit_metadata(),
         }
-        self._commit_event("guarded_fs_evaluated", actor, metadata, decision.value)
+        self._commit_event(
+            "guarded_fs_evaluated", actor, metadata, stage.decision,
+            action_id=stage.action_id, decision_id=stage.decision_id,
+        )
 
     def _audit_stage(  # pylint: disable=too-many-arguments
-        self, assessment: FilesystemPreflightAssessment, actor: ActorIdentity,
+        self, assessment: Any, actor: ActorIdentity,
         event_type: str, decision: str, extra: dict[str, object],
+        *, action_id: str | None = None, decision_id: str | None = None,
+        escalation_id: str | None = None,
     ) -> None:
         metadata = {
             "audit_schema_version": "1.0",
             "actor": actor.to_dict(),
             "decision": decision,
             **extra,
-            **assessment.to_audit_metadata(),
+            **(assessment.to_audit_metadata() if assessment is not None else {}),
         }
-        self._commit_event(event_type, actor, metadata, decision)
+        self._commit_event(
+            event_type, actor, metadata, decision, action_id=action_id,
+            decision_id=decision_id, escalation_id=escalation_id,
+        )
 
-    def _commit_event(
+    def _commit_event(  # pylint: disable=too-many-arguments
         self, event_type: str, actor: ActorIdentity, metadata: dict[str, object],
-        decision: str | None,
+        decision: str | None, *, action_id: str | None = None,
+        decision_id: str | None = None, escalation_id: str | None = None,
     ) -> None:
+        """Append one connector-level audit event with REAL linkage.
+
+        These ids used to be passed as ``action_id=None`` and duplicated into
+        metadata_json, which cannot be joined or indexed — the audit's "weak
+        audit linkage" finding. Only the preflight-rejection event legitimately
+        has no action: it fires before normalization, so no canonical action
+        exists yet (see voscus.db.audit_linkage.AUDIT_LINKAGE).
+        """
         append_audit_event(
             self._conn,
             event_type=event_type,
             actor_type=_audit_actor_type(actor),
             actor_id=actor.actor_id,
-            action_id=None,
+            action_id=action_id,
+            decision_id=decision_id,
+            escalation_id=escalation_id,
             decision=decision,
             metadata=metadata,
         )

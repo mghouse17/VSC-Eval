@@ -21,6 +21,7 @@ __all__ = [
     "ExecutionStatus",
     "REPORTABLE_EXECUTION_STATUSES",
     "Execution",
+    "ExecutionLease",
     "ExecutionCreateRequest",
     "ExecutionResultRequest",
 ]
@@ -59,6 +60,50 @@ REPORTABLE_EXECUTION_STATUSES: frozenset["ExecutionStatus"] = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
+class ExecutionLease:
+    """Server-issued remote-worker ownership reference."""
+
+    execution_id: str
+    lease_owner: str
+    fencing_token: int
+    lease_expires_at: datetime
+    execution_deadline_at: datetime
+    meta: ResponseMeta
+
+    @classmethod
+    def from_response(cls, body: Any, *, meta: ResponseMeta) -> "ExecutionLease":
+        data = as_mapping(body, field="execution lease")
+        execution_id = data.get("execution_id")
+        lease_owner = data.get("lease_owner")
+        fencing_token = data.get("fencing_token")
+        if not isinstance(execution_id, str) or not execution_id:
+            raise VoscusValidationError("execution_id must be a non-empty string")
+        if not isinstance(lease_owner, str) or not lease_owner:
+            raise VoscusValidationError("lease_owner must be a non-empty string")
+        if (isinstance(fencing_token, bool) or not isinstance(fencing_token, int)
+                or fencing_token < 1):
+            raise VoscusValidationError("fencing_token must be a positive integer")
+        expires = parse_datetime(data.get("lease_expires_at"), field="lease_expires_at")
+        deadline = parse_datetime(
+            data.get("execution_deadline_at"), field="execution_deadline_at"
+        )
+        if expires is None or deadline is None:
+            raise VoscusValidationError("execution lease timestamps are required")
+        return cls(
+            execution_id=execution_id, lease_owner=lease_owner,
+            fencing_token=fencing_token, lease_expires_at=expires,
+            execution_deadline_at=deadline, meta=meta,
+        )
+
+    def to_reference(self) -> dict[str, Any]:
+        """Serialize only the opaque ownership fields accepted by mutations."""
+        return {
+            "lease_owner": self.lease_owner,
+            "fencing_token": self.fencing_token,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class Execution:  # pylint: disable=too-many-instance-attributes
     """A parsed Execution record. Unknown fields are preserved in ``meta.raw``."""
 
@@ -81,6 +126,7 @@ class Execution:  # pylint: disable=too-many-instance-attributes
     completed_at: datetime | None
     metadata: Mapping[str, Any]
     meta: ResponseMeta
+    lease: ExecutionLease | None = None
 
     @classmethod
     def from_response(cls, body: Any, *, meta: ResponseMeta) -> "Execution":

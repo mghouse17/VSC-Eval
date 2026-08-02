@@ -46,6 +46,8 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from voscus.db.migration_runner import MigrationError, applied_versions
+from voscus.db.execution_service import ExecutionService
+from voscus.domain_model.common import ExecutionTransitionError
 from voscus.db.operation_ledger import (
     LedgerStaleOwnerError,
     LedgerStatus,
@@ -68,7 +70,7 @@ _log = logging.getLogger("voscus.reconcile")
 # The reconciler is a designated NON-migrator. It waits for the web service to
 # finish migrating rather than racing it, and refuses to operate against an
 # older schema.
-REQUIRED_SCHEMA_VERSION = "017_operation_ledger"
+REQUIRED_SCHEMA_VERSION = "025_execution_leases"
 
 HEARTBEAT_TABLE = "reconciler_heartbeat"
 
@@ -86,6 +88,21 @@ class SweepResult:
     conflicts: int = 0
     errors: list[str] = field(default_factory=list)
 
+    @property
+    def succeeded(self) -> bool:
+        """Whether this sweep may be recorded as a successful run.
+
+        A row-level database error means part of the sweep did not happen. A
+        reconciler that failed every disposition but still stamped
+        last_success_at would keep passing its healthcheck forever while
+        recovering nothing — the health signal has to mean the work was done,
+        not merely attempted.
+
+        Conflicts are NOT failures: losing a compare-and-swap means another
+        worker got there first, which is the mechanism working.
+        """
+        return not self.errors
+
     def as_dict(self) -> dict[str, object]:
         return {
             "scanned": self.scanned,
@@ -94,6 +111,7 @@ class SweepResult:
             "left_for_resume": self.left_for_resume,
             "conflicts": self.conflicts,
             "errors": len(self.errors),
+            "succeeded": self.succeeded,
         }
 
 
@@ -122,7 +140,6 @@ class Reconciler:
         self._conn = conn
         self._clock = clock
         self._batch_limit = batch_limit
-        self._ensure_heartbeat_table()
 
     # -- schema gate -------------------------------------------------------
     def require_schema(self, version: str = REQUIRED_SCHEMA_VERSION) -> None:
@@ -134,16 +151,6 @@ class Reconciler:
             )
 
     # -- liveness ----------------------------------------------------------
-    def _ensure_heartbeat_table(self) -> None:
-        self._conn.execute(
-            f"CREATE TABLE IF NOT EXISTS {HEARTBEAT_TABLE} ("
-            "  id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),"
-            "  last_success_at TEXT,"
-            "  last_result_json TEXT"
-            ")"
-        )
-        self._conn.commit()
-
     def record_successful_sweep(self, result: SweepResult) -> None:
         """Stamp the last SUCCESSFUL sweep. The healthcheck reads this."""
         import json  # pylint: disable=import-outside-toplevel
@@ -201,7 +208,43 @@ class Reconciler:
                     extra={"operation": row.operation,
                            "exception_type": type(exc).__name__},
                 )
+        self._sweep_executions(now, result)
         return result
+
+    def _sweep_executions(self, now: datetime, result: SweepResult) -> None:
+        """Quarantine expired dispatched work; cancel expired pre-dispatch work."""
+        remaining = max(0, self._batch_limit - result.scanned)
+        if remaining == 0:
+            return
+        rows = self._conn.execute(
+            "SELECT execution_id, status FROM executions WHERE "
+            "(status = 'executing' AND (lease_owner IS NULL OR lease_expires_at IS NULL "
+            "OR lease_expires_at <= ? OR execution_deadline_at <= ?)) OR "
+            "(status = 'authorized' AND execution_deadline_at IS NOT NULL "
+            "AND execution_deadline_at <= ?) ORDER BY created_at LIMIT ?",
+            (now.isoformat(), now.isoformat(), now.isoformat(), remaining),
+        ).fetchall()
+        result.scanned += len(rows)
+        service = ExecutionService(self._conn)
+        for row in rows:
+            try:
+                if row["status"] == "executing":
+                    service.mark_execution_unknown(
+                        row["execution_id"], actor="voscus-reconciler",
+                        request_id="execution-lease-sweep", now=now,
+                    )
+                    result.marked_unknown += 1
+                else:
+                    service.cancel_execution(
+                        row["execution_id"], reason="execution_deadline_elapsed",
+                        actor="voscus-reconciler",
+                        request_id="execution-lease-sweep", now=now,
+                    )
+                    result.abandoned += 1
+            except ExecutionTransitionError:
+                result.conflicts += 1
+            except sqlite3.Error as exc:
+                result.errors.append(type(exc).__name__)
 
     def _reconcile_row(self, row, now: datetime, result: SweepResult) -> None:
         if row.may_resume_automatically():
@@ -253,8 +296,19 @@ class Reconciler:
 
     # -- drivers -----------------------------------------------------------
     def run_once(self) -> SweepResult:
+        """Sweep, and record success ONLY if the sweep actually succeeded.
+
+        The healthcheck reads last_success_at, so recording it unconditionally
+        would make a permanently failing reconciler permanently healthy.
+        """
         result = self.sweep()
-        self.record_successful_sweep(result)
+        if result.succeeded:
+            self.record_successful_sweep(result)
+        else:
+            _log.error(
+                "voscus.reconcile.sweep_failed",
+                extra={"errors": len(result.errors), "scanned": result.scanned},
+            )
         return result
 
     def run_loop(
@@ -322,6 +376,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         reconciler = Reconciler(conn, batch_limit=args.batch_limit)
 
         if args.health:
+            try:
+                reconciler.require_schema()
+            except MigrationError:
+                print("schema-not-ready", flush=True)
+                return 2
             healthy = reconciler.is_healthy(max_age_seconds=args.max_sweep_age)
             print("healthy" if healthy else "stale", flush=True)
             return 0 if healthy else 1

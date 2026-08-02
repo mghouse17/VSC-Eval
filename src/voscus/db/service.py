@@ -189,16 +189,10 @@ def _rule_ids_for_display(decoded: list[Any]) -> list[str]:
     return rules
 
 
-def _rules_from_json(triggered_rules_json: str | None) -> list[str]:
-    """Combined decode+normalize entry point for a single rules column
-    (used when there is no separate audit-native/joined snapshot to
-    compare)."""
-    decoded = _decode_rules_snapshot(triggered_rules_json)
-    return [] if decoded is None else _rule_ids_for_display(decoded)
-
-
 _VALID_REVIEW_OUTCOMES: frozenset[str] = frozenset({"approved", "rejected"})
-_SUPPORTED_STORED_IDENTITY_SOURCES: frozenset[str] = frozenset({"cli_self_asserted"})
+_SUPPORTED_STORED_IDENTITY_SOURCES: frozenset[str] = frozenset({
+    "api_authenticated", "api_shared_credential", "cli_self_asserted",
+})
 
 
 def _string_or_none(value: Any) -> str | None:
@@ -983,7 +977,8 @@ class DatabaseService:
             params.extend([cur_created, cur_created, cur_id])
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = (
-            "SELECT e.escalation_id, e.decision_id, e.status, e.created_at, e.resolved_at, "
+            "SELECT e.escalation_id, e.decision_id, e.role, e.urgency, e.status, "
+            "e.created_at, e.resolved_at, "
             "e.expires_at, e.project_id, e.reviewer, e.review_outcome, e.reason, "
             "d.decision, a.action_id, a.action_type, a.agent_id, "
             "a.target_system, a.target_resource "

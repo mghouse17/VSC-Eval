@@ -17,11 +17,13 @@ from voscus.observers.models import TrustedObserverFindings
 
 __all__ = [
     "GitOperation",
+    "GitStageRequest",
     "GitCommitRequest",
     "GitPushUpdate",
     "GitPushRequest",
     "GitActionRequest",
     "CommitObservation",
+    "StageObservation",
     "PushUpdateObservation",
     "PushObservation",
     "GitPreflightAssessment",
@@ -39,11 +41,23 @@ def message_digest(message: str) -> str:
 class GitOperation(str, Enum):
     """The supported guarded git operations (Phase 3)."""
 
+    STAGE = "stage"
     COMMIT = "commit"
     PUSH = "push"
 
 
 # --- requests ---------------------------------------------------------------
+
+@dataclass(frozen=True, kw_only=True)
+class GitStageRequest:
+    """Stage exact current bytes for a bounded set of repository-relative files."""
+
+    paths: tuple[str, ...]
+
+    @property
+    def operation(self) -> GitOperation:
+        return GitOperation.STAGE
+
 
 @dataclass(frozen=True, kw_only=True)
 class GitCommitRequest:
@@ -82,10 +96,29 @@ class GitPushRequest:
         return GitOperation.PUSH
 
 
-GitActionRequest = GitCommitRequest | GitPushRequest
+GitActionRequest = GitStageRequest | GitCommitRequest | GitPushRequest
 
 
 # --- observations -----------------------------------------------------------
+
+@dataclass(frozen=True, kw_only=True)
+class StageObservation:
+    """Exact file and index state authorized for one staging mutation."""
+
+    branch: str
+    index_sha256: str
+    files: tuple[tuple[str, str, str], ...]  # path, content sha256, git mode
+    sensitive_files: tuple[str, ...]
+
+    def to_metadata(self) -> dict[str, Any]:
+        return {
+            "branch": self.branch,
+            "index_sha256": self.index_sha256,
+            "paths": [path for path, _digest, _mode in self.files],
+            "content_sha256": {path: digest for path, digest, _mode in self.files},
+            "sensitive_file_count": len(self.sensitive_files),
+        }
+
 
 @dataclass(frozen=True, kw_only=True)
 # pylint: disable=too-many-instance-attributes
@@ -107,6 +140,7 @@ class CommitObservation:
     large_commit: bool
     history_rewrite: bool            # amend
     unborn: bool
+    parent_oids: tuple[str, ...] = () # immutable parents of approved HEAD
     observer: TrustedObserverFindings | None = None  # trusted staged-diff findings
 
     def to_metadata(self) -> dict[str, Any]:
@@ -121,6 +155,7 @@ class CommitObservation:
             "sensitive_file_count": len(self.sensitive_files),
             "large_commit": self.large_commit,
             "history_rewrite": self.history_rewrite,
+            "parent_oids": list(self.parent_oids),
         }
         if self.observer is not None:
             metadata["observer"] = self.observer.to_audit_metadata()
@@ -203,6 +238,7 @@ class GitPreflightAssessment:
     request_fingerprint: str
     assessment_fingerprint: str
     warnings: tuple[str, ...] = ()
+    stage: StageObservation | None = None
     commit: CommitObservation | None = None
     push: PushObservation | None = None
 
@@ -215,6 +251,8 @@ class GitPreflightAssessment:
             "assessment_fingerprint": self.assessment_fingerprint,
             "warnings": list(self.warnings),
         }
+        if self.stage is not None:
+            base["stage"] = self.stage.to_metadata()
         if self.commit is not None:
             base["commit"] = self.commit.to_metadata()
         if self.push is not None:

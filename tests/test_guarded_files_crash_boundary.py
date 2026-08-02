@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.linkage_support import persist_action_and_decision
 from voscus.db.store import connect_db, initialize_db
 from voscus.guarded_files import CapabilityRegistry, GuardedFilesystemConfig
 from voscus.guarded_files import executor as executor_mod
@@ -35,12 +36,19 @@ def _prepare(tmp_path: Path, request: FilesystemActionRequest):
     inspector = GitInspector(not_a_repo_runner)
     conn = connect_db(":memory:")
     initialize_db(conn)
-    execu = FilesystemExecutor(config, registry)
+    execu = FilesystemExecutor(
+        config, registry, active_policy_digest=lambda: "d"
+    )
     assessment = preflight.assess(request, AGENT, config, git_inspector=inspector)
+    # Real rows, not "act"/"dec": the executor writes genuine audit linkage and
+    # audit_log has foreign keys to actions/decisions, so placeholders would
+    # make every audit write fail — and the executor's audit-failure recovery
+    # would then swallow the very events these tests assert on.
+    action_id, decision_id = persist_action_and_decision(conn)
     cap = registry.issue_engine(
         request_fingerprint=assessment.request_fingerprint,
         assessment_fingerprint=assessment.assessment_fingerprint,
-        action_id="act", decision_id="dec", decision="ESCALATE",
+        action_id=action_id, decision_id=decision_id, decision="ESCALATE",
         policy_version="v", policy_digest="d", approval_reference=None,
         ttl_seconds=300, warnings=(),
     )

@@ -120,7 +120,7 @@ def test_connector_mints_capability_exactly_once(tmp_path: Path):
     runtime, _db, _ex = make_runtime(conn)
     spy = _DelegatingConnector(fs_connector(tmp_path))
 
-    runtime.execute(spy, _read(), CONTEXT)
+    runtime.execute(spy, _read(), CONTEXT, operation_key="mint-once")
 
     assert spy.issue_engine_calls == 1
     assert spy.issue_approver_calls == 0
@@ -148,10 +148,12 @@ def test_op_failure_dominates_reporting_failure(tmp_path: Path):
     connector = _RaisingExecuteConnector(fs_connector(tmp_path))
 
     with pytest.raises(_RaisingExecuteConnector._OpError):
-        runtime.execute(connector, _read(), CONTEXT)
+        runtime.execute(connector, _read(), CONTEXT, operation_key="op-failure")
 
     # The original op error dominated; a reconciliation event was appended.
     assert "execution_reconciliation_attempted" in event_types(conn)
+    status = conn.execute("SELECT status FROM executions").fetchone()[0]
+    assert status == ExecutionStatus.UNKNOWN.value
     conn.commit()
     assert verify_audit_chain(conn).valid is True
 
@@ -164,12 +166,18 @@ def test_success_then_reporting_failure_is_reconcilable(tmp_path: Path):
     runtime = AgentRuntime(db, executions)
     connector = _DelegatingConnector(fs_connector(tmp_path))
 
-    result = runtime.execute(connector, _read(), CONTEXT)
+    result = runtime.execute(connector, _read(), CONTEXT,
+                             operation_key="report-failure")
 
     # The op ran; only its terminal report failed → surfaced as reconcilable.
     assert result.execution_status is ExecutionStatus.UNKNOWN
     assert connector.execute_calls == 1
     assert "execution_reconciliation_attempted" in event_types(conn)
+    status = conn.execute(
+        "SELECT status FROM executions WHERE execution_id = ?",
+        (result.execution_id,),
+    ).fetchone()[0]
+    assert status == ExecutionStatus.UNKNOWN.value
     conn.commit()
     assert verify_audit_chain(conn).valid is True
 
@@ -189,7 +197,7 @@ def test_persist_failure_runs_nothing(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(db, "persist_evaluation", boom)
     with pytest.raises(RuntimeError, match="persist failed"):
-        runtime.execute(connector, _read(), CONTEXT)
+        runtime.execute(connector, _read(), CONTEXT, operation_key="persist-failure")
 
     assert connector.execute_calls == 0
     assert "execution_recorded" not in event_types(conn)
@@ -204,7 +212,7 @@ def test_execution_service_failure_before_execute_runs_nothing(tmp_path: Path):
     connector = _DelegatingConnector(fs_connector(tmp_path))
 
     with pytest.raises(RuntimeError, match="authorize failed"):
-        runtime.execute(connector, _read(), CONTEXT)
+        runtime.execute(connector, _read(), CONTEXT, operation_key="authorize-failure")
 
     assert connector.execute_calls == 0  # never executed the op
 
@@ -229,7 +237,7 @@ def test_capability_is_single_use(tmp_path: Path):
             return cap
 
     spy = _Capturing(inner)
-    result = runtime.execute(spy, _read(), CONTEXT)
+    result = runtime.execute(spy, _read(), CONTEXT, operation_key="single-use")
     assert result.execution_status is ExecutionStatus.SUCCEEDED
 
     # The capability was consumed; replaying it against the executor is rejected.
@@ -248,14 +256,16 @@ def test_nested_operations_are_independent(tmp_path: Path):
     runtime, _db, executions = make_runtime(conn)
 
     # One shared context (only the actor is inherited); each op is fully governed.
-    r1 = runtime.execute(fs_connector(tmp_path), _read(), CONTEXT)
+    r1 = runtime.execute(fs_connector(tmp_path), _read(), CONTEXT,
+                         operation_key="nested-read")
     r2 = runtime.execute(sh_connector(tmp_path),
-                         ShellActionRequest(executable=PYEXE, arguments=("--version",)), CONTEXT)
+                         ShellActionRequest(executable=PYEXE, arguments=("--version",)), CONTEXT,
+                         operation_key="nested-shell")
     r3 = runtime.execute(
         fs_connector(tmp_path),
         FilesystemActionRequest(operation=FilesystemOperation.RENAME, path="s.txt",
                                 destination="d.txt"),
-        CONTEXT,
+        CONTEXT, operation_key="nested-rename",
     )
     results = [r1, r2, r3]
 
@@ -279,7 +289,8 @@ def test_single_op_persists_one_decision_and_one_execution(tmp_path: Path):
     (tmp_path / "a.txt").write_text("hello")
     conn = new_conn()
     runtime, _db, _ex = make_runtime(conn)
-    runtime.execute(fs_connector(tmp_path), _read(), CONTEXT)
+    runtime.execute(fs_connector(tmp_path), _read(), CONTEXT,
+                    operation_key="single-operation")
     assert conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 1
     assert conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 1
 
@@ -290,7 +301,10 @@ def test_many_operations_keep_independent_ids_and_valid_chain(tmp_path: Path):
     execution_ids = set()
     for i in range(5):
         (tmp_path / f"f{i}.txt").write_text("x")
-        result = runtime.execute(fs_connector(tmp_path), _read(f"f{i}.txt"), CONTEXT)
+        result = runtime.execute(
+            fs_connector(tmp_path), _read(f"f{i}.txt"), CONTEXT,
+            operation_key=f"many-{i}",
+        )
         execution_ids.add(result.execution_id)
     assert len(execution_ids) == 5
     conn.commit()
@@ -322,7 +336,8 @@ def test_terminal_outcome_maps_to_matching_transition(tmp_path: Path, status):
     runtime, _db, executions = make_runtime(conn)
     connector = _OutcomeOverrideConnector(fs_connector(tmp_path), status)
 
-    result = runtime.execute(connector, _read(), CONTEXT)
+    result = runtime.execute(connector, _read(), CONTEXT,
+                             operation_key=f"outcome-{status.value}")
 
     assert result.execution_status is status
     assert executions.get_execution(result.execution_id).status is status
@@ -334,7 +349,8 @@ def test_result_to_dict_is_json_safe(tmp_path: Path):
     (tmp_path / "a.txt").write_text("hello")
     conn = new_conn()
     runtime, _db, _ex = make_runtime(conn)
-    result = runtime.execute(fs_connector(tmp_path), _read(), CONTEXT)
+    result = runtime.execute(fs_connector(tmp_path), _read(), CONTEXT,
+                             operation_key="json-safe")
 
     payload = result.to_dict()
     assert payload["connector"] == "guarded_files"

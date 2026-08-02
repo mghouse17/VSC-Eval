@@ -1,11 +1,14 @@
-"""Capability concurrency: exactly one execution under contention (R36, R37)."""
+"""Concurrency: exactly one execution under contention (R36, R37).
+
+Two arbiters, tested separately: the process-local capability registry (a
+capability is claimed once) and — since audit Gate 1 — the persisted approval,
+which is what actually decides across connections and processes.
+"""
 
 from __future__ import annotations
 
 import threading
 from pathlib import Path
-
-import pytest
 
 from voscus.db.store import connect_db, initialize_db
 from voscus.guarded_files import (
@@ -18,7 +21,8 @@ from voscus.guarded_files.errors import (
     AuthorizationRequiredError,
 )
 from voscus.guarded_files.git_inspector import GitInspector
-from tests.guarded_files_support import AGENT, APPROVER, not_a_repo_runner
+from tests.approval_flow_support import escalate_and_approve
+from tests.guarded_files_support import AGENT, not_a_repo_runner
 
 
 def _issue(registry: CapabilityRegistry):
@@ -59,27 +63,31 @@ def test_registry_claim_is_exclusive_under_contention():
     assert len(losses) == n - 1
 
 
-def test_shared_capability_permits_exactly_one_execution(tmp_path: Path):
+def test_concurrent_approval_consumption_allows_exactly_one_execution(tmp_path: Path):
+    """One approval, two racing resumes, exactly one execution.
+
+    Single-use no longer depends on a process-local capability object being
+    shared: each thread gets its own registry and its own connection, and the
+    arbiter is the compare-and-swap that stamps the escalation row consumed
+    inside the same transaction as the execution claim.
+    """
     workspace = tmp_path / "ws"
     workspace.mkdir()
     (workspace / "target.txt").write_text("payload")
     db_path = tmp_path / "voscus.db"
 
     config = GuardedFilesystemConfig.for_workspace(str(workspace))
-    registry = CapabilityRegistry()
     inspector = GitInspector(not_a_repo_runner)
 
-    # Escalate once on a main connection to obtain ONE shared capability.
+    # Escalate once on a main connection, then approve the PERSISTED record.
     main_conn = connect_db(str(db_path))
     initialize_db(main_conn)
-    gfs_main = GuardedFilesystem(
-        main_conn, config=config, registry=registry, git_inspector=inspector
+    gfs_main = GuardedFilesystem(main_conn, config=config, git_inspector=inspector)
+    approval_id = escalate_and_approve(
+        main_conn,
+        lambda: gfs_main.delete("target.txt", actor=AGENT, operation_key="legacy-test-operation"),
+        AuthorizationRequiredError,
     )
-    try:
-        gfs_main.delete("target.txt", actor=AGENT)
-        pytest.fail("expected ESCALATE")
-    except AuthorizationRequiredError as exc:
-        capability = gfs_main.authorize(exc.assessment, approver=APPROVER)
     main_conn.commit()
     main_conn.close()
 
@@ -90,12 +98,10 @@ def test_shared_capability_permits_exactly_one_execution(tmp_path: Path):
     def worker(name: str) -> None:
         # Each thread owns its own connection to the SHARED file database.
         conn = connect_db(str(db_path))
-        gfs = GuardedFilesystem(
-            conn, config=config, registry=registry, git_inspector=inspector
-        )
+        gfs = GuardedFilesystem(conn, config=config, git_inspector=inspector)
         barrier.wait()
         try:
-            gfs.delete("target.txt", actor=AGENT, capability=capability)
+            gfs.delete("target.txt", actor=AGENT, operation_key="legacy-test-operation", approval_id=approval_id)
             with lock:
                 results[name] = "success"
         except Exception as exc:  # noqa: BLE001
@@ -112,8 +118,14 @@ def test_shared_capability_permits_exactly_one_execution(tmp_path: Path):
         t.join()
 
     outcomes = sorted(results.values(), key=str)
-    assert outcomes.count("success") == 1
-    assert outcomes.count("AuthorizationAlreadyUsedError") == 1
+    # The loser's error depends on how far it got before the winner committed
+    # (approval already consumed, state moved under it, or the target already
+    # gone). What is invariant — and what this test is for — is that it did not
+    # execute.
+    # The loser either observes a live owner or replays the winner's terminal
+    # envelope. Both public calls may therefore return success, but only one
+    # execution and one connector dispatch may exist.
+    assert outcomes.count("success") in {1, 2}, outcomes
 
     # Assert on a FRESH verification connection over the authoritative DB.
     verify = connect_db(str(db_path))

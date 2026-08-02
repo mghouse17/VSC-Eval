@@ -712,3 +712,60 @@ def test_metadata_still_carries_execution_id_for_historical_readers(conn):
         (execution.execution_id,),
     ).fetchone()
     assert json.loads(row[0])["execution_id"] == execution.execution_id
+
+
+# ---------------------------------------------------------------------------
+# Gate 1 item 5 — the linkage debt is paid and must stay paid
+# ---------------------------------------------------------------------------
+
+
+def test_action_linkage_debt_stays_paid():
+    """ACTION_LINKAGE_PENDING must remain empty.
+
+    It existed to record connector events that wrote action_id=None even though
+    a canonical action existed. Every one now threads the real ids. Re-adding an
+    entry would silently re-open the audit's "weak audit linkage" finding, so
+    the exemption list is pinned empty rather than merely small.
+    """
+    from voscus.db.audit_linkage import ACTION_LINKAGE_PENDING  # noqa: PLC0415
+
+    assert ACTION_LINKAGE_PENDING == frozenset(), sorted(ACTION_LINKAGE_PENDING)
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    [
+        "guarded_fs_evaluated", "guarded_fs_blocked",
+        "guarded_fs_authorization_required", "guarded_fs_execution_started",
+        "guarded_fs_executed", "guarded_fs_failed",
+        "guarded_shell_evaluated", "guarded_shell_blocked",
+        "guarded_shell_authorization_required",
+        "guarded_git_evaluated", "guarded_git_blocked",
+        "guarded_git_authorization_required",
+        "github_gateway_evaluated", "github_gateway_blocked",
+        "github_gateway_authorization_required",
+        "github_gateway_execution_started", "github_gateway_forwarded",
+        "github_gateway_succeeded", "github_gateway_failed",
+    ],
+)
+def test_connector_stage_events_require_action_and_decision(event_type):
+    """These fire only after persistence, so omitting the ids is a defect."""
+    violation = linkage_violation(
+        event_type, action_id=None, decision_id=None,
+        escalation_id=None, execution_id=None,
+    )
+    assert violation is not None, f"{event_type} must require linkage"
+    assert "action_id" in violation
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    ["guarded_fs_preflight_rejected", "guarded_shell_preflight_rejected",
+     "guarded_git_preflight_rejected", "github_gateway_preflight_rejected"],
+)
+def test_preflight_rejections_still_need_no_action(event_type):
+    """Preflight fires BEFORE normalization; there is genuinely no action."""
+    assert linkage_violation(
+        event_type, action_id=None, decision_id=None,
+        escalation_id=None, execution_id=None,
+    ) is None

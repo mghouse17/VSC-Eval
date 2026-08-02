@@ -39,7 +39,11 @@ data
 # Not needed inside the image (CI runs tests on the host before building)
 tests
 docs
-scripts
+
+# The small production router configuration is required by the containment
+# overlay even though other deployment documentation stays excluded.
+!containment/
+!containment/nginx.conf
 *.log
 
 # NOTE: src/ (including src/voscus/db/migrations/*.sql), policies/,

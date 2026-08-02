@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+from uuid import uuid4
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -84,7 +85,8 @@ def _run_agent(db_path: str, fs_config, request, holder: dict) -> threading.Thre
                 executor_id="approval-demo", approval_timeout=20, approval_poll_interval=0.2,
             )
             holder["result"] = runtime.execute(FilesystemRuntimeConnector(fs_config),
-                                                request, CONTEXT)
+                                                request, CONTEXT,
+                                                operation_key=f"approval-demo-{uuid4()}")
         except Exception as exc:  # pylint: disable=broad-except
             holder["error"] = exc
         finally:
@@ -154,8 +156,11 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
         transcript.append(json.dumps(_print_detail(client, approval_id)))
 
         print("   operator APPROVES (POST /approvals/{id}/approve)")
+        # No `reviewer` field: the reviewer IS the authenticated principal
+        # behind _HEADERS. A name the caller could type is not provenance, and
+        # the route rejects it (audit Gate 1 item 2).
         resp = client.post(f"/approvals/{approval_id}/approve",
-                           json={"reviewer": "ops-alice", "reason": "reviewed, safe to delete"},
+                           json={"reason": "reviewed, safe to delete"},
                            headers=_HEADERS)
         transcript.append(resp.get_data(as_text=True))
         print(f"   approve -> HTTP {resp.status_code}, status={resp.get_json()['status']}")
@@ -173,7 +178,7 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
         print(f"   approval appeared: {approval_id2}")
         print("   operator REJECTS (POST /approvals/{id}/reject)")
         resp = client.post(f"/approvals/{approval_id2}/reject",
-                           json={"reviewer": "ops-alice", "reason": "not approved"},
+                           json={"reason": "not approved"},
                            headers=_HEADERS)
         transcript.append(resp.get_data(as_text=True))
         print(f"   reject -> HTTP {resp.status_code}, status={resp.get_json()['status']}")

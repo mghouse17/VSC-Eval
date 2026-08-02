@@ -175,10 +175,15 @@ class OperationBlockedError(GuardedFilesystemError):
 
 
 class AuthorizationRequiredError(GuardedFilesystemError):
-    """The decision is ESCALATE; an approver-issued capability is required.
+    """The decision is ESCALATE; a persisted approval must be resolved first.
 
-    Carries the pending preflight assessment so a trusted approver can mint a
-    capability via ``GuardedFilesystem.authorize(...)``.
+    ``approval_id`` is the escalation an operator resolves through the
+    authenticated approvals API. The caller then re-invokes the SAME operation
+    with ``approval_id=`` — that record, not this exception and not any
+    caller-supplied identity, is what authorizes the execution.
+
+    ``assessment`` is the pending preflight assessment, kept for diagnostics and
+    correlation. It confers no authority: nothing can be minted from it.
     """
 
     code = "authorization_required"
@@ -190,8 +195,10 @@ class AuthorizationRequiredError(GuardedFilesystemError):
         *,
         detail: str | None = None,
         assessment: object | None = None,
+        approval_id: str | None = None,
     ) -> None:
         self.assessment = assessment
+        self.approval_id = approval_id
         super().__init__(public_message, detail=detail)
 
 

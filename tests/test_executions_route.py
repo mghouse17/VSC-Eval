@@ -65,6 +65,20 @@ def _patch(client, execution_id, transition, *, headers=None, **fields):
     )
 
 
+def _claim(client, execution_id, *, owner="worker-a"):
+    response = client.post(
+        f"/executions/{execution_id}/lease", json={"lease_owner": owner}, headers=HEADERS,
+    )
+    assert response.status_code == 200
+    body = response.get_json()
+    return {"lease_owner": body["lease_owner"], "fencing_token": body["fencing_token"]}
+
+
+def _start(client, execution_id):
+    lease = _claim(client, execution_id)
+    return _patch(client, execution_id, "start", lease=lease), lease
+
+
 # ---------------------------------------------------------------------------
 # Create
 # ---------------------------------------------------------------------------
@@ -277,16 +291,92 @@ def test_full_lifecycle_authorize_start_complete():
     a = _patch(client, eid, "authorize")
     assert a.status_code == 200 and a.get_json()["status"] == "authorized"
 
-    s = _patch(client, eid, "start")
+    s, lease = _start(client, eid)
     assert s.status_code == 200 and s.get_json()["status"] == "executing"
 
+    reclaim = client.post(
+        f"/executions/{eid}/lease", json={"lease_owner": lease["lease_owner"]},
+        headers=HEADERS,
+    )
+    assert reclaim.status_code == 409
+    assert reclaim.get_json()["error"]["code"] == "execution_outcome_unknown"
+
     c = _patch(client, eid, "complete", succeeded=True, result_summary="done",
-               result_reference="commit:abc")
+               result_reference="commit:abc", lease=lease)
     assert c.status_code == 200
     body = c.get_json()
     assert body["status"] == "succeeded"
     assert body["result_summary"] == "done"
     assert body["result_reference"] == "commit:abc"
+
+
+def test_claim_and_heartbeat_return_server_owned_lease_state():
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id = _seed(app)
+    eid = _new_execution(client, action_id, decision_id)
+    _patch(client, eid, "authorize")
+
+    claim = client.post(
+        f"/executions/{eid}/lease", json={"lease_owner": "remote-worker"}, headers=HEADERS,
+    )
+    assert claim.status_code == 200
+    body = claim.get_json()
+    assert body["execution_id"] == eid
+    assert body["lease_owner"] == "remote-worker"
+    assert body["fencing_token"] == 1
+    assert body["lease_expires_at"] and body["execution_deadline_at"]
+
+    heartbeat = client.post(
+        f"/executions/{eid}/lease/heartbeat",
+        json={"lease": {
+            "lease_owner": body["lease_owner"], "fencing_token": body["fencing_token"],
+        }},
+        headers=HEADERS,
+    )
+    assert heartbeat.status_code == 200
+    assert heartbeat.get_json()["fencing_token"] == body["fencing_token"]
+
+
+def test_live_claim_excludes_other_remote_worker_and_stale_token_cannot_start():
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id = _seed(app)
+    eid = _new_execution(client, action_id, decision_id)
+    _patch(client, eid, "authorize")
+    lease = _claim(client, eid, owner="worker-a")
+
+    busy = client.post(
+        f"/executions/{eid}/lease", json={"lease_owner": "worker-b"}, headers=HEADERS,
+    )
+    assert busy.status_code == 409
+    assert busy.get_json()["error"]["code"] == "execution_lease_busy"
+
+    stale = _patch(
+        client, eid, "start",
+        lease={"lease_owner": lease["lease_owner"], "fencing_token": lease["fencing_token"] + 1},
+    )
+    assert stale.status_code == 409
+    assert stale.get_json()["error"]["code"] == "execution_lease_fenced"
+    assert app.config["VOSCUS_EXECUTION_SERVICE"].get_execution(eid).status.value == "authorized"
+
+
+def test_execution_lease_routes_enforce_action_owner():
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id = _seed(app, agent_id="other-agent")
+    svc = app.config["VOSCUS_EXECUTION_SERVICE"]
+    execution = svc.create_execution(
+        action_id=action_id, decision_id=decision_id,
+        executor_type="remote", executor_id="worker", request_id="seed-exec",
+    )
+    svc.authorize_execution(execution.execution_id)
+    response = client.post(
+        f"/executions/{execution.execution_id}/lease",
+        json={"lease_owner": "attacker"}, headers=HEADERS,
+    )
+    assert response.status_code == 403
+    assert response.get_json()["error"]["code"] == "agent_id_mismatch"
 
 
 def test_fail_requires_failure_code():
@@ -295,8 +385,8 @@ def test_fail_requires_failure_code():
     action_id, decision_id = _seed(app)
     eid = _new_execution(client, action_id, decision_id)
     _patch(client, eid, "authorize")
-    _patch(client, eid, "start")
-    resp = _patch(client, eid, "fail", succeeded=False)  # no failure_code
+    _started, lease = _start(client, eid)
+    resp = _patch(client, eid, "fail", succeeded=False, lease=lease)  # no failure_code
     assert resp.status_code == 400
     assert resp.get_json()["error"]["code"] == "invalid_request"
 
@@ -307,9 +397,9 @@ def test_fail_transition_records_failure():
     action_id, decision_id = _seed(app)
     eid = _new_execution(client, action_id, decision_id)
     _patch(client, eid, "authorize")
-    _patch(client, eid, "start")
+    _started, lease = _start(client, eid)
     resp = _patch(client, eid, "fail", succeeded=False, failure_code="tool_error",
-                  failure_summary="boom")
+                  failure_summary="boom", lease=lease)
     assert resp.status_code == 200
     body = resp.get_json()
     assert body["status"] == "failed"
@@ -322,8 +412,8 @@ def test_complete_with_contradictory_succeeded_rejected():
     action_id, decision_id = _seed(app)
     eid = _new_execution(client, action_id, decision_id)
     _patch(client, eid, "authorize")
-    _patch(client, eid, "start")
-    resp = _patch(client, eid, "complete", succeeded=False)
+    _started, lease = _start(client, eid)
+    resp = _patch(client, eid, "complete", succeeded=False, lease=lease)
     assert resp.status_code == 400
     assert resp.get_json()["error"]["code"] == "invalid_request"
 
@@ -334,8 +424,8 @@ def test_fail_with_contradictory_succeeded_rejected():
     action_id, decision_id = _seed(app)
     eid = _new_execution(client, action_id, decision_id)
     _patch(client, eid, "authorize")
-    _patch(client, eid, "start")
-    resp = _patch(client, eid, "fail", succeeded=True, failure_code="x")
+    _started, lease = _start(client, eid)
+    resp = _patch(client, eid, "fail", succeeded=True, failure_code="x", lease=lease)
     assert resp.status_code == 400
     assert resp.get_json()["error"]["code"] == "invalid_request"
 
@@ -346,8 +436,10 @@ def test_transition_metadata_field_rejected():
     action_id, decision_id = _seed(app)
     eid = _new_execution(client, action_id, decision_id)
     _patch(client, eid, "authorize")
-    _patch(client, eid, "start")
-    resp = _patch(client, eid, "complete", succeeded=True, metadata={"k": "v"})
+    _started, lease = _start(client, eid)
+    resp = _patch(
+        client, eid, "complete", succeeded=True, metadata={"k": "v"}, lease=lease,
+    )
     assert resp.status_code == 400
     assert resp.get_json()["error"]["code"] == "invalid_request"
 
@@ -358,8 +450,10 @@ def test_mark_timed_out_rejects_result_fields():
     action_id, decision_id = _seed(app)
     eid = _new_execution(client, action_id, decision_id)
     _patch(client, eid, "authorize")
-    _patch(client, eid, "start")
-    resp = _patch(client, eid, "mark_timed_out", observed_effects={"reason": "x"})
+    _started, lease = _start(client, eid)
+    resp = _patch(
+        client, eid, "mark_timed_out", observed_effects={"reason": "x"}, lease=lease,
+    )
     assert resp.status_code == 400
     assert resp.get_json()["error"]["code"] == "invalid_request"
 
@@ -393,23 +487,64 @@ def test_invalid_source_state_returns_invalid_execution_transition():
     client = app.test_client()
     action_id, decision_id = _seed(app)
     eid = _new_execution(client, action_id, decision_id)
-    # start from PENDING (must be AUTHORIZED) -> invalid transition
+    # Dispatch-capable transitions fail closed before reaching the state matrix.
     resp = _patch(client, eid, "start")
-    assert resp.status_code == 409
-    assert resp.get_json()["error"]["code"] == "invalid_execution_transition"
+    assert resp.status_code == 400
+    assert resp.get_json()["error"]["code"] == "execution_lease_required"
 
 
-def test_repeated_terminal_transition_conflicts():
+def test_repeated_terminal_transition_is_fenced_after_owner_is_cleared():
     app = _app()
     client = app.test_client()
     action_id, decision_id = _seed(app)
     eid = _new_execution(client, action_id, decision_id)
     _patch(client, eid, "authorize")
-    _patch(client, eid, "start")
-    _patch(client, eid, "complete", succeeded=True)
-    again = _patch(client, eid, "complete", succeeded=True)
+    _started, lease = _start(client, eid)
+    _patch(client, eid, "complete", succeeded=True, lease=lease)
+    again = _patch(client, eid, "complete", succeeded=True, lease=lease)
     assert again.status_code == 409
-    assert again.get_json()["error"]["code"] == "invalid_execution_transition"
+    assert again.get_json()["error"]["code"] == "execution_lease_fenced"
+
+
+def test_retry_route_creates_new_attempt_and_requires_idempotency_key():
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id = _seed(app)
+    eid = _new_execution(client, action_id, decision_id)
+    _patch(client, eid, "fail", succeeded=False, failure_code="confirmed_failure")
+
+    missing_key = client.post(f"/executions/{eid}/retry", json={}, headers=HEADERS)
+    assert missing_key.status_code == 400
+    assert missing_key.get_json()["error"]["code"] == "idempotency_key_required"
+
+    response = client.post(
+        f"/executions/{eid}/retry", json={},
+        headers={**HEADERS, "Idempotency-Key": "retry-operation-1"},
+    )
+    assert response.status_code == 201
+    body = response.get_json()
+    assert body["status"] == "pending"
+    assert body["retry_of_execution_id"] == eid
+    assert body["attempt_number"] == 2
+    assert body["action_id"] == action_id
+
+
+def test_retry_route_enforces_action_owner():
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id = _seed(app, agent_id="other-agent")
+    svc = app.config["VOSCUS_EXECUTION_SERVICE"]
+    previous = svc.create_execution(
+        action_id=action_id, decision_id=decision_id,
+        executor_type="claude_code", executor_id="tool-1", request_id="seed-exec",
+    )
+    svc.fail_execution(previous.execution_id, failure_code="confirmed")
+    response = client.post(
+        f"/executions/{previous.execution_id}/retry", json={},
+        headers={**HEADERS, "Idempotency-Key": "retry-cross-owner"},
+    )
+    assert response.status_code == 403
+    assert response.get_json()["error"]["code"] == "agent_id_mismatch"
 
 
 def test_authorize_escalate_without_approval_returns_approval_required():

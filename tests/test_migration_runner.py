@@ -11,6 +11,7 @@ processes could both see the same migration as pending.
 from __future__ import annotations
 
 import sqlite3
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -216,6 +217,44 @@ def test_shipped_migrations_declare_expected_modes():
                 MigrationMode.ATOMIC,
                 MigrationMode.ATOMIC_REBUILD,
             ), f"{path.name} must be atomic (audit P1-22)"
+
+
+def test_migration_022_preserves_gateway_rows_and_adds_unknown_evidence(tmp_path):
+    shipped = Path("src/voscus/db/migrations")
+    through_021 = tmp_path / "through-021"
+    only_022 = tmp_path / "only-022"
+    through_021.mkdir()
+    only_022.mkdir()
+    for path in sorted(shipped.glob("*.sql")):
+        if path.name <= "021_github_gateway_leases.sql":
+            shutil.copy2(path, through_021 / path.name)
+    shutil.copy2(
+        shipped / "022_github_gateway_unknown.sql",
+        only_022 / "022_github_gateway_unknown.sql",
+    )
+    conn = connect_db(str(tmp_path / "gateway-upgrade.db"))
+    apply_migrations(conn, through_021)
+    with conn:
+        conn.execute(
+            "INSERT INTO github_gateway_requests "
+            "(idempotency_key, request_fingerprint, status, operation, repository, "
+            "lease_owner, fencing_token) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("key", "fp", "executing", "delete_branch", "o/r", "worker", 7),
+        )
+
+    assert apply_migrations(conn, only_022) == ["022_github_gateway_unknown"]
+    row = conn.execute(
+        "SELECT status, lease_owner, fencing_token, external_correlation_id, "
+        "external_state_evidence_json FROM github_gateway_requests"
+    ).fetchone()
+    assert tuple(row) == ("executing", "worker", 7, None, None)
+    with conn:
+        conn.execute(
+            "UPDATE github_gateway_requests SET status = 'unknown', "
+            "external_state_evidence_json = '{\"branch\":\"feature\"}' "
+            "WHERE idempotency_key = 'key'"
+        )
+    conn.close()
 
 
 # ---------------------------------------------------------------------------

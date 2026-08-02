@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from voscus.agent_runtime import ExecutionRejectedError
@@ -195,13 +197,23 @@ def test_content_too_large_rejected():
 
 def test_workflow_known_warns_forwards():
     transport = (FakeTransport()
-                 .route("GET", "/workflows/ci.yml", 200, {"name": "CI", "state": "active"})
-                 .route("POST", "/workflows/ci.yml/dispatches", 204, None))
+                 .route("GET", "/actions/workflows/ci.yml", 200, {"name": "CI", "state": "active"})
+                 .route("POST", "/workflows/ci.yml/dispatches", 200,
+                        {"workflow_run_id": 88,
+                         "run_url": "https://api.github.com/repos/o/r/actions/runs/88"}))
     result = _run(TriggerWorkflow(owner=_O, repository=_R, workflow_id="ci.yml", ref="dev",
                                   inputs={"suite": "unit"}), transport)
     assert result.decision == "WARN"
     assert result.forwarded is True
     assert result.github_result.dispatched is True
+    assert result.github_result.workflow_run_id == 88
+    dispatch = next(
+        request for request in transport.requests if request.method == "POST"
+    )
+    body = json.loads(dispatch.body)
+    assert body["inputs"]["suite"] == "unit"
+    correlation = body["inputs"]["voscus_correlation_id"]
+    assert correlation.startswith("vc_") and len(correlation) == 67
 
 
 def test_workflow_not_allowlisted_rejected():
@@ -212,7 +224,7 @@ def test_workflow_not_allowlisted_rejected():
 
 
 def test_workflow_production_escalates():
-    transport = FakeTransport().route("GET", "/workflows/deploy.yml", 200,
+    transport = FakeTransport().route("GET", "/actions/workflows/deploy.yml", 200,
                                       {"name": "Deploy to production", "state": "active"})
     with pytest.raises(ExecutionRejectedError):
         _run(TriggerWorkflow(owner=_O, repository=_R, workflow_id="deploy.yml", ref="main",
@@ -221,7 +233,7 @@ def test_workflow_production_escalates():
 
 def test_workflow_unknown_input_surfaces_github_422():
     transport = (FakeTransport()
-                 .route("GET", "/workflows/ci.yml", 200, {"name": "CI", "state": "active"})
+                 .route("GET", "/actions/workflows/ci.yml", 200, {"name": "CI", "state": "active"})
                  .route("POST", "/workflows/ci.yml/dispatches", 422,
                         {"message": "Unexpected inputs provided"}))
     with pytest.raises(GitHubValidationError) as excinfo:

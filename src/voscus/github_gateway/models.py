@@ -8,6 +8,8 @@ operation-specific normalized result, with nullable execution/capability fields 
 non-forwarded (BLOCK) outcomes (R3).
 """
 
+# pylint: disable=mixed-line-endings
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -17,6 +19,8 @@ from typing import Any, Mapping
 from voscus.domain_model.enums import ExecutionStatus
 
 __all__ = [
+    "WORKFLOW_CORRELATION_INPUT",
+    "WORKFLOW_RUN_NAME_PREFIX",
     "GitHubOperation",
     "CreatePullRequest",
     "UpdatePullRequest",
@@ -28,6 +32,9 @@ __all__ = [
     "GitHubRequest",
     "GitHubGatewayResult",
 ]
+
+WORKFLOW_CORRELATION_INPUT = "voscus_correlation_id"
+WORKFLOW_RUN_NAME_PREFIX = "voscus:"
 
 
 class GitHubOperation(str, Enum):
@@ -43,6 +50,7 @@ class GitHubOperation(str, Enum):
 
 
 @dataclass(frozen=True, kw_only=True)
+# pylint: disable=too-many-instance-attributes
 class CreatePullRequest:
     """Create a pull request."""
     owner: str
@@ -50,6 +58,7 @@ class CreatePullRequest:
     title: str
     head: str
     base: str
+    expected_head_sha: str | None = None
     body: str | None = None
     draft: bool = False
     operation = GitHubOperation.CREATE_PULL_REQUEST

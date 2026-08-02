@@ -11,8 +11,11 @@ the facade/runtime audit these as ``guarded_git_preflight_rejected``.
 from __future__ import annotations
 
 import os
+import hashlib
+from pathlib import Path
 
 from voscus.capabilities import ActorIdentity
+from voscus.guarded_files.sensitivity import classify
 from voscus.guarded_git.config import GuardedGitConfig, canonicalize_ref
 from voscus.guarded_git.errors import (
     CorruptRepositoryError,
@@ -23,11 +26,14 @@ from voscus.guarded_git.errors import (
     PreflightStaleError,
     RemoteNotConfiguredError,
     RepositoryEscapeError,
+    UnsafeGitConfigurationError,
     UnsupportedGitOperationError,
 )
 from voscus.guarded_git.fingerprint import (
     commit_assessment_fingerprint,
     commit_request_fingerprint,
+    stage_assessment_fingerprint,
+    stage_request_fingerprint,
     push_assessment_fingerprint,
     push_request_fingerprint,
 )
@@ -37,6 +43,8 @@ from voscus.guarded_git.models import (
     GitOperation,
     GitPreflightAssessment,
     GitPushRequest,
+    GitStageRequest,
+    StageObservation,
 )
 from voscus.guarded_git.observations import observe_commit, observe_push
 from voscus.guarded_git.repository import GitRepositoryInspector
@@ -47,6 +55,7 @@ _ACTION_TYPE = "code_write"
 _EXECUTION_SCOPE = "repository"
 _HEADS_PREFIX = "refs/heads/"
 _MAX_MESSAGE_BYTES = 65_536
+_MAX_STAGE_PATHS = 50
 
 
 def assess(
@@ -58,8 +67,15 @@ def assess(
 ) -> GitPreflightAssessment:
     """Run structural checks and return the consolidated preflight assessment."""
     repo_root = _require_repository(config, inspector)
+    unsafe_config, config_unknown = inspector.unsafe_transport_configuration(repo_root)
+    if config_unknown:
+        raise CorruptRepositoryError(detail="Git configuration is unverifiable")
+    if unsafe_config:
+        raise UnsafeGitConfigurationError()
     branch = _require_branch(inspector, repo_root)
 
+    if isinstance(request, GitStageRequest):
+        return _assess_stage(request, actor, config, repo_root, branch)
     if isinstance(request, GitCommitRequest):
         return _assess_commit(request, actor, config, inspector, repo_root, branch)
     if isinstance(request, GitPushRequest):
@@ -212,3 +228,52 @@ def _push_warnings(observation) -> tuple[str, ...]:
     if observation.large_push:
         warnings.append("The push contains a large number of commits.")
     return tuple(warnings)
+def _assess_stage(  # pylint: disable=too-many-locals
+    request: GitStageRequest, actor: ActorIdentity, config: GuardedGitConfig,
+    repo_root: str, branch: str,
+) -> GitPreflightAssessment:
+    if not request.paths or len(request.paths) > _MAX_STAGE_PATHS:
+        raise InvalidGitArgumentError(detail="stage requires between 1 and 50 paths")
+    root = Path(repo_root).resolve()
+    if not (root / ".git").is_dir():
+        raise UnsupportedGitOperationError(
+            detail="stage requires a normal repository metadata directory"
+        )
+    observed: list[tuple[str, str, str]] = []
+    for raw in request.paths:
+        if not raw or raw.startswith("-") or "\x00" in raw or "\\" in raw:
+            raise InvalidGitArgumentError(detail="stage path is invalid")
+        relative = Path(raw)
+        if relative.is_absolute() or ".." in relative.parts or raw in {".git", ".voscus"}:
+            raise InvalidGitArgumentError(detail="stage path escapes or targets protected state")
+        target = (root / relative).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError as exc:
+            raise RepositoryEscapeError() from exc
+        if not target.is_file() or target.is_symlink():
+            raise InvalidGitArgumentError(detail="stage supports existing regular files only")
+        content = target.read_bytes()
+        mode = "100755" if os.access(target, os.X_OK) else "100644"
+        normalized = relative.as_posix()
+        observed.append((normalized, hashlib.sha256(content).hexdigest(), mode))
+    if len({path for path, _digest, _mode in observed}) != len(observed):
+        raise InvalidGitArgumentError(detail="stage paths must be unique")
+    index_path = root / ".git" / "index"
+    index_bytes = index_path.read_bytes() if index_path.exists() else b""
+    sensitive = tuple(
+        path for path, _digest, _mode in observed
+        if classify(path, config.files_config).sensitive
+    )
+    observation = StageObservation(
+        branch=branch, index_sha256=hashlib.sha256(index_bytes).hexdigest(),
+        files=tuple(observed), sensitive_files=sensitive,
+    )
+    return GitPreflightAssessment(
+        operation=GitOperation.STAGE, actor_id=actor.actor_id,
+        action_type=_ACTION_TYPE, execution_scope=_EXECUTION_SCOPE,
+        repository_root=repo_root, request=request,
+        request_fingerprint=stage_request_fingerprint(request),
+        assessment_fingerprint=stage_assessment_fingerprint(observation),
+        warnings=("Staging modifies the repository index.",), stage=observation,
+    )

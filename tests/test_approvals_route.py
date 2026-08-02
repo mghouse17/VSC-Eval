@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from voscus.app import create_app
 from voscus.agent_runtime import (
     AgentRuntime,
     ExecutionRejectedError,
@@ -223,6 +224,68 @@ def test_resolve_rejects_unknown_body_fields(tmp_path: Path):
     assert resp.status_code == 400
 
 
+def test_resolve_rejects_a_caller_supplied_reviewer(tmp_path: Path):
+    """A reviewer the caller can choose is not provenance (audit Gate 1 item 2).
+
+    The route used to accept ``reviewer`` from the body and fall back to the
+    principal only when it was absent — so the recorded reviewer was whatever
+    the caller typed. The field is now an unsupported one and the approval is
+    left pending.
+    """
+    app = make_app()
+    eid = seed(app.config["VOSCUS_DB_SERVICE"], tmp_path)
+    resp = app.test_client().post(
+        f"/approvals/{eid}/approve",
+        json={"reason": "ok", "reviewer": "someone-else"},
+        headers=headers(),
+    )
+    assert resp.status_code == 400
+    assert resp.get_json()["error"]["code"] == "invalid_request"
+    detail = app.test_client().get(f"/approvals/{eid}", headers=headers()).get_json()
+    assert detail["status"] == "pending"
+
+
+def test_resolution_records_the_authenticated_principal(tmp_path: Path):
+    """The reviewer IS the authenticated principal, unconditionally.
+
+    ``identity_source`` is the column authorization actually checks: only
+    ``api_authenticated`` may later authorize an execution.
+    """
+    app = make_app()
+    eid = seed(app.config["VOSCUS_DB_SERVICE"], tmp_path)
+    resp = app.test_client().post(
+        f"/approvals/{eid}/approve", json={"reason": "checked"}, headers=headers()
+    )
+    assert resp.status_code == 200
+
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+    row = conn.execute(
+        "SELECT reviewer, identity_source FROM escalations WHERE escalation_id = ?",
+        (eid,),
+    ).fetchone()
+    assert row["identity_source"] == "api_authenticated"
+    assert row["reviewer"] == "operator-alice"
+
+
+def test_legacy_shared_admin_is_explicitly_not_individual_provenance(tmp_path: Path):
+    from tests.approvals_support import make_config  # noqa: PLC0415
+
+    config = make_config()
+    config.VOSCUS_OPERATOR_KEYS = {}
+    app = create_app(config)
+    eid = seed(app.config["VOSCUS_DB_SERVICE"], tmp_path)
+    response = app.test_client().post(
+        f"/approvals/{eid}/approve", json={"reason": "legacy"}, headers=headers(),
+    )
+    assert response.status_code == 200
+    row = app.config["VOSCUS_DB_SERVICE"].connection.execute(
+        "SELECT reviewer, identity_source FROM escalations WHERE escalation_id = ?",
+        (eid,),
+    ).fetchone()
+    assert row["reviewer"] == "shared:legacy-admin"
+    assert row["identity_source"] == "api_shared_credential"
+
+
 # ---------------------------------------------------------------------------
 # Security
 # ---------------------------------------------------------------------------
@@ -267,7 +330,8 @@ def _run_agent(db_path: str, fs_config, request, holder: dict) -> threading.Thre
                 approval_timeout=15, approval_poll_interval=0.1,
             )
             holder["result"] = runtime.execute(
-                FilesystemRuntimeConnector(fs_config), request, RuntimeContext(actor=ACTOR)
+                FilesystemRuntimeConnector(fs_config), request,
+                RuntimeContext(actor=ACTOR), operation_key="approval-route-operation",
             )
         except Exception as exc:  # pylint: disable=broad-except
             holder["error"] = exc

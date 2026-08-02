@@ -2,7 +2,7 @@
 
 import pytest
 
-from voscus.config import Config, _int_from_env, _parse_agent_keys
+from voscus.config import Config, _int_from_env, _parse_agent_keys, _secret_from_env
 
 
 def test_parse_agent_keys_accepts_comma_separated_pairs():
@@ -18,6 +18,16 @@ def test_parse_agent_keys_accepts_empty_string():
 
 def test_parse_agent_keys_last_duplicate_api_key_wins():
     assert _parse_agent_keys("agent-a=shared,agent-b=shared") == {"shared": "agent-b"}
+
+
+def test_parse_agent_keys_accepts_sha256_verifier():
+    verifier = "sha256:" + "a" * 64
+    assert _parse_agent_keys(f"agent-a={verifier}") == {verifier: "agent-a"}
+
+
+def test_parse_agent_keys_rejects_malformed_sha256_verifier():
+    with pytest.raises(ValueError, match="SHA-256"):
+        _parse_agent_keys("agent-a=sha256:not-a-digest")
 
 
 @pytest.mark.parametrize(
@@ -53,6 +63,30 @@ def test_default_worker_count_is_one():
 def test_worker_count_env_parses_int(monkeypatch):
     monkeypatch.setenv("VOSCUS_WORKERS", "3")
     assert _int_from_env("VOSCUS_WORKERS", 1) == 3
+
+
+def test_secret_from_env_reads_bounded_absolute_file(monkeypatch, tmp_path):
+    secret = tmp_path / "agent-key"
+    secret.write_text("contained-secret\n", encoding="utf-8")
+    monkeypatch.delenv("VOSCUS_TEST_SECRET", raising=False)
+    monkeypatch.setenv("VOSCUS_TEST_SECRET_FILE", str(secret.resolve()))
+    assert _secret_from_env("VOSCUS_TEST_SECRET") == "contained-secret"
+
+
+def test_secret_from_env_rejects_ambiguous_direct_and_file(monkeypatch, tmp_path):
+    secret = tmp_path / "agent-key"
+    secret.write_text("file-secret", encoding="utf-8")
+    monkeypatch.setenv("VOSCUS_TEST_SECRET", "direct-secret")
+    monkeypatch.setenv("VOSCUS_TEST_SECRET_FILE", str(secret.resolve()))
+    with pytest.raises(ValueError, match="only one"):
+        _secret_from_env("VOSCUS_TEST_SECRET")
+
+
+def test_secret_from_env_rejects_relative_path(monkeypatch):
+    monkeypatch.delenv("VOSCUS_TEST_SECRET", raising=False)
+    monkeypatch.setenv("VOSCUS_TEST_SECRET_FILE", "relative.secret")
+    with pytest.raises(ValueError, match="absolute"):
+        _secret_from_env("VOSCUS_TEST_SECRET")
 
 
 # ---------------------------------------------------------------------------

@@ -40,6 +40,8 @@ Boundary D — deterministic failure vs transient infrastructure failure
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import sqlite3
 from dataclasses import dataclass
@@ -65,6 +67,9 @@ __all__ = [
     "ReservedScopeError",
     "normalize_project_scope",
     "lookup_project_scope",
+    "recovery_reference",
+    "list_recovery_candidates",
+    "find_recovery_candidate",
     "validate_not_reserved",
     "safe_outcome_envelope",
     "claim",
@@ -862,3 +867,58 @@ def sweep_expired_leases(
         (moment, int(limit)),
     ).fetchall()
     return [_row(record) for record in records]
+
+
+def recovery_reference(row: LedgerRow) -> str:
+    """Return an opaque stable reference without exposing the caller's key."""
+    identity = "\0".join((
+        row.principal_id, row.project_id, row.operation, row.idempotency_key,
+    ))
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def list_recovery_candidates(  # pylint: disable=too-many-arguments
+    conn: sqlite3.Connection, *, principal_id: str, project_id: str | None,
+    status: str = "all", now: datetime | None = None, limit: int = 100,
+) -> list[LedgerRow]:
+    """List UNKNOWN or ownerless active rows in one principal/project scope."""
+    if status not in {"all", "unknown", "stuck"}:
+        raise ValueError("status must be all, unknown, or stuck")
+    scope = lookup_project_scope(project_id)
+    moment = _format_ts(now or datetime.now(timezone.utc))
+    unknown = "status = 'unknown'"
+    stuck = (
+        "(status IN ('claimed','evaluated','awaiting_approval','approved',"
+        "'approved_awaiting_resume','execution_claimed','executing') "
+        "AND (lease_expires_at IS NULL OR lease_expires_at <= ?))"
+    )
+    predicate = {"all": f"({unknown} OR {stuck})", "unknown": unknown,
+                 "stuck": stuck}[status]
+    params: list[Any] = [principal_id, scope]
+    if status in {"all", "stuck"}:
+        params.append(moment)
+    params.append(max(1, min(int(limit), 1000)))
+    records = conn.execute(
+        f"SELECT {_COLUMNS} FROM operation_ledger "
+        f"WHERE principal_id = ? AND project_id = ? AND {predicate} "
+        "ORDER BY updated_at ASC LIMIT ?",
+        params,
+    ).fetchall()
+    return [_row(record) for record in records]
+
+
+def find_recovery_candidate(
+    conn: sqlite3.Connection, *, principal_id: str, project_id: str | None,
+    reference: str, now: datetime | None = None,
+) -> LedgerRow | None:
+    """Resolve an opaque reference only inside the authenticated scope."""
+    if not isinstance(reference, str) or len(reference) != 64:
+        return None
+    rows = list_recovery_candidates(
+        conn, principal_id=principal_id, project_id=project_id,
+        status="all", now=now, limit=1000,
+    )
+    for row in rows:
+        if hmac.compare_digest(recovery_reference(row), reference):
+            return row
+    return None

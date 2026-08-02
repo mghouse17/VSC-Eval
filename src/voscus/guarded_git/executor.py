@@ -15,11 +15,12 @@ operation can never be replayed.
 from __future__ import annotations
 
 import os
+import hashlib
 import shutil
 import sqlite3
 import subprocess  # nosec B404 - fixed argv, never shell=True
 import tempfile
-from typing import Any
+from typing import Any, Callable
 
 from voscus.capabilities import ActorIdentity
 from voscus.db.store import append_audit_event
@@ -39,8 +40,10 @@ from voscus.guarded_git.models import (
     GitPreflightAssessment,
     GitPublicOutcome,
     GitPushRequest,
+    GitStageRequest,
 )
 from voscus.guarded_git.repository import GitRepositoryInspector
+from voscus.guarded_git.transport_security import safe_git_environment
 
 __all__ = ["GitExecutor"]
 
@@ -54,13 +57,17 @@ def _audit_actor_type(actor: ActorIdentity) -> str:
 class GitExecutor:
     """Executes one guarded git operation with revalidation + verification."""
 
-    def __init__(self, config: GuardedGitConfig, registry: CapabilityRegistry) -> None:
+    def __init__(
+        self, config: GuardedGitConfig, registry: CapabilityRegistry, *,
+        active_policy_digest: Callable[[], str],
+    ) -> None:
         self._config = config
         self._registry = registry
+        self._active_policy_digest = active_policy_digest
 
     def execute(  # pylint: disable=too-many-arguments
         self,
-        request: GitCommitRequest | GitPushRequest,
+        request: GitStageRequest | GitCommitRequest | GitPushRequest,
         capability: GitExecutionCapability,
         *,
         actor: ActorIdentity,
@@ -70,6 +77,8 @@ class GitExecutor:
         """Claim, revalidate, run, verify, and audit one git operation."""
         self._registry.claim(capability)
         try:
+            if self._active_policy_digest() != capability.policy_digest:
+                raise AuthorizationMismatchError(detail="active policy digest changed")
             fresh = self._revalidate(request, actor, capability, inspector)
         except Exception as exc:  # revalidation failed → nothing ran
             self._registry.consume(capability)  # invalidated (R3)
@@ -77,7 +86,7 @@ class GitExecutor:
                         {"stage": "revalidation", "failure_code": _code(exc)})
             raise
         repo_root = fresh.repository_root
-        pre = self._capture_pre_state(inspector, repo_root, fresh)
+        pre = self._capture_pre_state(fresh)
 
         self._audit(conn, capability, actor, "guarded_git_execution_started",
                     {"stage": "execution_started", **_op_metadata(fresh)})
@@ -127,18 +136,18 @@ class GitExecutor:
 
     # --- pre/post state --------------------------------------------------------
     def _capture_pre_state(
-        self, inspector: GitRepositoryInspector, repo_root: str,
-        fresh: GitPreflightAssessment,
+        self, fresh: GitPreflightAssessment,
     ) -> dict[str, Any]:
+        if fresh.operation is GitOperation.STAGE:
+            assert fresh.stage is not None
+            return {"head_before": None, "index_sha256": fresh.stage.index_sha256,
+                    "files": fresh.stage.files}
         if fresh.operation is GitOperation.COMMIT:
             assert fresh.commit is not None
             head_before = fresh.commit.head_before
-            parents: tuple[str, ...] = ()
-            if head_before is not None:
-                parents, _unknown = inspector.commit_parents(repo_root, head_before)
             return {
                 "head_before": head_before,
-                "head_parents": parents,
+                "head_parents": fresh.commit.parent_oids,
                 "approved_tree": fresh.commit.staged_tree_oid,
                 "amend": fresh.commit.amend,
                 "branch": fresh.commit.branch,
@@ -151,16 +160,28 @@ class GitExecutor:
             "approved_remote_oid": update.approved_remote_oid,
             "destination_ref": update.destination_ref,
             "remote": fresh.push.remote,
+            "remote_url": fresh.push.remote_url,
         }
 
     def _verify(
         self, fresh: GitPreflightAssessment, pre: dict[str, Any],
         inspector: GitRepositoryInspector, repo_root: str,
     ) -> str | None:
+        if fresh.operation is GitOperation.STAGE:
+            assert fresh.stage is not None
+            env = self._execution_environment()
+            for path, expected_digest, _mode in fresh.stage.files:
+                staged = self._run_binary_process(
+                    ["show", f":{path}"], repo_root, env=env,
+                )
+                if (staged.returncode != 0
+                        or hashlib.sha256(staged.stdout).hexdigest() != expected_digest):
+                    raise ExecutionFailedError(detail="staged bytes do not match approval")
+            return None
         if fresh.operation is GitOperation.COMMIT:
             return self._verify_commit(pre, inspector, repo_root)
         self._verify_push(pre, inspector, repo_root)
-        return None
+        return str(pre["source_oid"])
 
     def _verify_commit(
         self, pre: dict[str, Any], inspector: GitRepositoryInspector, repo_root: str
@@ -187,7 +208,7 @@ class GitExecutor:
         self, pre: dict[str, Any], inspector: GitRepositoryInspector, repo_root: str
     ) -> None:
         observed, unknown = inspector.ls_remote_oid(
-            repo_root, pre["remote"], pre["destination_ref"]
+            repo_root, pre["remote_url"], pre["destination_ref"]
         )
         # git reported success (exit 0); only a *verified* mismatch is an integrity
         # failure. An unverifiable post-read cannot retract a completed push.
@@ -198,17 +219,22 @@ class GitExecutor:
     def _run_git(
         self, request: Any, fresh: GitPreflightAssessment, repo_root: str
     ) -> subprocess.CompletedProcess[str]:
+        if fresh.operation is GitOperation.STAGE:
+            assert isinstance(request, GitStageRequest) and fresh.stage is not None
+            return self._run_frozen_stage(fresh, repo_root)
+        if fresh.operation is GitOperation.COMMIT:
+            assert isinstance(request, GitCommitRequest) and fresh.commit is not None
+            return self._run_frozen_commit(request, fresh, repo_root)
         argv = self._build_argv(request, fresh)
         hooks_dir = tempfile.mkdtemp(prefix="voscus-git-hooks-")
-        env = dict(os.environ)
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        env["GIT_CONFIG_NOSYSTEM"] = "1"
-        env.pop("GIT_ASKPASS", None)
-        env.pop("SSH_ASKPASS", None)
-        env.setdefault("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
+        env = self._execution_environment()
         try:
             return subprocess.run(  # nosec B603 - fixed argv, no shell, controlled hooks
-                [self._config.git_executable, "-c", f"core.hooksPath={hooks_dir}", *argv],
+                [self._config.git_executable,
+                 "-c", f"core.hooksPath={hooks_dir}",
+                 "-c", "credential.helper=", "-c", "http.proxy=",
+                 "-c", "http.followRedirects=false", "-c", "http.sslVerify=true",
+                 "-c", "commit.gpgSign=false", *argv],
                 cwd=repo_root, capture_output=True, stdin=subprocess.DEVNULL, text=True,
                 timeout=self._config.command_timeout_seconds, check=False, env=env,
             )
@@ -217,18 +243,170 @@ class GitExecutor:
         finally:
             shutil.rmtree(hooks_dir, ignore_errors=True)
 
-    def _build_argv(self, request: Any, fresh: GitPreflightAssessment) -> list[str]:
-        if fresh.operation is GitOperation.COMMIT:
-            assert isinstance(request, GitCommitRequest)
-            argv = ["commit", "-m", request.message]
-            if request.amend:
-                argv.append("--amend")
-            return argv
-        assert isinstance(request, GitPushRequest)
-        return self._build_push_argv(request)
+    def _run_frozen_stage(  # pylint: disable=too-many-locals
+        self, fresh: GitPreflightAssessment, repo_root: str,
+    ) -> subprocess.CompletedProcess[str]:
+        """Build a replacement index under Git's lock from exact approved bytes."""
+        assert fresh.stage is not None
+        git_dir = os.path.join(repo_root, ".git")
+        index_path = os.path.join(git_dir, "index")
+        lock_path = index_path + ".lock"
+        try:
+            descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            return subprocess.CompletedProcess(["guarded-stage"], 1, "", "")
+        os.close(descriptor)
+        try:
+            if os.path.exists(index_path):
+                shutil.copyfile(index_path, lock_path)
+            env = self._execution_environment()
+            env["GIT_INDEX_FILE"] = lock_path
+            for path, expected_digest, mode in fresh.stage.files:
+                target = os.path.join(repo_root, *path.split("/"))
+                with open(target, "rb") as handle:
+                    content = handle.read()
+                if hashlib.sha256(content).hexdigest() != expected_digest:
+                    raise PreflightStaleError(detail="staged file bytes changed")
+                hashed = subprocess.run(  # nosec B603 - fixed executable/argv
+                    [self._config.git_executable, "hash-object", "-w", "--stdin"],
+                    cwd=repo_root, input=content, capture_output=True,
+                    timeout=self._config.command_timeout_seconds, check=False, env=env,
+                )
+                if hashed.returncode != 0:
+                    return subprocess.CompletedProcess(["hash-object"], hashed.returncode, "", "")
+                blob_oid = hashed.stdout.decode("ascii").strip()
+                updated = self._run_process(
+                    ["update-index", "--add", "--cacheinfo", mode, blob_oid, path],
+                    repo_root, env=env,
+                )
+                if updated.returncode != 0:
+                    return updated
+            if os.path.exists(index_path):
+                with open(index_path, "rb") as index_file:
+                    current = index_file.read()
+            else:
+                current = b""
+            if hashlib.sha256(current).hexdigest() != fresh.stage.index_sha256:
+                raise PreflightStaleError(detail="repository index changed")
+            os.replace(lock_path, index_path)
+            return subprocess.CompletedProcess(["guarded-stage"], 0, "", "")
+        finally:
+            if os.path.exists(lock_path):
+                os.unlink(lock_path)
 
-    def _build_push_argv(self, request: GitPushRequest) -> list[str]:
+    def _run_frozen_commit(  # pylint: disable=too-many-locals
+        self, request: GitCommitRequest, fresh: GitPreflightAssessment, repo_root: str
+    ) -> subprocess.CompletedProcess[str]:
+        """Commit exactly the approved tree, then CAS the approved branch ref."""
+        assert fresh.commit is not None
+        with tempfile.TemporaryDirectory(prefix="voscus-git-index-") as temp_dir:
+            index_path = os.path.join(temp_dir, "index")
+            env = self._execution_environment()
+            env["GIT_INDEX_FILE"] = index_path
+            prepared = self._run_process(
+                ["read-tree", fresh.commit.staged_tree_oid], repo_root, env=env
+            )
+            if prepared.returncode != 0:
+                return prepared
+            frozen = self._run_process(["write-tree"], repo_root, env=env)
+            if frozen.returncode != 0:
+                return frozen
+            frozen_tree = frozen.stdout.strip()
+            if frozen_tree != fresh.commit.staged_tree_oid:
+                raise PreflightStaleError(detail="frozen index tree does not match approval")
+
+            parents = (
+                fresh.commit.parent_oids
+                if request.amend
+                else (() if fresh.commit.head_before is None
+                      else (fresh.commit.head_before,))
+            )
+            commit_args = ["commit-tree", frozen_tree]
+            for parent in parents:
+                commit_args.extend(("-p", parent))
+            created = self._run_process(
+                commit_args, repo_root, env=env, input_text=request.message
+            )
+            if created.returncode != 0:
+                return created
+            new_oid = created.stdout.strip()
+            if not new_oid:
+                return subprocess.CompletedProcess(commit_args, 1, "", "")
+
+            branch_ref = canonicalize_ref(fresh.commit.branch)
+            expected = fresh.commit.head_before or ("0" * len(new_oid))
+            updated = self._run_process(
+                ["update-ref", branch_ref, new_oid, expected], repo_root, env=env
+            )
+            if updated.returncode != 0:
+                return updated
+            return subprocess.CompletedProcess(
+                args=["guarded-commit", branch_ref], returncode=0,
+                stdout=new_oid, stderr="",
+            )
+
+    def _execution_environment(self) -> dict[str, str]:
+        env = safe_git_environment(
+            https_token_file=self._config.https_token_file,
+            askpass_executable=self._config.askpass_executable,
+        )
+        allowed_protocols = set(self._config.remote_protocols)
+        if self._config.allow_local_remotes:
+            allowed_protocols.add("file")
+        env["GIT_ALLOW_PROTOCOL"] = ":".join(sorted(allowed_protocols))
+        env.update({
+            "GIT_AUTHOR_NAME": self._config.author_name,
+            "GIT_AUTHOR_EMAIL": self._config.author_email,
+            "GIT_COMMITTER_NAME": self._config.author_name,
+            "GIT_COMMITTER_EMAIL": self._config.author_email,
+        })
+        return env
+
+    def _run_process(
+        self, argv: list[str], repo_root: str, *, env: dict[str, str],
+        input_text: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(  # nosec B603 - fixed executable + structured argv
+                [self._config.git_executable,
+                 "-c", "credential.helper=", "-c", "http.proxy=",
+                 "-c", "http.followRedirects=false", "-c", "http.sslVerify=true",
+                 "-c", "commit.gpgSign=false", "-c", "i18n.commitEncoding=UTF-8",
+                *argv],
+                cwd=repo_root, capture_output=True,
+                stdin=None if input_text is not None else subprocess.DEVNULL,
+                input=input_text, text=True,
+                timeout=self._config.command_timeout_seconds, check=False, env=env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise GitProcessError(detail="git command timed out") from exc
+
+    def _run_binary_process(
+        self, argv: list[str], repo_root: str, *, env: dict[str, str],
+    ) -> subprocess.CompletedProcess[bytes]:
+        try:
+            return subprocess.run(  # nosec B603 - fixed executable + structured argv
+                [self._config.git_executable, *argv], cwd=repo_root,
+                capture_output=True, stdin=subprocess.DEVNULL,
+                timeout=self._config.command_timeout_seconds, check=False, env=env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise GitProcessError(detail="git command timed out") from exc
+
+    def _build_argv(
+        self, request: Any, fresh: GitPreflightAssessment,
+    ) -> list[str]:
+        assert isinstance(request, GitPushRequest)
+        assert fresh.push is not None
+        return self._build_push_argv(request, fresh)
+
+    def _build_push_argv(
+        self, request: GitPushRequest, fresh: GitPreflightAssessment,
+    ) -> list[str]:
+        """Build a push from authorized immutable values, never mutable refs/config."""
+        assert fresh.push is not None
         update = request.updates[0]
+        approved_update = fresh.push.update
         destination = canonicalize_ref(update.destination_ref)
         argv = ["push"]
         if request.set_upstream:
@@ -242,7 +420,10 @@ class GitExecutor:
                 argv.append(f"--force-with-lease={destination}")
         elif request.force:
             argv.append("--force")
-        argv.extend([request.remote, f"{update.source_ref}:{destination}"])
+        argv.extend([
+            fresh.push.remote_url,
+            f"{approved_update.source_oid}:{destination}",
+        ])
         return argv
 
     # --- result + audit --------------------------------------------------------
@@ -277,13 +458,16 @@ class GitExecutor:
         }
         append_audit_event(
             conn, event_type=event_type, actor_type=_audit_actor_type(actor),
-            actor_id=actor.actor_id, action_id=None, decision=capability.decision,
+            actor_id=actor.actor_id, action_id=capability.action_id,
+            decision_id=capability.decision_id, decision=capability.decision,
             metadata=metadata,
         )
         conn.commit()
 
 
 def _identity(fresh: GitPreflightAssessment) -> tuple[str | None, str | None, str | None]:
+    if fresh.stage is not None:
+        return fresh.stage.branch, None, None
     if fresh.commit is not None:
         return fresh.commit.branch, None, None
     assert fresh.push is not None

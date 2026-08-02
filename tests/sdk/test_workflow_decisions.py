@@ -1,4 +1,4 @@
-"""request_decision: composes /decisions, derives requires_approval, correlation-only ids."""
+"""request_decision: live evaluation plus authenticated lifecycle linkage."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ def test_requires_approval_true_only_for_escalate(decision, expected):
     assert result.requires_approval is expected
 
 
-def test_correlation_ids_are_never_sent_to_the_server():
+def test_lifecycle_ids_are_sent_as_top_level_server_linkage():
     captured: dict = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -55,11 +55,10 @@ def test_correlation_ids_are_never_sent_to_the_server():
     with make_client(handler) as client:
         client.request_decision(action, session_id="sess_1", run_id="run_1")
 
-    # Body carries only {action}; the Action itself is unmodified; no correlation ids.
-    assert set(captured["body"].keys()) == {"action"}
+    assert set(captured["body"].keys()) == {"action", "session_id", "run_id"}
     assert captured["body"]["action"] == action
-    assert "session_id" not in captured["body"]
-    assert "run_id" not in captured["body"]
+    assert captured["body"]["session_id"] == "sess_1"
+    assert captured["body"]["run_id"] == "run_1"
     assert captured["query"] == {}
 
 

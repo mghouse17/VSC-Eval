@@ -17,7 +17,12 @@ from voscus.guarded_git.errors import (
     RepositoryEscapeError,
     UnsupportedGitOperationError,
 )
-from voscus.guarded_git.models import GitCommitRequest, GitPushRequest, GitPushUpdate
+from voscus.guarded_git.models import (
+    GitCommitRequest,
+    GitOperation,
+    GitPushRequest,
+    GitPushUpdate,
+)
 from tests.subprocess_support import run_isolated
 from tests.guarded_git_support import (
     ACTOR,
@@ -47,6 +52,10 @@ def _push(dst="main", src="main", **kw) -> GitPushRequest:
 
 
 # --- structural rejections --------------------------------------------------
+
+def test_guarded_git_operation_contract_is_closed_to_stage_commit_and_push():
+    assert {operation.value for operation in GitOperation} == {"stage", "commit", "push"}
+
 
 def test_not_a_repository(tmp_path: Path):
     work, _bare = make_repo(tmp_path)

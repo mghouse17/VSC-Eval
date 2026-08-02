@@ -14,11 +14,13 @@ The runner built here additionally disables all interactive credential prompts
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import subprocess  # nosec B404 - argument arrays only, never shell=True
 from dataclasses import dataclass
 from typing import Callable
 
 from voscus.guarded_files.git_inspector import GitCommandResult, GitRunner
+from voscus.guarded_git.transport_security import safe_git_environment
 
 __all__ = [
     "GitRepositoryInspector",
@@ -48,17 +50,21 @@ class StagedSummary:
 
 
 def make_git_runner(
-    executable: str, *, timeout_seconds: float, output_limit: int
+    executable: str, *, timeout_seconds: float, output_limit: int,
+    https_token_file: os.PathLike[str] | None = None,
+    askpass_executable: os.PathLike[str] | None = None,
 ) -> GitRunner:
     """Build a fail-closed, no-prompt git runner bound to a fixed executable."""
 
     def _run(args: list[str], cwd: str) -> GitCommandResult:
-        env = dict(os.environ)
-        env["GIT_TERMINAL_PROMPT"] = "0"          # never prompt on a terminal
-        env["GIT_CONFIG_NOSYSTEM"] = "1"
-        env.pop("GIT_ASKPASS", None)              # never delegate to an askpass helper
-        env.pop("SSH_ASKPASS", None)
-        env.setdefault("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
+        env = safe_git_environment(
+            https_token_file=(
+                None if https_token_file is None else Path(https_token_file)
+            ),
+            askpass_executable=(
+                None if askpass_executable is None else Path(askpass_executable)
+            ),
+        )
         try:
             completed = subprocess.run(  # nosec B603 - fixed argv, no shell
                 [executable, *args],
@@ -154,21 +160,31 @@ class GitRepositoryInspector:
         return (oid, False) if oid else (None, True)
 
     def commit_parents(self, repo_root: str, oid: str) -> tuple[tuple[str, ...], bool]:
-        """Return (parent_oids, unknown) for a commit."""
-        result = self._runner(["rev-list", "--parents", "-n", "1", oid], repo_root)
+        """Read parent headers from the immutable commit object, without traversal."""
+        result = self._runner(["cat-file", "commit", oid], repo_root)
         if not result.available or result.error or result.returncode != 0:
             return (), True
-        parts = result.stdout.split()
-        return (tuple(parts[1:]), False) if parts else ((), True)
+        parents: list[str] = []
+        for line in result.stdout.splitlines():
+            if not line:
+                break
+            if line.startswith("parent "):
+                parent = line.removeprefix("parent ").strip()
+                if not parent:
+                    return (), True
+                parents.append(parent)
+        return tuple(parents), False
 
     # --- staged state ----------------------------------------------------------
     def staged_summary(self, repo_root: str) -> StagedSummary:  # pylint: disable=too-many-locals
         """Summarize the staged index vs HEAD (numstat + name-status), fail closed."""
         numstat = self._runner(
-            ["diff", "--cached", "--numstat", "--find-renames", "-z"], repo_root
+            ["diff", "--cached", "--no-ext-diff", "--no-textconv",
+             "--numstat", "--find-renames", "-z"], repo_root
         )
         names = self._runner(
-            ["diff", "--cached", "--name-status", "--find-renames", "-z"], repo_root
+            ["diff", "--cached", "--no-ext-diff", "--no-textconv",
+             "--name-status", "--find-renames", "-z"], repo_root
         )
         if any(r is None or not r.available or r.error or r.returncode != 0
                for r in (numstat, names)):
@@ -200,7 +216,8 @@ class GitRepositoryInspector:
         observer treats the scan as incomplete rather than fully safe.
         """
         result = self._runner(
-            ["diff", "--cached", "--unified=0", "--no-color", "--find-renames"], repo_root
+            ["diff", "--cached", "--no-ext-diff", "--no-textconv",
+             "--unified=0", "--no-color", "--find-renames"], repo_root
         )
         if not result.available or result.error or result.returncode != 0:
             return "", True
@@ -208,14 +225,37 @@ class GitRepositoryInspector:
 
     # --- remote state ----------------------------------------------------------
     def remote_url(self, repo_root: str, remote: str) -> tuple[str | None, bool]:
-        """Resolve a configured remote's URL. Return (url, unknown)."""
-        result = self._runner(["remote", "get-url", remote], repo_root)
+        """Resolve the sole effective push URL. Multiple URLs fail closed."""
+        result = self._runner(["remote", "get-url", "--push", "--all", remote], repo_root)
         if not result.available or result.error:
             return None, True
         if result.returncode == 0:
-            url = result.stdout.strip()
-            return (url, False) if url else (None, True)
+            urls = tuple(line.strip() for line in result.stdout.splitlines() if line.strip())
+            return (urls[0], False) if len(urls) == 1 else (None, True)
         return None, True
+
+    def unsafe_transport_configuration(self, repo_root: str) -> tuple[bool, bool]:
+        """Return (unsafe, unknown) for local config that redirects/executes Git."""
+        pattern = (
+            r"^(url\..*\.(insteadof|pushinsteadof)|core\.(hookspath|fsmonitor|sshcommand)"
+            r"|include\.path|includeif\..*\.path|credential\.helper"
+            r"|remote\..*\.(proxy|receivepack|uploadpack|vcs)|core\.gitproxy"
+            r"|diff\..*\.(command|textconv)|filter\..*\.(clean|smudge|process)"
+            r"|merge\..*\.driver"
+            r"|http\.(proxy|extraheader|cookiefile|sslverify|followredirects)"
+            r"|http\..*\.(proxy|extraheader|cookiefile|sslverify|followredirects)"
+            r"|protocol\..*\.allow)$"
+        )
+        result = self._runner(
+            ["config", "--local", "--name-only", "--get-regexp", pattern], repo_root
+        )
+        if not result.available or result.error:
+            return False, True
+        if result.returncode == 1:
+            return False, False
+        if result.returncode == 0:
+            return bool(result.stdout.strip()), False
+        return False, True
 
     def ls_remote_oid(
         self, repo_root: str, remote: str, canonical_ref: str
@@ -226,7 +266,11 @@ class GitRepositoryInspector:
         ref is (None, False); any failure/timeout/ambiguity is (None, True).
         """
         result = self._runner(
-            ["-c", "credential.helper=", "ls-remote", "--exit-code", remote, canonical_ref],
+            [
+                "-c", "credential.helper=", "-c", "http.proxy=",
+                "-c", "http.followRedirects=false", "-c", "http.sslVerify=true",
+                "ls-remote", "--exit-code", remote, canonical_ref,
+            ],
             repo_root,
         )
         if not result.available or result.error:

@@ -59,7 +59,8 @@ def test_warn_read_executes_and_succeeds(tmp_path: Path):
     (tmp_path / "a.txt").write_text("hello")
     conn = new_conn()
     runtime, _db, executions = make_runtime(conn)
-    result = runtime.execute(fs_connector(tmp_path), _read(), CONTEXT)
+    result = runtime.execute(fs_connector(tmp_path), _read(), CONTEXT,
+                             operation_key="warn-read")
 
     assert result.decision == "WARN"
     assert result.execution_status is ExecutionStatus.SUCCEEDED
@@ -78,7 +79,8 @@ def test_allow_rename_executes(tmp_path: Path):
     req = FilesystemActionRequest(
         operation=FilesystemOperation.RENAME, path="s.txt", destination="d.txt"
     )
-    result = runtime.execute(fs_connector(tmp_path), req, CONTEXT)
+    result = runtime.execute(fs_connector(tmp_path), req, CONTEXT,
+                             operation_key="allow-rename")
 
     assert result.decision == "ALLOW"
     assert result.execution_status is ExecutionStatus.SUCCEEDED
@@ -94,7 +96,7 @@ def test_block_never_executes(tmp_path: Path):
     connector = fs_connector(tmp_path, policy_provider=provider)
 
     with pytest.raises(ExecutionBlockedError) as excinfo:
-        runtime.execute(connector, _read(), CONTEXT)
+        runtime.execute(connector, _read(), CONTEXT, operation_key="blocked-read")
 
     assert excinfo.value.code == "execution_blocked"
     assert excinfo.value.decision == "BLOCK"
@@ -116,7 +118,8 @@ def test_escalate_rejected_aborts_without_mutation(tmp_path: Path):
     runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="rejected"))
 
     with pytest.raises(ExecutionRejectedError) as excinfo:
-        runtime.execute(fs_connector(tmp_path, runner=runner), _overwrite(), CONTEXT)
+        runtime.execute(fs_connector(tmp_path, runner=runner), _overwrite(), CONTEXT,
+                        operation_key="rejected-overwrite")
 
     assert excinfo.value.code == "execution_rejected"
     assert excinfo.value.approval_id is not None
@@ -136,7 +139,8 @@ def test_escalate_approved_executes_and_links(tmp_path: Path):
     _runtime, db, executions = make_runtime(conn)
     runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="approved"))
 
-    result = runtime.execute(fs_connector(tmp_path, runner=runner), _overwrite(), CONTEXT)
+    result = runtime.execute(fs_connector(tmp_path, runner=runner), _overwrite(), CONTEXT,
+                             operation_key="approved-overwrite")
 
     assert result.decision == "ESCALATE"
     assert result.execution_status is ExecutionStatus.SUCCEEDED
@@ -165,7 +169,8 @@ def test_lifecycle_transitions_recorded(tmp_path: Path):
     (tmp_path / "a.txt").write_text("hello")
     conn = new_conn()
     runtime, _db, _ex = make_runtime(conn)
-    result = runtime.execute(fs_connector(tmp_path), _read(), CONTEXT)
+    result = runtime.execute(fs_connector(tmp_path), _read(), CONTEXT,
+                             operation_key="lifecycle-read")
 
     transitions = [
         row[0]

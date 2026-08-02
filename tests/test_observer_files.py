@@ -25,7 +25,10 @@ def test_write_with_credential_blocks_before_writing(tmp_path: Path):
     connector = fs_connector(tmp_path)
 
     with pytest.raises(ExecutionBlockedError):
-        runtime.execute(connector, _write("app.py", f'KEY = "{_FAKE_AWS}"\n'), CONTEXT)
+        runtime.execute(
+            connector, _write("app.py", f'KEY = "{_FAKE_AWS}"\n'), CONTEXT,
+            operation_key="observer-secret-write",
+        )
 
     # the file was never written (scanned before execution) and no execution ran.
     assert not (tmp_path / "app.py").exists()
@@ -40,6 +43,9 @@ def test_write_with_credential_blocks_before_writing(tmp_path: Path):
 def test_benign_write_executes(tmp_path: Path):
     conn = new_conn()
     runtime, _db, _ex = make_runtime(conn)
-    result = runtime.execute(fs_connector(tmp_path), _write("ok.py", "print(1)\n"), CONTEXT)
+    result = runtime.execute(
+        fs_connector(tmp_path), _write("ok.py", "print(1)\n"), CONTEXT,
+        operation_key="observer-safe-write",
+    )
     assert result.decision in {"ALLOW", "WARN"}
     assert (tmp_path / "ok.py").read_text() == "print(1)\n"

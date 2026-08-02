@@ -102,6 +102,13 @@ _VALID_EVENT_TYPE: frozenset[str] = frozenset({
     # exhaustiveness test fails if a type is added here without a linkage rule.
     "approval_authorization_consumed",
     "approval_authorization_superseded",
+    # Migration 019. A capability re-minted for an approval consumed by an
+    # earlier attempt that crashed before minting it. Separate from
+    # consumption so that counting consumption events stays a valid way to
+    # look for a double-spend.
+    "approval_capability_reissued",
+    "recovery_operations_listed",
+    "recovery_operation_inspected",
     "operation_ledger_claimed",
     "operation_ledger_responded",
     "operation_ledger_replayed",

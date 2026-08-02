@@ -10,25 +10,40 @@ import pytest
 from tests.sdk.support import (
     error_body,
     evaluation_body,
+    execution_lease_body,
     make_client,
     sample_action,
 )
 from voscus_sdk.exceptions import (
     VoscusExecutionTransitionError,
+    VoscusExecutionLeaseError,
     VoscusIdempotencyConflictError,
     VoscusNotFoundError,
     VoscusPolicyNotLoadedError,
     VoscusRateLimitError,
     VoscusServerError,
+    VoscusValidationError,
 )
 from voscus_sdk.interceptors.idempotency import IDEMPOTENCY_KEY_HEADER
 from voscus_sdk.models.approvals import ApprovalStatus
 from voscus_sdk.models.decisions import DecisionOutcome, EvaluationResponse
+from voscus_sdk.models.common import ResponseMeta
 from voscus_sdk.models.executions import (
     ExecutionCreateRequest,
+    ExecutionLease,
     ExecutionResultRequest,
     ExecutionStatus,
 )
+
+
+def _execution_lease() -> ExecutionLease:
+    body = execution_lease_body()
+    return ExecutionLease.from_response(
+        body,
+        meta=ResponseMeta(
+            request_id="req_lease", idempotency_key=None, status_code=200, raw=body,
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -133,10 +148,10 @@ def test_approvals_approve_builds_post_and_parses():
         )
 
     with make_client(handler) as client:
-        approval = client.approvals.approve("ap_1", reviewer="bob", reason="lgtm")
+        approval = client.approvals.approve("ap_1", reason="lgtm")
 
     assert captured["path"] == "/approvals/ap_1/approve"
-    assert captured["body"] == {"reviewer": "bob", "reason": "lgtm"}
+    assert captured["body"] == {"reason": "lgtm"}
     assert captured["has_idem"] is True  # auto-generated idempotency key
     assert approval.status is ApprovalStatus.APPROVED
 
@@ -190,12 +205,57 @@ def test_executions_transition_builds_patch_with_verb():
         )
 
     with make_client(handler) as client:
-        execution = client.executions.start("ex_1")
+        execution = client.executions.start("ex_1", lease=_execution_lease())
 
     assert captured["method"] == "PATCH"
     assert captured["path"] == "/executions/ex_1"
-    assert captured["body"] == {"transition": "start"}
+    assert captured["body"] == {
+        "transition": "start",
+        "lease": {"lease_owner": "sdk:test-worker", "fencing_token": 1},
+    }
     assert execution.status is ExecutionStatus.EXECUTING
+
+
+def test_executions_claim_and_heartbeat_propagate_fenced_reference():
+    requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append({
+            "method": request.method,
+            "path": request.url.path,
+            "body": json.loads(request.content),
+        })
+        body = execution_lease_body(lease_owner="remote-worker", fencing_token=7)
+        return httpx.Response(200, json=body)
+
+    with make_client(handler) as client:
+        lease = client.executions.claim("ex_1", lease_owner="remote-worker")
+        renewed = client.executions.heartbeat(lease)
+
+    assert lease.fencing_token == 7 and renewed.fencing_token == 7
+    assert requests == [
+        {
+            "method": "POST", "path": "/executions/ex_1/lease",
+            "body": {"lease_owner": "remote-worker"},
+        },
+        {
+            "method": "POST", "path": "/executions/ex_1/lease/heartbeat",
+            "body": {"lease": {"lease_owner": "remote-worker", "fencing_token": 7}},
+        },
+    ]
+
+
+def test_execution_lease_for_another_execution_is_rejected_before_http():
+    called = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called.append(request)
+        return httpx.Response(500)
+
+    with make_client(handler) as client:
+        with pytest.raises(VoscusValidationError):
+            client.executions.start("ex_other", lease=_execution_lease())
+    assert not called
 
 
 def test_executions_complete_serializes_result_payload():
@@ -207,7 +267,7 @@ def test_executions_complete_serializes_result_payload():
 
     result = ExecutionResultRequest(succeeded=True, result_summary="done", result_reference="url")
     with make_client(handler) as client:
-        execution = client.executions.complete("ex_1", result)
+        execution = client.executions.complete("ex_1", result, lease=_execution_lease())
 
     assert captured["body"]["transition"] == "complete"
     assert captured["body"]["succeeded"] is True
@@ -223,7 +283,7 @@ def test_executions_transition_maps_transition_error_code():
 
     with make_client(handler) as client:
         with pytest.raises(VoscusExecutionTransitionError):
-            client.executions.start("ex_1")
+            client.executions.start("ex_1", lease=_execution_lease())
 
 
 # ---------------------------------------------------------------------------
@@ -240,6 +300,7 @@ def test_executions_transition_maps_transition_error_code():
         (503, "api_keys_not_configured", VoscusPolicyNotLoadedError),
         (429, "rate_limited", VoscusRateLimitError),
         (409, "idempotency_conflict", VoscusIdempotencyConflictError),
+        (409, "execution_lease_fenced", VoscusExecutionLeaseError),
     ],
 )
 def test_error_envelopes_map_to_typed_exceptions(status, code, expected):

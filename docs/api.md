@@ -13,11 +13,122 @@ conventions shared across them.
 | `/health` | GET | none | no | Liveness/readiness probe |
 | `/decisions` | POST | agent API key | **yes** | Authenticated, audited evaluation (agent self-report) |
 | `/evaluate` | POST | agent API key | **no** | Unverified preview evaluation |
+| `/sessions` | POST | agent API key | **yes** | Create or replay an ACTIVE persistent session |
+| `/sessions/{session_id}` | GET/PATCH | owning agent API key | read/**yes** | Fetch or terminally complete a session |
+| `/sessions/{session_id}/runs` | POST | owning agent API key | **yes** | Create or replay a RUNNING child run |
+| `/runs/{run_id}` | GET/PATCH | owning agent API key | read/**yes** | Fetch or terminally complete a run |
 | `/actions/{action_id}/executions` | POST | agent API key | **yes** | Create a PENDING execution for an action |
+| `/executions/{execution_id}/lease` | POST | owning agent API key | **yes** | Claim authorized work and receive a fencing token |
+| `/executions/{execution_id}/lease/heartbeat` | POST | owning agent API key | **yes** | Renew the current fenced worker lease |
 | `/executions/{execution_id}` | PATCH | agent API key | **yes** | Apply one execution lifecycle transition |
 | `/executions/{execution_id}` | GET | agent API key | no (read) | Fetch one execution record |
+| `/recovery/operations` | GET | named operator + owning agent keys | no (read) | List UNKNOWN/stuck operations in one project scope |
+| `/recovery/operations/{operation_ref}` | GET | named operator + owning agent keys | no (read) | Inspect safe recovery evidence |
+| `/recovery/operations/{operation_ref}/evidence` | GET | named operator + owning agent keys | no (read) | Obtain a fresh server-owned provider evidence descriptor |
+| `/recovery/operations/{operation_ref}/reconcile` | POST | named operator + owning agent keys | no redispatch | Probe UNKNOWN or conservatively disposition an expired owner |
+| `/recovery/operations/{operation_ref}/resolve` | POST | named operator + owning agent keys | **yes** | Atomically resolve execution and ledger from bounded evidence |
+| `/github/operations` | POST | agent API key | **yes** | Execute one typed, governed GitHub mutation with server-owned credentials |
+| `/filesystem/operations` | POST | agent API key | **yes** | Execute one typed operation in the server-owned workspace |
+| `/shell/operations` | POST | agent API key | **yes** | Execute one argv-only command through the guarded shell |
+| `/git/operations` | POST | agent API key | **yes** | Execute one structured commit or push through guarded Git |
 | `/webhooks/github` | POST | GitHub HMAC signature | **yes** | Verified, connector-observed evaluation |
 | `/admin/reload-policy` | POST | admin key | no | Hot-reload the active policy file |
+
+---
+
+## Guarded filesystem, shell, and Git operations
+
+`POST /filesystem/operations`, `/shell/operations`, and `/git/operations` expose
+the existing guarded facades as authenticated remote executors. All require a
+printable `Idempotency-Key`; `X-Voscus-Project-ID` is bound into the opaque outer
+operation key. The server owns the workspace root, policies, executable and remote
+allowlists, Git binary, audit store, and approval records. Those configuration
+fields are not accepted or disclosed by the routes.
+
+The filesystem family supports `read`, `write`, `delete`, `mkdir`, `rename`, and
+`move`; bytes use strict base64. Shell supports only `run` with argv, never a raw
+command string. Git supports structured `commit` and one-update `push`; raw argv,
+URLs, credentials, and arbitrary Git subcommands are rejected. Operations delegate
+to the canonical facades, retaining one preflight, policy, approval, execution,
+audit, and outer-replay path.
+
+An escalation returns `409 approval_pending` with `approval_id`. After an
+authenticated operator resolves it, repeat the exact request, project, and key
+with that approval ID. If the workspace is unconfigured the routes return 503;
+shell additionally requires its server-owned stable HMAC key. There is no
+unguarded HTTP fallback.
+
+---
+
+## Session and run lifecycle
+
+`POST /sessions`, `PATCH /sessions/{id}`, `POST /sessions/{id}/runs`, and
+`PATCH /runs/{id}` require agent authentication and `Idempotency-Key`. An optional
+`X-Voscus-Project-ID` participates in ownership and idempotency scope. GET routes
+require the same authenticated agent and project scope; a cross-agent or
+cross-project lookup returns the same non-disclosing 404 as a missing resource.
+
+Session creation accepts `agent_name` and optional `metadata`. Run creation accepts
+`objective` and optional `metadata`. Metadata is bounded by the canonical domain
+model and passes the credential-material gate before persistence. Caller-supplied
+ids, ownership, timestamps, and lifecycle state are not accepted.
+
+Sessions transition only from `active` to `ended` or `expired`. Runs begin in
+`running` and may transition once to `succeeded`, `failed`, `cancelled`, or
+`timed_out`. Repeating the same intent/key replays the server record without
+changing terminal timestamps; contradictory terminal transitions return 409.
+Concurrent creators serialize the key claim before insertion, producing one
+canonical record.
+
+`POST /decisions` may additionally carry `session_id` and `run_id`. The server
+verifies authenticated ownership, project scope, parent/child relationship, and
+active lifecycle before evaluating. Action and decision hierarchy fields are linked
+in the same transaction as decision persistence. `/evaluate` remains an unlinked
+preview and rejects those fields.
+
+---
+
+## POST /github/operations
+
+Executes one of seven closed, typed GitHub operations through the production
+gateway. The server owns the GitHub credential, repository allowlist, destination
+URL, HTTP method, headers, policy, approval state, execution lease, and mutation
+dispatch. A caller cannot supply any of those values.
+
+The route requires agent authentication and a printable ASCII `Idempotency-Key`
+(maximum 256 characters). An optional `X-Voscus-Project-ID` scopes the durable
+operation ledger. Reuse the same key, actor, project, and request after a lost
+response or after resolving an approval; changing the request under the same key
+returns `409 idempotency_conflict`.
+
+```json
+{
+  "operation": "delete_branch",
+  "repository": "octocat/hello-world",
+  "branch": "feature",
+  "expected_sha": "0123456789abcdef0123456789abcdef01234567"
+}
+```
+
+Supported operations are `create_pull_request`, `update_pull_request`,
+`merge_pull_request`, `delete_branch`, `update_repository_content`,
+`trigger_workflow`, and `create_release`. Each accepts only its typed fields;
+unknown fields, caller tokens, headers, raw URLs, and raw HTTP payloads are rejected
+before the gateway runs. Repository content is supplied as strict
+`content_base64`; decoded bytes remain ephemeral and are not written to governance
+records.
+
+An ESCALATE decision is non-blocking at the HTTP boundary. The first call persists
+the action, decision, and approval, then returns `409 approval_pending` with
+`approval_id`, `action_id`, and `decision_id`. An unresolved retry returns that same
+approval without dispatch. After an authenticated operator resolves it, retrying the
+same request and key resumes the fenced operation; terminal replay returns the saved
+safe result and never calls GitHub twice.
+
+The route is available only when both `VOSCUS_GITHUB_TOKEN` and
+`VOSCUS_GITHUB_ALLOWED_REPOSITORIES` are configured. Otherwise it returns
+`503 github_gateway_unavailable`; there is no credentialless or unrestricted
+fallback. See [github-gateway.md](github-gateway.md).
 
 ---
 
@@ -351,7 +462,6 @@ Applies exactly one transition, selected by the `transition` verb:
 | `confirm_cancelled` | `cancellation_reason?` | EXECUTING → CANCELLED |
 | `mark_timed_out` | — | EXECUTING → TIMED_OUT |
 | `mark_unknown` | — | EXECUTING → UNKNOWN |
-| `reconcile` | `succeeded`, `result_summary?`/`failure_code?`, `observed_effects?` | TIMED_OUT/UNKNOWN → SUCCEEDED/FAILED |
 
 - The body carries **no** `expected_status`; compare-and-swap is server-owned.
   `operation`/`expected_status` and any field not listed for the verb → `400 invalid_request`.
@@ -359,10 +469,36 @@ Applies exactly one transition, selected by the `transition` verb:
   `complete`+`succeeded=false` or `fail`+`succeeded=true` → `400 invalid_request`.
 - **Transition-time `metadata` is not supported** (metadata is create-only), and
   `mark_timed_out`/`mark_unknown` accept no result/evidence fields — such fields → `400`.
+- `reconcile` is not an agent transition. An agent cannot declare the outcome
+  of its own uncertain mutation; attempts return `400 invalid_request`.
 - **Idempotency:** transitions are **CAS-protected but not `Idempotency-Key`
   deduplicated**. A repeated request after a successful but unobserved response may
   return a transition conflict (`409 invalid_execution_transition` /
   `409 stale_execution_state`) rather than replaying the original response.
+- `start`, `complete`, `confirm_cancelled`, `mark_timed_out`, `mark_unknown`,
+  and `fail` from `EXECUTING` require a nested server-issued lease reference:
+  `{"lease":{"lease_owner":"...","fencing_token":1}}`. Missing references
+  fail with `400 execution_lease_required`; stale, expired, or replaced owners
+  fail with `409 execution_lease_fenced`. Pre-dispatch authorization,
+  cancellation, and confirmed failure remain unleased.
+
+### Execution lease claim and heartbeat
+
+`POST /executions/{execution_id}/lease` accepts one bounded printable
+`lease_owner` from the owning authenticated agent. It returns `execution_id`,
+`lease_owner`, `fencing_token`, `lease_expires_at`, and
+`execution_deadline_at`. A different live owner receives
+`409 execution_lease_busy`. Expired `AUTHORIZED` work may be claimed with an
+incremented token; possibly dispatched `EXECUTING` work is never reclaimed and
+returns `409 execution_outcome_unknown`.
+
+`POST /executions/{execution_id}/lease/heartbeat` accepts exactly the nested
+owner/token reference returned by claim. Renewal loads expiry/deadline state on
+the server, preserves the fencing token, and never extends past the absolute
+deadline. The SDK exposes `claim()` and `heartbeat()` and carries the lease
+through `report_started`/`report_result`. Server-owned AgentRuntime and GitHub
+connector calls heartbeat automatically on file-backed databases; external SDK
+workers call `heartbeat()` for work performed outside the server process.
 
 ### GET /executions/{execution_id} — read (200)
 
@@ -384,7 +520,57 @@ when absent (or not owned by the caller: `403 agent_id_mismatch`).
 | 409 | `approval_required` / `approval_expired` | ESCALATE authorization not satisfied |
 | 403 | `execution_not_authorized` | decision disposition forbids execution |
 
-`retry` (`POST /executions/{id}/retry`) is **not implemented** in this repository.
+`retry` (`POST /executions/{id}/retry`) is implemented and requires an
+`Idempotency-Key`.
+
+### Recovery operations
+
+Recovery calls require both `X-Voscus-Admin-Key` for a named entry in
+`VOSCUS_OPERATOR_KEYS` and the owning agent credential via `Authorization:
+Bearer` or `X-Voscus-API-Key`. The legacy shared admin credential is refused.
+An absent `X-Voscus-Project-ID` selects only the default project bucket; a
+present value selects exactly that project. Cross-principal and cross-project
+lookups return 404.
+
+Responses use an opaque `operation_ref`; the caller's operation key is never
+returned. The list covers both the canonical operation ledger and the separately
+leased GitHub gateway ledger. GitHub references use a `gh_` prefix and migration
+024 scopes their uniqueness to `(principal_id, project_id, idempotency_key)`;
+historical unlinked rows are isolated in an unreachable legacy scope. Resolution
+accepts only `outcome`, `reason`, and a bounded evidence
+descriptor containing exactly `source`, `reference`, `observed_at`, and a
+64-character SHA-256 `digest`. The reason itself is not persisted—only its
+digest. Before any terminal transition, the server-owned
+`VOSCUS_RECOVERY_EVIDENCE_VERIFIER` callable must attest the descriptor and
+return its verifier identity. An absent verifier returns 503; rejected evidence
+returns 422 and leaves both execution and ledger UNKNOWN. Operator authentication
+alone is never accepted as external-state proof. Recovery never redispatches the
+operation.
+
+For an execution-linked UNKNOWN GitHub operation, `GET .../evidence` invokes the
+configured verifier's read-only `inspect` operation and returns only its proposed
+outcome plus the bounded descriptor. Raw provider state is never returned. The
+typed operator SDK exposes this as `recovery.observe_evidence`; callers pass that
+descriptor unchanged to `recovery.resolve`. Both calls require the same dual
+authentication and exact external project scope. Canonical action/execution
+project UUID linkage is validated separately and is never confused with that
+external repository scope.
+
+When the server has both `VOSCUS_GITHUB_TOKEN` and a non-empty
+`VOSCUS_GITHUB_ALLOWED_REPOSITORIES`, the application composes the concrete
+`github-read-verifier-v1`. It performs only fixed, allowlisted GitHub GETs and
+attests canonical safe state for pull-request creation, updates and merges,
+branch deletion, repository-content updates, release creation, and attributable
+workflow runs. It compares hashes
+for authored title/body/content rather than persisting or auditing those values.
+Provider errors, malformed responses, stale descriptors, state drift, and
+non-allowlisted repositories remain unresolved. Workflow dispatch is supported
+only when the workflow file declares the required server-owned
+`voscus_correlation_id` input and exact
+`run-name: "voscus:${{ inputs.voscus_correlation_id }}"` contract. The gateway
+persists and injects a fresh opaque correlation before dispatch. If GitHub's
+response is lost, the verifier accepts only one exact workflow/ref/event/title
+match; zero or multiple matches remain UNKNOWN without redispatch.
 
 ---
 

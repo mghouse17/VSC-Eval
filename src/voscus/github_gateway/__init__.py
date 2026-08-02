@@ -30,6 +30,7 @@ from voscus.github_gateway.models import (
     UpdatePullRequest,
     UpdateRepositoryContent,
 )
+from voscus.github_gateway.recovery import GitHubEvidenceVerifier, GitHubStateEvidence
 from voscus.github_gateway.service import GitHubGateway
 
 __all__ = [
@@ -49,4 +50,6 @@ __all__ = [
     "GitHubApiError",
     "IdempotencyConflictError",
     "ActorIdentity",
+    "GitHubEvidenceVerifier",
+    "GitHubStateEvidence",
 ]

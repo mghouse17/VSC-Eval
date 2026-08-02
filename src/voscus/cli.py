@@ -17,11 +17,12 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import urljoin, urlparse
+from urllib.request import Request, urlopen
 from uuid import UUID
 
 from voscus.db.errors import (
-    ApprovalError,
-    ApprovalValidationError,
     AuditValidationError,
     DatabaseConfigurationError,
 )
@@ -221,8 +222,8 @@ def _open_db_service(db_path: str, *, read_only: bool = False) -> DatabaseServic
 
     read_only=True opens the connection in genuine SQLite mode=ro (used by
     `voscus audit`, which never writes) — a real backstop, not just an
-    application-level convention. `voscus approvals` calls this unchanged
-    (read_only=False, mode=rw), since it writes.
+    application-level convention. Approval commands do not use this helper:
+    they call the authenticated HTTP API and never open the database.
     """
     try:
         conn = connect_db(db_path, existing_only=True, read_only=read_only)
@@ -236,61 +237,75 @@ def _open_db_service(db_path: str, *, read_only: bool = False) -> DatabaseServic
     return DatabaseService(conn)
 
 
-def _approval_to_cli_dict(record: dict[str, Any]) -> dict[str, Any]:
-    """Render a service-layer approval record with one stable JSON key set.
+class _ApprovalApiError(RuntimeError):
+    """Safe CLI-facing failure from the authenticated approval API."""
 
-    list_pending_approvals() records have no reason/reviewed_by/
-    review_outcome yet (nothing has been reviewed) — those keys are always
-    present but null in that case, so list/approve/reject share one shape.
-    """
-    return {
-        "id": record["escalation_id"],
-        "decision_id": record["decision_id"],
-        "action_id": record["action_id"],
-        "action_type": record["action_type"],
-        "agent_id": record["agent_id"],
-        "role": record["role"],
-        "urgency": record["urgency"],
-        "status": record["status"],
-        "created_at": record["created_at"],
-        "resolved_at": record["resolved_at"],
-        "decision": record["decision"],
-        "policy_version": record["policy_version"],
-        "overall_risk": record.get("overall_risk"),
-        "reason": record.get("reason"),
-        "reviewed_by": record.get("reviewed_by"),
-        "review_outcome": record.get("review_outcome"),
-    }
+
+def _approval_api_config(args: argparse.Namespace) -> tuple[str, str]:
+    base_url = (args.api_url or os.getenv("VOSCUS_API_URL") or "").strip()
+    operator_key = (os.getenv("VOSCUS_OPERATOR_KEY") or "").strip()
+    parsed = urlparse(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username:
+        raise _ApprovalApiError(
+            "VOSCUS_API_URL or --api-url must be an HTTP(S) Voscus API URL"
+        )
+    if not operator_key:
+        raise _ApprovalApiError("VOSCUS_OPERATOR_KEY is required")
+    return base_url.rstrip("/") + "/", operator_key
+
+
+def _approval_api_request(
+    args: argparse.Namespace, method: str, path: str,
+    body: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    base_url, operator_key = _approval_api_config(args)
+    payload = None if body is None else json.dumps(body).encode("utf-8")
+    request_obj = Request(
+        urljoin(base_url, path.lstrip("/")), data=payload, method=method,
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-Voscus-Admin-Key": operator_key,
+        },
+    )
+    try:
+        with urlopen(request_obj, timeout=30) as response:  # noqa: S310
+            parsed = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        try:
+            error_body = json.loads(exc.read().decode("utf-8"))
+            code = error_body.get("error", {}).get("code", "api_error")
+        except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+            code = "api_error"
+        raise _ApprovalApiError(f"approval API returned {exc.code} ({code})") from None
+    except (URLError, TimeoutError, OSError):
+        raise _ApprovalApiError("approval API is unavailable") from None
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise _ApprovalApiError("approval API returned an invalid response") from None
+    if not isinstance(parsed, dict):
+        raise _ApprovalApiError("approval API returned an invalid response")
+    return parsed
 
 
 def _cmd_approvals_list(args: argparse.Namespace) -> int:
+    if not 1 <= args.limit <= 1000:
+        print("error: --limit must be between 1 and 1000", file=sys.stderr)
+        return EXIT_USAGE_ERROR
     try:
-        # Listing performs no writes — open genuinely read-only (SQLite
-        # mode=ro), like `audit log`, so it is safe to run alongside the
-        # single writable API process.
-        svc = _open_db_service(_resolve_db_path(args.db), read_only=True)
-    except DatabaseConfigurationError:
-        print("error: database is not available", file=sys.stderr)
+        body = _approval_api_request(
+            args, "GET", f"/approvals?status=pending&limit={args.limit}"
+        )
+    except _ApprovalApiError as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return EXIT_ENGINE_ERROR
-
-    try:
-        try:
-            records = svc.list_pending_approvals(limit=args.limit)
-        except ApprovalValidationError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return EXIT_USAGE_ERROR
-        except (DatabaseError, sqlite3.Error):
-            print("error: database operation failed", file=sys.stderr)
-            return EXIT_ENGINE_ERROR
-        except Exception:  # pylint: disable=broad-except
-            print("error: internal error", file=sys.stderr)
-            return EXIT_ENGINE_ERROR
-    finally:
-        svc.close()
+    records = body.get("approvals")
+    if not isinstance(records, list):
+        print("error: approval API returned an invalid response", file=sys.stderr)
+        return EXIT_ENGINE_ERROR
 
     if args.json:
         print(json.dumps(
-            [_approval_to_cli_dict(r) for r in records], indent=2, sort_keys=True
+            records, indent=2, sort_keys=True
         ))
     elif not records:
         print("No pending approvals.")
@@ -298,44 +313,35 @@ def _cmd_approvals_list(args: argparse.Namespace) -> int:
         print(f"{'ID':<36}  {'ROLE':<8}  {'URGENCY':<9}  {'CREATED_AT':<26}  ACTION_TYPE")
         for r in records:
             print(
-                f"{r['escalation_id']:<36}  {r['role']:<8}  {r['urgency']:<9}  "
-                f"{r['created_at']:<26}  {r['action_type']}"
+                f"{r['approval_id']:<36}  {r.get('role', '-'):<8}  "
+                f"{r.get('urgency', '-'):<9}  {r.get('requested_at', '-'):<26}  "
+                f"{r.get('action_type', '-')}"
             )
     return EXIT_OK
 
 
 def _resolve_approval_cli(args: argparse.Namespace, outcome: str) -> int:
+    if not args.reason.strip():
+        print("error: --reason must not be empty", file=sys.stderr)
+        return EXIT_USAGE_ERROR
     try:
-        svc = _open_db_service(_resolve_db_path(args.db))
-    except DatabaseConfigurationError:
-        print("error: database is not available", file=sys.stderr)
+        record = _approval_api_request(
+            args, "POST",
+            f"/approvals/{args.approval_id}/"
+            f"{'approve' if outcome == 'approved' else 'reject'}",
+            {"reason": args.reason},
+        )
+    except _ApprovalApiError as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return EXIT_ENGINE_ERROR
 
-    try:
-        try:
-            record = svc.resolve_approval(
-                approval_id=args.approval_id,
-                outcome=outcome,
-                reason=args.reason,
-                reviewed_by=args.reviewed_by,
-            )
-        except ApprovalError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return EXIT_USAGE_ERROR
-        except (DatabaseError, sqlite3.Error):
-            print("error: database operation failed", file=sys.stderr)
-            return EXIT_ENGINE_ERROR
-        except Exception:  # pylint: disable=broad-except
-            print("error: internal error", file=sys.stderr)
-            return EXIT_ENGINE_ERROR
-    finally:
-        svc.close()
-
     if args.json:
-        print(json.dumps(_approval_to_cli_dict(record), indent=2, sort_keys=True))
+        print(json.dumps(record, indent=2, sort_keys=True))
     else:
-        reviewer_note = f" by {record['reviewed_by']}" if record.get("reviewed_by") else ""
-        print(f"Escalation {record['escalation_id']} {record['status']}{reviewer_note}.")
+        approval_id = record.get("approval_id") or args.approval_id
+        reviewer = record.get("reviewer")
+        reviewer_note = f" by {reviewer}" if reviewer else ""
+        print(f"Escalation {approval_id} {record.get('status', outcome)}{reviewer_note}.")
     return EXIT_OK
 
 
@@ -626,8 +632,8 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-local
 
     list_parser = approvals_subparsers.add_parser("list", help="List pending approvals")
     list_parser.add_argument(
-        "--db", metavar="PATH", default=None,
-        help="Database path (default: $VOSCUS_DB_PATH or data/voscus.db)",
+        "--api-url", metavar="URL", default=None,
+        help="Voscus API URL (default: $VOSCUS_API_URL)",
     )
     list_parser.add_argument(
         "--limit", type=int, default=100, help="Maximum number of approvals to list (1-1000)",
@@ -647,12 +653,8 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-local
             "--reason", required=True, help="Reason for this decision (required)",
         )
         resolve_parser.add_argument(
-            "--reviewed-by", dest="reviewed_by", default=None, metavar="NAME",
-            help="Self-asserted reviewer label; not an authenticated identity",
-        )
-        resolve_parser.add_argument(
-            "--db", metavar="PATH", default=None,
-            help="Database path (default: $VOSCUS_DB_PATH or data/voscus.db)",
+            "--api-url", metavar="URL", default=None,
+            help="Voscus API URL (default: $VOSCUS_API_URL)",
         )
         resolve_parser.add_argument(
             "--json", action="store_true", help="Print the result as JSON"

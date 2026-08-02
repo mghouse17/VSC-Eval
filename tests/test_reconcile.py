@@ -9,6 +9,7 @@ never dispatched.
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -22,7 +23,12 @@ from voscus.db.operation_ledger import (
     transition,
 )
 from voscus.db.store import connect_db, initialize_db
-from voscus.reconcile import HEARTBEAT_TABLE, Reconciler, main
+from voscus.reconcile import (
+    HEARTBEAT_TABLE,
+    Reconciler,
+    SweepResult,
+    main,
+)
 
 NOW = datetime(2026, 7, 31, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -76,9 +82,20 @@ def test_reconciler_waits_for_migrations(tmp_path):
             " version TEXT PRIMARY KEY, applied_at TEXT)"
         )
         conn.commit()
+        objects_before = conn.execute(
+            "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall()
         reconciler = Reconciler(conn)
         with pytest.raises(MigrationError, match="does not migrate"):
             reconciler.require_schema()
+        objects_after = conn.execute(
+            "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall()
+        assert objects_after == objects_before
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (HEARTBEAT_TABLE,),
+        ).fetchone() is None
     finally:
         conn.close()
 
@@ -358,3 +375,68 @@ def test_cli_refuses_an_older_schema(tmp_path):
     finally:
         conn.close()
     assert main(["--once", "--db", str(db), "--wait-for-schema", "0"]) == 2
+
+# ---------------------------------------------------------------------------
+# Health must reflect whether reconciliation actually worked (Gate 3 item 3)
+# ---------------------------------------------------------------------------
+
+
+def test_sweep_with_row_errors_does_not_update_last_success_at(conn, monkeypatch):
+    """A failing sweep must not stamp success.
+
+    run_once() used to call record_successful_sweep() unconditionally, so a
+    reconciler that errored on every single row still refreshed last_success_at
+    and kept passing its healthcheck — reporting healthy while recovering
+    nothing.
+    """
+    _claim(conn, lease_seconds=60, abandon_seconds=60)
+    clock = _Clock(NOW + timedelta(hours=1))
+    reconciler = Reconciler(conn, clock=clock)
+
+    def _explode(*_args, **_kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(
+        "voscus.reconcile.transition", _explode, raising=True
+    )
+    result = reconciler.run_once()
+
+    assert result.errors, "the row error must be recorded"
+    assert result.succeeded is False
+    assert reconciler.last_successful_sweep() is None, (
+        "a sweep that failed every row must not stamp last_success_at"
+    )
+
+
+def test_health_becomes_unhealthy_after_repeated_failing_sweeps(conn, monkeypatch):
+    clock = _Clock(NOW)
+    reconciler = Reconciler(conn, clock=clock)
+    reconciler.run_once()                      # clean sweep, nothing to do
+    assert reconciler.is_healthy(max_age_seconds=60) is True
+
+    _claim(conn, lease_seconds=60, abandon_seconds=60)
+    conn.commit()
+    clock.advance(hours=1)
+
+    def _explode(*_args, **_kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr("voscus.reconcile.transition", _explode, raising=True)
+    for _ in range(3):
+        assert reconciler.run_once().succeeded is False
+        clock.advance(minutes=5)
+
+    assert reconciler.is_healthy(max_age_seconds=60) is False, (
+        "repeated failing sweeps must age the health signal out"
+    )
+
+
+def test_conflicts_alone_do_not_fail_a_sweep(conn):
+    """Losing a CAS means another worker won — the mechanism working."""
+    result = SweepResult(scanned=1, conflicts=1)
+    assert result.succeeded is True
+
+
+def test_sweep_result_reports_success_in_its_dict(conn):
+    assert SweepResult().as_dict()["succeeded"] is True
+    assert SweepResult(errors=["OperationalError"]).as_dict()["succeeded"] is False

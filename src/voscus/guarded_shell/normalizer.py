@@ -57,6 +57,12 @@ def build_action_and_observation(
 
     payload = {
         "event_source": _CONNECTOR_SOURCE,
+        # See guarded_files.normalizer: the digests make the canonical action a
+        # complete, comparable description of the request and the state it was
+        # assessed against, so a resumed operation cannot be substituted for the
+        # one that was approved (audit Gate 1 item 2).
+        "request_fingerprint": assessment.request_fingerprint,
+        "assessment_fingerprint": assessment.assessment_fingerprint,
         "requested": {
             "operation": "execute",
             "executable": request.executable,

@@ -3,6 +3,10 @@ __pycache__/
 *.py[cod]
 *.pyo
 .pytest_cache/
+# Explicit --basetemp directories created by local/audit test runs
+/.pytest-*/
+/.pytest_*/
+/pytest-*/
 .coverage
 htmlcov/
 coverage.xml
@@ -33,4 +37,3 @@ Thumbs.db
 
 # Runtime database artifacts — generated at runtime, never committed
 data/
-

@@ -166,7 +166,6 @@ class Approvals(Resource):
         self,
         approval_id: str,
         *,
-        reviewer: str,
         reason: str | None = None,
         conditions: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
@@ -174,7 +173,7 @@ class Approvals(Resource):
         """Approve — ``POST /approvals/{id}/approve`` (future server route)."""
         return self._decide(
             approval_id, "approve",
-            reviewer=reviewer, reason=reason, conditions=conditions,
+            reason=reason, conditions=conditions,
             idempotency_key=idempotency_key,
         )
 
@@ -182,14 +181,13 @@ class Approvals(Resource):
         self,
         approval_id: str,
         *,
-        reviewer: str,
         reason: str | None = None,
         idempotency_key: str | None = None,
     ) -> Approval:
         """Reject — ``POST /approvals/{id}/reject``."""
         return self._decide(
             approval_id, "reject",
-            reviewer=reviewer, reason=reason, conditions=None,
+            reason=reason, conditions=None,
             idempotency_key=idempotency_key,
         )
 
@@ -197,7 +195,6 @@ class Approvals(Resource):
         self,
         approval_id: str,
         *,
-        reviewer: str,
         reason: str | None = None,
         idempotency_key: str | None = None,
     ) -> Approval:
@@ -208,7 +205,7 @@ class Approvals(Resource):
         """
         return self._decide(
             approval_id, "cancel",
-            reviewer=reviewer, reason=reason, conditions=None,
+            reason=reason, conditions=None,
             idempotency_key=idempotency_key,
         )
 
@@ -217,12 +214,13 @@ class Approvals(Resource):
         approval_id: str,
         action: str,
         *,
-        reviewer: str,
         reason: str | None,
         conditions: Mapping[str, Any] | None,
         idempotency_key: str | None,
     ) -> Approval:
-        payload: dict[str, Any] = {"reviewer": reviewer}
+        # Reviewer provenance is derived exclusively from the authenticated
+        # operator credential.  It is intentionally not caller supplied.
+        payload: dict[str, Any] = {}
         if reason is not None:
             payload["reason"] = reason
         if conditions is not None:

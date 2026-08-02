@@ -22,7 +22,6 @@ from voscus.db.service import (
     DatabaseService,
     _human_review_from_json,
     _overall_risk_from_json,
-    _rules_from_json,
 )
 from voscus.db.store import (
     DatabaseError,
@@ -1876,31 +1875,6 @@ def test_connect_db_read_only_rejects_write(tmp_path):
 def test_connect_db_read_only_requires_existing_only():
     with pytest.raises(ValueError, match="existing_only"):
         connect_db(":memory:", read_only=True)
-
-
-# --- _rules_from_json --------------------------------------------------------------
-
-
-def test_rules_from_json_accepts_list_of_strings():
-    assert _rules_from_json(json.dumps(["a", "b"])) == ["a", "b"]
-
-
-def test_rules_from_json_accepts_list_of_objects_with_id():
-    assert _rules_from_json(json.dumps([{"id": "a", "effect": "BLOCK"}])) == ["a"]
-
-
-def test_rules_from_json_rejects_malformed():
-    with pytest.raises(DatabaseError):
-        _rules_from_json("{not valid")
-
-
-def test_rules_from_json_rejects_non_list():
-    with pytest.raises(DatabaseError):
-        _rules_from_json(json.dumps({"a": 1}))
-
-
-def test_rules_from_json_none_returns_empty_list():
-    assert _rules_from_json(None) == []
 
 
 # --- _human_review_from_json --------------------------------------------------------

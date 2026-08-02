@@ -74,7 +74,7 @@ def ledger_fingerprint(request: GitHubRequest) -> str:
 def _request_identity(request: GitHubRequest) -> dict[str, Any]:  # pylint: disable=too-many-return-statements
     if isinstance(request, CreatePullRequest):
         return {"title": request.title, "head": request.head, "base": request.base,
-                "draft": request.draft}
+                "draft": request.draft, "expected_head_sha": request.expected_head_sha}
     if isinstance(request, UpdatePullRequest):
         return {"pull_number": request.pull_number, "title": request.title,
                 "body_present": request.body is not None, "state": request.state,

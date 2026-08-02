@@ -11,6 +11,7 @@ The audit reproduced two defects here:
 from __future__ import annotations
 
 import json
+from unittest.mock import patch
 
 import pytest
 
@@ -184,6 +185,35 @@ def test_stored_envelope_contains_no_request_id(app, client):
     _post(client, _payload(), key="idem-6")
     envelope = json.loads(_ledger_rows(app)[0]["outcome_envelope_json"])
     assert "request_id" not in envelope["result"]
+
+
+def test_decision_and_ledger_finalization_are_one_atomic_transaction(client, app):
+    """A terminal-ledger failure rolls back action and decision persistence."""
+    from voscus.routes import decisions as decisions_route  # noqa: PLC0415
+
+    real_transition = decisions_route.ledger_transition
+    calls = 0
+
+    def fail_terminal_transition(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("simulated ledger write outage")
+        return real_transition(*args, **kwargs)
+
+    with patch.object(decisions_route, "ledger_transition", fail_terminal_transition):
+        response = _post(client, _payload(), key="idem-atomic-failure")
+
+    assert response.status_code == 503
+    assert response.get_json()["error"]["code"] == "persistence_unavailable"
+    assert _decision_count(app) == 0
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+    assert conn.execute("SELECT COUNT(*) FROM actions").fetchone()[0] == 0
+    row = _ledger_rows(app)[0]
+    assert row["status"] == "claimed"
+    assert row["lease_owner"] is None
+    assert row["action_id"] is None
+    assert row["decision_id"] is None
 
 
 # ---------------------------------------------------------------------------

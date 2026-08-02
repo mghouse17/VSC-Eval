@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 
+from tests.linkage_support import persist_action_and_decision
 from voscus.db.audit_hash import verify_audit_chain
 from voscus.db.store import _MIGRATIONS_DIR, append_audit_event, connect_db
 
@@ -82,8 +83,13 @@ def test_migration_010_preserves_entire_history():
     }
     assert "010_audit_guarded_fs_events" in version_rows
 
+    # guarded_fs_evaluated fires after persistence, so the linkage matrix
+    # requires its ids. Real rows rather than placeholders: audit_log has
+    # foreign keys to actions/decisions.
+    action_id, decision_id = persist_action_and_decision(conn)
     append_audit_event(
         conn, event_type="guarded_fs_evaluated", actor_type="agent", actor_id="a1",
+        action_id=action_id, decision_id=decision_id,
         metadata={"stage": "evaluated"},
     )
     conn.commit()
@@ -99,9 +105,10 @@ def test_migration_010_is_idempotent_via_initialize_db():
     conn = connect_db(":memory:")
     initialize_db(conn)
     initialize_db(conn)  # second call is a no-op (idempotent)
+    action_id, decision_id = persist_action_and_decision(conn)
     append_audit_event(
         conn, event_type="guarded_fs_executed", actor_type="system", actor_id="x",
-        metadata={},
+        action_id=action_id, decision_id=decision_id, metadata={},
     )
     conn.commit()
     assert verify_audit_chain(conn).valid is True

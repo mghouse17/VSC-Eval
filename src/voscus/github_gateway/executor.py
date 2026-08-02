@@ -13,7 +13,7 @@ persisted.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from voscus.github_gateway import preflight, responses
 from voscus.github_gateway.authorization import CapabilityRegistry, GitHubExecutionCapability
@@ -21,6 +21,7 @@ from voscus.github_gateway.client import GitHubApiResponse, GitHubClient
 from voscus.github_gateway.config import GitHubGatewayConfig
 from voscus.github_gateway.errors import (
     AuthorizationMismatchError,
+    GitHubUpstreamError,
     PreflightStaleError,
 )
 from voscus.github_gateway.models import (
@@ -33,6 +34,7 @@ from voscus.github_gateway.models import (
     TriggerWorkflow,
     UpdatePullRequest,
     UpdateRepositoryContent,
+    WORKFLOW_CORRELATION_INPUT,
 )
 from voscus.github_gateway.observations import stale_reason
 from voscus.github_gateway.preflight import GitHubAssessment
@@ -51,32 +53,61 @@ class ForwardResult:
 class GitHubExecutor:
     """Revalidates + forwards one gateway mutation with a single-use capability."""
 
-    def __init__(self, config: GitHubGatewayConfig, registry: CapabilityRegistry) -> None:
+    def __init__(
+        self, config: GitHubGatewayConfig, registry: CapabilityRegistry, *,
+        active_policy_digest: Callable[[], str],
+    ) -> None:
         self._config = config
         self._registry = registry
+        self._active_policy_digest = active_policy_digest
 
-    def execute(
+    def execute(  # pylint: disable=too-many-arguments
         self,
         request: GitHubRequest,
         capability: GitHubExecutionCapability,
         *,
         actor_id: str,
         client: GitHubClient,
+        workflow_correlation_id: str | None = None,
     ) -> ForwardResult:
         """Claim, revalidate, forward, normalize — consuming the capability always."""
         self._registry.claim(capability)
         try:
+            if self._active_policy_digest() != capability.policy_digest:
+                raise AuthorizationMismatchError(detail="active policy digest changed")
             self._revalidate(request, actor_id, capability, client)
         except Exception:
             self._registry.consume(capability)  # invalidated (R3)
             raise
         try:
-            response = _forward(request, client)
+            response = _forward(
+                request, client,
+                workflow_correlation_id=workflow_correlation_id,
+            )
             responses.raise_for_status(response)
         except Exception:
             self._registry.consume(capability)  # failed (R3)
             raise
         normalized = _normalize(request, response)
+        if (
+            isinstance(request, CreatePullRequest)
+            and request.expected_head_sha is not None
+            and normalized.head_sha != request.expected_head_sha
+        ):
+            self._registry.consume(capability)
+            raise GitHubUpstreamError(
+                detail="created pull request did not bind the expected head",
+                github_request_id=response.request_id,
+            )
+        if (
+            isinstance(request, TriggerWorkflow)
+            and normalized.workflow_run_id is None
+        ):
+            self._registry.consume(capability)
+            raise GitHubUpstreamError(
+                detail="workflow dispatch response omitted its run identity",
+                github_request_id=response.request_id,
+            )
         self._registry.consume(capability)       # consumed on success (R3)
         return ForwardResult(response=response, normalized=normalized)
 
@@ -98,7 +129,10 @@ class GitHubExecutor:
         return fresh
 
 
-def _forward(request: GitHubRequest, client: GitHubClient) -> GitHubApiResponse:  # pylint: disable=too-many-branches,too-many-return-statements
+def _forward(  # pylint: disable=too-many-branches,too-many-return-statements
+    request: GitHubRequest, client: GitHubClient, *,
+    workflow_correlation_id: str | None = None,
+) -> GitHubApiResponse:
     if isinstance(request, CreatePullRequest):
         body = {"title": request.title, "head": request.head, "base": request.base,
                 "draft": request.draft}
@@ -128,7 +162,20 @@ def _forward(request: GitHubRequest, client: GitHubClient) -> GitHubApiResponse:
             body["sha"] = request.expected_sha
         return client.put_content(request.owner, request.repository, request.path, body)
     if isinstance(request, TriggerWorkflow):
-        body = {"ref": request.ref, "inputs": dict(request.inputs)}
+        if (
+            not isinstance(workflow_correlation_id, str)
+            or not workflow_correlation_id.isascii()
+            or not workflow_correlation_id.isprintable()
+            or not 1 <= len(workflow_correlation_id) <= 128
+        ):
+            raise AuthorizationMismatchError(
+                detail="server-owned workflow correlation is missing"
+            )
+        inputs = {
+            **dict(request.inputs),
+            WORKFLOW_CORRELATION_INPUT: workflow_correlation_id,
+        }
+        body = {"ref": request.ref, "inputs": inputs}
         return client.dispatch_workflow(request.owner, request.repository,
                                         request.workflow_id, body)
     if isinstance(request, CreateRelease):

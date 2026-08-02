@@ -123,6 +123,10 @@ def resolving_waiter(conn, db, *, outcome: str) -> ApprovalWaiter:
         db.resolve_approval(
             approval_id=pending[0]["escalation_id"], outcome=outcome,
             reason="operator decision", reviewed_by="approver-1",
+            # Mirrors the authenticated operator API. Authorization refuses
+            # cli_self_asserted / api_self_asserted, so a fixture that used the
+            # default would be approving through a path no execution may use.
+            identity_source="api_authenticated",
         )
         state["resolved"] = True
 

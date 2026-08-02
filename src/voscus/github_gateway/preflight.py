@@ -11,6 +11,7 @@ canonical Action, and computes the request/assessment fingerprints. Raises
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 
 from voscus.engine.action_schema import Action
 from voscus.engine.connector_observation import ConnectorObservation
@@ -21,6 +22,7 @@ from voscus.github_gateway.errors import (
     ContentTooLargeError,
     ExpectedShaRequiredError,
     InvalidRequestError,
+    ObservationUnavailableError,
     UnsupportedOperationError,
 )
 from voscus.github_gateway.fingerprint import assessment_fingerprint, request_fingerprint
@@ -34,6 +36,7 @@ from voscus.github_gateway.models import (
     TriggerWorkflow,
     UpdatePullRequest,
     UpdateRepositoryContent,
+    WORKFLOW_CORRELATION_INPUT,
 )
 from voscus.github_gateway.observations import GitHubObservation, observe
 
@@ -87,6 +90,10 @@ def _validate_structural(  # pylint: disable=too-many-branches
         _require(request.title, "title")
         _validate_head(request.head)
         repository.validate_branch(request.base)
+        if request.expected_head_sha is not None and not re.fullmatch(
+            r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", request.expected_head_sha
+        ):
+            raise InvalidRequestError(detail="expected_head_sha must be a Git object id")
     elif isinstance(request, UpdatePullRequest):
         _require_positive(request.pull_number, "pull_number")
         if request.base is not None:
@@ -113,6 +120,10 @@ def _validate_structural(  # pylint: disable=too-many-branches
             raise UnsupportedOperationError(detail="workflow is not on the dispatch allowlist")
         repository.validate_ref_name(request.ref)
         _validate_inputs(request.inputs)
+        if WORKFLOW_CORRELATION_INPUT in request.inputs:
+            raise InvalidRequestError(
+                detail="the workflow correlation input is server-owned"
+            )
     elif isinstance(request, CreateRelease):
         repository.validate_tag(request.tag_name)
         _require(request.target_commitish, "target_commitish")
@@ -122,9 +133,30 @@ def _validate_structural(  # pylint: disable=too-many-branches
 
 def _validate_post_observation(request: GitHubRequest, observation: GitHubObservation) -> None:
     signals = observation.signals
+    if isinstance(request, CreatePullRequest) and (
+        signals.get("status_unknown") or signals.get("head_status_unknown")
+    ):
+        raise ObservationUnavailableError(
+            detail="the pull-request or head state could not be verified"
+        )
+    if isinstance(request, CreatePullRequest) and signals.get("duplicate_pull"):
+        raise UnsupportedOperationError(
+            detail="an open pull request already exists for this head and base"
+        )
+    if isinstance(request, CreatePullRequest) and signals.get("head_sha_stale"):
+        raise InvalidRequestError(detail="the pull-request head does not match expected_head_sha")
     if isinstance(request, UpdateRepositoryContent):
         if signals.get("overwrite") and request.expected_sha is None:
             raise ExpectedShaRequiredError()
+    if isinstance(request, TriggerWorkflow):
+        if signals.get("status_unknown"):
+            raise ObservationUnavailableError(
+                detail="the workflow correlation contract could not be verified"
+            )
+        if signals.get("correlation_contract") is not True:
+            raise UnsupportedOperationError(
+                detail="workflow must implement the Voscus correlation contract"
+            )
     if isinstance(request, CreateRelease) and signals.get("duplicate_release"):
         raise UnsupportedOperationError(detail="a release already exists for this tag")
 

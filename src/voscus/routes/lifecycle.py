@@ -1,0 +1,304 @@
+"""Authenticated persistent Session and Run lifecycle HTTP routes."""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+from flask import Blueprint, current_app, jsonify, request
+
+from voscus.db.lifecycle_service import (
+    LifecycleConflictError,
+    LifecycleNotFoundError,
+    LifecycleTransitionError,
+    SessionRunLifecycleService,
+)
+from voscus.db.operation_ledger import ReservedScopeError, normalize_project_scope
+from voscus.domain_model.common import DomainModelError
+from voscus.domain_model.enums import RunStatus, SessionStatus
+from voscus.payload_safety import assess_payload_safety
+from voscus.routes.support import (
+    check_agent_api_key,
+    inject_request_id,
+    load_json_object_request,
+    request_id_error,
+    resolve_header_request_id,
+)
+
+lifecycle_blueprint = Blueprint("lifecycle", __name__)
+
+
+class _BadRequest(ValueError):
+    pass
+
+
+def _context():
+    request_id, _present, rid_error = resolve_header_request_id()
+    if rid_error is not None:
+        return None, None, None, rid_error
+    auth = check_agent_api_key()
+    if auth.error is not None:
+        return None, None, None, inject_request_id(auth.error, request_id)
+    assert auth.principal is not None
+    supplied_scope = request.headers.get("X-Voscus-Project-ID")
+    try:
+        normalize_project_scope(supplied_scope)
+    except ReservedScopeError:
+        return None, None, None, request_id_error(
+            400, "invalid_project_scope", "Project scope is invalid", request_id,
+        )
+    service = current_app.config.get("VOSCUS_LIFECYCLE_SERVICE")
+    if not isinstance(service, SessionRunLifecycleService):
+        return None, None, None, request_id_error(
+            503, "lifecycle_unavailable", "Lifecycle service is unavailable", request_id,
+        )
+    return request_id, auth.principal.id, supplied_scope, None
+
+
+def _operation_key(request_id: str):
+    key = request.headers.get("Idempotency-Key", "").strip()
+    if not key:
+        return None, request_id_error(
+            400, "idempotency_key_required", "Idempotency-Key is required", request_id,
+        )
+    if len(key) > 256 or not key.isascii() or not key.isprintable():
+        return None, request_id_error(
+            400, "invalid_idempotency_key", "Idempotency-Key is invalid", request_id,
+        )
+    return key, None
+
+
+def _load(request_id: str, *, required: tuple[str, ...], allowed: set[str]):
+    loaded = load_json_object_request(required_fields=required)
+    if loaded.error is not None:
+        return None, inject_request_id(loaded.error, request_id)
+    data = loaded.data
+    assert data is not None
+    if set(data) - allowed:
+        return None, request_id_error(
+            400, "invalid_request", "Request contains unsupported fields", request_id,
+        )
+    verdict = assess_payload_safety(data)
+    if not verdict.safe:
+        return None, request_id_error(
+            400, verdict.code or "unsafe_payload",
+            verdict.message or "Request payload is unsafe", request_id,
+        )
+    return data, None
+
+
+def _required_string(data: dict[str, Any], field: str) -> str:
+    value = data.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise _BadRequest(f"{field} must be a non-empty string")
+    if len(value) > 4096:
+        raise _BadRequest(f"{field} must not exceed 4096 characters")
+    return value
+
+
+def _metadata(data: dict[str, Any]) -> dict[str, Any]:
+    value = data.get("metadata", {})
+    if not isinstance(value, dict):
+        raise _BadRequest("metadata must be a JSON object")
+    return dict(value)
+
+
+def _session_body(session, request_id: str) -> dict[str, Any]:
+    return {
+        "session_id": session.session_id,
+        "agent_name": session.actor.agent_name or session.actor.actor_id,
+        "status": session.status.value,
+        "started_at": session.started_at.isoformat(),
+        "completed_at": session.ended_at.isoformat() if session.ended_at else None,
+        "metadata": dict(session.metadata),
+        "request_id": request_id,
+    }
+
+
+def _run_body(run, objective: str, summary: str | None, request_id: str) -> dict[str, Any]:
+    return {
+        "run_id": run.run_id, "session_id": run.session_id,
+        "objective": objective, "status": run.status.value,
+        "started_at": run.started_at.isoformat() if run.started_at else None,
+        "completed_at": run.completed_at.isoformat() if run.completed_at else None,
+        "summary": summary, "metadata": dict(run.metadata), "request_id": request_id,
+    }
+
+
+def _error(exc: Exception, request_id: str):
+    if isinstance(exc, LifecycleNotFoundError):
+        return request_id_error(404, "lifecycle_not_found", "Resource not found", request_id)
+    if isinstance(exc, LifecycleConflictError):
+        return request_id_error(
+            409, "idempotency_conflict", "Idempotency key conflicts with prior intent",
+            request_id,
+        )
+    if isinstance(exc, LifecycleTransitionError):
+        return request_id_error(
+            409, "invalid_lifecycle_transition", "Lifecycle transition is not allowed",
+            request_id,
+        )
+    if isinstance(exc, _BadRequest):
+        return request_id_error(400, "invalid_request", str(exc), request_id)
+    if isinstance(exc, (DomainModelError, ValueError)):
+        return request_id_error(
+            400, "invalid_request", "Request fields failed validation", request_id,
+        )
+    return request_id_error(
+        503, "lifecycle_persistence_unavailable",
+        "Lifecycle persistence is temporarily unavailable", request_id,
+    )
+
+
+@lifecycle_blueprint.post("/sessions")
+def start_session():
+    request_id, agent_id, scope, context_error = _context()
+    if context_error is not None:
+        return context_error
+    assert request_id is not None and agent_id is not None
+    key, key_error = _operation_key(request_id)
+    if key_error is not None:
+        return key_error
+    data, data_error = _load(
+        request_id, required=("agent_name",), allowed={"agent_name", "metadata"},
+    )
+    if data_error is not None:
+        return data_error
+    assert data is not None and key is not None
+    try:
+        service = current_app.config["VOSCUS_LIFECYCLE_SERVICE"]
+        session, created = service.start_session(
+            agent_id=agent_id, project_scope=scope,
+            agent_name=_required_string(data, "agent_name"), metadata=_metadata(data),
+            operation_key=key,
+        )
+    except (LifecycleConflictError, LifecycleTransitionError, DomainModelError,
+            _BadRequest, ValueError, sqlite3.Error) as exc:
+        return _error(exc, request_id)
+    response = jsonify(_session_body(session, request_id))
+    response.status_code = 201 if created else 200
+    response.headers["Location"] = f"/sessions/{session.session_id}"
+    return response
+
+
+@lifecycle_blueprint.get("/sessions/<session_id>")
+def get_session(session_id: str):
+    request_id, agent_id, scope, context_error = _context()
+    if context_error is not None:
+        return context_error
+    assert request_id is not None and agent_id is not None
+    try:
+        session = current_app.config["VOSCUS_LIFECYCLE_SERVICE"].get_session(
+            session_id, agent_id=agent_id, project_scope=scope,
+        )
+    except (LifecycleNotFoundError, DomainModelError, sqlite3.Error) as exc:
+        return _error(exc, request_id)
+    return jsonify(_session_body(session, request_id)), 200
+
+
+@lifecycle_blueprint.patch("/sessions/<session_id>")
+def complete_session(session_id: str):
+    request_id, agent_id, scope, context_error = _context()
+    if context_error is not None:
+        return context_error
+    assert request_id is not None and agent_id is not None
+    key, key_error = _operation_key(request_id)
+    if key_error is not None:
+        return key_error
+    data, data_error = _load(request_id, required=("status",), allowed={"status"})
+    if data_error is not None:
+        return data_error
+    assert data is not None and key is not None
+    try:
+        status = SessionStatus(_required_string(data, "status"))
+        session = current_app.config["VOSCUS_LIFECYCLE_SERVICE"].complete_session(
+            session_id, agent_id=agent_id, project_scope=scope,
+            status=status, operation_key=key,
+        )
+    except (LifecycleConflictError, LifecycleNotFoundError, LifecycleTransitionError,
+            DomainModelError, _BadRequest, ValueError, sqlite3.Error) as exc:
+        return _error(exc, request_id)
+    return jsonify(_session_body(session, request_id)), 200
+
+
+@lifecycle_blueprint.post("/sessions/<session_id>/runs")
+def start_run(session_id: str):  # pylint: disable=too-many-locals
+    request_id, agent_id, scope, context_error = _context()
+    if context_error is not None:
+        return context_error
+    assert request_id is not None and agent_id is not None
+    key, key_error = _operation_key(request_id)
+    if key_error is not None:
+        return key_error
+    data, data_error = _load(
+        request_id, required=("objective",), allowed={"objective", "metadata"},
+    )
+    if data_error is not None:
+        return data_error
+    assert data is not None and key is not None
+    try:
+        service = current_app.config["VOSCUS_LIFECYCLE_SERVICE"]
+        run, created = service.start_run(
+            session_id, agent_id=agent_id, project_scope=scope,
+            objective=_required_string(data, "objective"), metadata=_metadata(data),
+            operation_key=key,
+        )
+        run, objective, summary = service.get_run(
+            run.run_id, agent_id=agent_id, project_scope=scope,
+        )
+    except (LifecycleConflictError, LifecycleNotFoundError, LifecycleTransitionError,
+            DomainModelError, _BadRequest, ValueError, sqlite3.Error) as exc:
+        return _error(exc, request_id)
+    response = jsonify(_run_body(run, objective, summary, request_id))
+    response.status_code = 201 if created else 200
+    response.headers["Location"] = f"/runs/{run.run_id}"
+    return response
+
+
+@lifecycle_blueprint.get("/runs/<run_id>")
+def get_run(run_id: str):
+    request_id, agent_id, scope, context_error = _context()
+    if context_error is not None:
+        return context_error
+    assert request_id is not None and agent_id is not None
+    try:
+        run, objective, summary = current_app.config[
+            "VOSCUS_LIFECYCLE_SERVICE"
+        ].get_run(run_id, agent_id=agent_id, project_scope=scope)
+    except (LifecycleNotFoundError, DomainModelError, sqlite3.Error) as exc:
+        return _error(exc, request_id)
+    return jsonify(_run_body(run, objective, summary, request_id)), 200
+
+
+@lifecycle_blueprint.patch("/runs/<run_id>")
+def complete_run(run_id: str):
+    request_id, agent_id, scope, context_error = _context()
+    if context_error is not None:
+        return context_error
+    assert request_id is not None and agent_id is not None
+    key, key_error = _operation_key(request_id)
+    if key_error is not None:
+        return key_error
+    data, data_error = _load(
+        request_id, required=("status",), allowed={"status", "summary"},
+    )
+    if data_error is not None:
+        return data_error
+    assert data is not None and key is not None
+    try:
+        status = RunStatus(_required_string(data, "status"))
+        summary = data.get("summary")
+        if summary is not None and not isinstance(summary, str):
+            raise _BadRequest("summary must be a string or null")
+        if isinstance(summary, str) and len(summary) > 4096:
+            raise _BadRequest("summary must not exceed 4096 characters")
+        run, objective, stored_summary = current_app.config[
+            "VOSCUS_LIFECYCLE_SERVICE"
+        ].complete_run(
+            run_id, agent_id=agent_id, project_scope=scope, status=status,
+            summary=summary, operation_key=key,
+        )
+    except (LifecycleConflictError, LifecycleNotFoundError, LifecycleTransitionError,
+            DomainModelError, _BadRequest, ValueError, sqlite3.Error) as exc:
+        return _error(exc, request_id)
+    return jsonify(_run_body(run, objective, stored_summary, request_id)), 200

@@ -14,6 +14,7 @@ import base64
 import json
 from dataclasses import dataclass
 from typing import Any, Mapping
+from urllib.parse import urlencode
 
 from voscus.github_gateway.auth import GitHubCredential
 from voscus.github_gateway.config import GitHubGatewayConfig
@@ -29,7 +30,7 @@ from voscus.transport import (
 __all__ = ["GitHubClient", "GitHubApiResponse"]
 
 # Owned in ONE place so an API-version bump is a single-line change (D7).
-_API_VERSION = "2022-11-28"
+_API_VERSION = "2026-03-10"
 _ACCEPT = "application/vnd.github+json"
 _USER_AGENT = "voscus-github-gateway"
 
@@ -93,6 +94,12 @@ class GitHubClient:
     def get_pull_request(self, owner: str, repo: str, number: int) -> GitHubApiResponse:
         return self._send("GET", f"/repos/{owner}/{repo}/pulls/{number}")
 
+    def list_pull_requests(
+        self, owner: str, repo: str, *, head: str, base: str,
+    ) -> GitHubApiResponse:
+        query = urlencode({"state": "open", "head": head, "base": base})
+        return self._send("GET", f"/repos/{owner}/{repo}/pulls?{query}")
+
     def get_branch(self, owner: str, repo: str, branch: str) -> GitHubApiResponse:
         return self._send("GET", f"/repos/{owner}/{repo}/branches/{branch}")
 
@@ -106,6 +113,21 @@ class GitHubClient:
 
     def get_workflow(self, owner: str, repo: str, workflow_id: str) -> GitHubApiResponse:
         return self._send("GET", f"/repos/{owner}/{repo}/actions/workflows/{workflow_id}")
+
+    def get_workflow_run(self, owner: str, repo: str, run_id: int) -> GitHubApiResponse:
+        return self._send("GET", f"/repos/{owner}/{repo}/actions/runs/{run_id}")
+
+    def list_workflow_runs(
+        self, owner: str, repo: str, workflow_id: str, *, branch: str,
+    ) -> GitHubApiResponse:
+        query = urlencode({
+            "event": "workflow_dispatch", "branch": branch,
+            "per_page": "100",
+        })
+        return self._send(
+            "GET",
+            f"/repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs?{query}",
+        )
 
     def get_release_by_tag(self, owner: str, repo: str, tag: str) -> GitHubApiResponse:
         return self._send("GET", f"/repos/{owner}/{repo}/releases/tags/{tag}")

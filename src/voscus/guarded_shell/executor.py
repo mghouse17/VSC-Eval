@@ -60,10 +60,12 @@ class ShellExecutor:
         config: GuardedShellConfig,
         registry: CapabilityRegistry,
         *,
+        active_policy_digest: Callable[[], str],
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._config = config
         self._registry = registry
+        self._active_policy_digest = active_policy_digest
         self._clock = clock or (lambda: datetime.now(UTC))
         self._controller = ProcessController(config)
 
@@ -79,6 +81,8 @@ class ShellExecutor:
         """Claim, revalidate, spawn (bounded/contained), and audit one command."""
         self._registry.claim(capability)
         try:
+            if self._active_policy_digest() != capability.policy_digest:
+                raise AuthorizationMismatchError(detail="active policy digest changed")
             fresh = self._revalidate(request, actor, capability, git_inspector)
         except Exception as exc:
             self._registry.release(capability)  # nothing spawned
@@ -233,7 +237,8 @@ class ShellExecutor:
         append_audit_event(
             conn, event_type=event_type,
             actor_type=actor.actor_type if actor.actor_type in _ACTOR_TYPES else "system",
-            actor_id=actor.actor_id, action_id=None,
+            actor_id=actor.actor_id,
+            action_id=capability.action_id, decision_id=capability.decision_id,
             decision=capability.decision, metadata=metadata,
         )
 
@@ -251,7 +256,8 @@ class ShellExecutor:
                 actor_type=(
                     actor.actor_type if actor.actor_type in _ACTOR_TYPES else "system"
                 ),
-                actor_id=actor.actor_id, action_id=None,
+                actor_id=actor.actor_id,
+                action_id=capability.action_id, decision_id=capability.decision_id,
                 decision=capability.decision, metadata=metadata,
             )
             conn.commit()

@@ -28,6 +28,8 @@ __all__ = [
     "NoStagedChangesError",
     "RemoteUnverifiedError",
     "RemoteNotConfiguredError",
+    "UnsafeRemoteError",
+    "UnsafeGitConfigurationError",
     "OperationBlockedError",
     "AuthorizationRequiredError",
     "AuthorizationMismatchError",
@@ -121,6 +123,20 @@ class RemoteNotConfiguredError(GuardedGitError):
     _default_message = "The requested remote is not configured."
 
 
+class UnsafeRemoteError(GuardedGitError):
+    """The effective push URL uses an unapproved transport or host."""
+
+    code = "unsafe_remote"
+    _default_message = "The configured Git remote is not permitted."
+
+
+class UnsafeGitConfigurationError(GuardedGitError):
+    """Repository configuration can redirect or execute Git behavior."""
+
+    code = "unsafe_git_configuration"
+    _default_message = "The repository contains unsafe Git configuration."
+
+
 class OperationBlockedError(GuardedGitError):
     """The policy pipeline returned BLOCK for the operation."""
 
@@ -129,10 +145,12 @@ class OperationBlockedError(GuardedGitError):
 
 
 class AuthorizationRequiredError(GuardedGitError):
-    """The decision is ESCALATE; an approver-issued capability is required.
+    """The decision is ESCALATE; a persisted approval must be resolved first.
 
-    Carries the pending preflight assessment so a trusted approver can mint a
-    capability.
+    ``approval_id`` is the escalation an operator resolves through the
+    authenticated approvals API; the caller then re-invokes the SAME operation
+    with ``approval_id=``. ``assessment`` is the pending preflight assessment,
+    kept for diagnostics and correlation — it confers no authority.
     """
 
     code = "authorization_required"
@@ -144,8 +162,10 @@ class AuthorizationRequiredError(GuardedGitError):
         *,
         detail: str | None = None,
         assessment: object | None = None,
+        approval_id: str | None = None,
     ) -> None:
         self.assessment = assessment
+        self.approval_id = approval_id
         super().__init__(public_message, detail=detail)
 
 

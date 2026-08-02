@@ -20,6 +20,7 @@ from __future__ import annotations
 import subprocess  # nosec B404 - fixed argv, no shell
 import sys
 import tempfile
+from uuid import uuid4
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -79,7 +80,10 @@ def _operator_waiter(conn, db: DatabaseService, *, outcome: str) -> ApprovalWait
         escalation_id = db.list_pending_approvals()[0]["escalation_id"]
         print(f"    [operator] resolving escalation {escalation_id} -> {outcome}")
         db.resolve_approval(approval_id=escalation_id, outcome=outcome,
-                            reason=f"demo operator {outcome}", reviewed_by="operator-1")
+                            reason=f"demo operator {outcome}", reviewed_by="operator-1",
+                            # What the authenticated /approvals API records;
+                            # authorization refuses self-asserted provenance.
+                            identity_source="api_authenticated")
         done["resolved"] = True
 
     return ApprovalWaiter(conn, sleep=operator_acts)
@@ -110,7 +114,9 @@ def _make_repo(root: Path) -> tuple[Path, Path]:
 def _run(db, executions, connector, request, *, operator: str | None = None):
     waiter = _operator_waiter(executions.connection, db, outcome=operator) if operator else None
     runtime = AgentRuntime(db, executions, waiter=waiter, executor_id="git-demo")
-    return runtime.execute(connector, request, CONTEXT)
+    return runtime.execute(
+        connector, request, CONTEXT, operation_key=f"git-demo-{uuid4()}"
+    )
 
 
 def main() -> int:  # pylint: disable=too-many-locals

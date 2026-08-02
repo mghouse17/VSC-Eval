@@ -151,9 +151,11 @@ payload dot-path field:
 | `payload.observed.secret_detected` | git, filesystem | `git-block-secret-in-diff`, `fs-block-secret-in-write` → **BLOCK** |
 | `payload.observed.sensitive_path_touched` | git | `git-approval-sensitive-path` → **ESCALATE** |
 | `payload.observed.scan_truncated` | git | `git-approval-scan-truncated` → **ESCALATE** |
-| `payload.observed.force_push` | shell | `shell-approval-force-push` → **ESCALATE** |
-| `payload.observed.history_rewrite` | shell | `shell-approval-history-rewrite` → **ESCALATE** |
 | `payload.observed.large_deletion` | git | `git-warn-large-deletion` → **WARN** |
+
+Git mutations submitted through the generic shell are structurally denied before
+policy evaluation. Typed guarded Git commit/push requests continue to expose their
+own observed history-rewrite and force-push facts to `git.yaml`.
 
 See [trusted-observers.md](trusted-observers.md) for the complete field list,
 `source_kind` emission rules, and configuration.

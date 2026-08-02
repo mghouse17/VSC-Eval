@@ -6,9 +6,351 @@ guarded filesystem/shell/Git operations, GitHub gateway, observer, policy,
 audit, persistence, SDK, failure handling, and release exit criteria.  
 **Method:** Static trace, targeted adversarial probes, demos, focused suites,
 full test suite, coverage, lint, and deployment-composition review.  
-**Change policy:** Audit only. No product remediation was implemented.
+**Original change policy:** The 2026-07-31 audit was audit-only. This document
+was reassessed on 2026-08-01 after remediation work; the original evidence is
+preserved below for traceability.
+**Remediation reassessment:** 2026-08-02
+**Code snapshot:** commit `37ed3c7` plus the current uncommitted Gate 1-3 worktree
+changes. Items marked "working tree" are implemented and tested but not yet
+committed.
 
-## Executive verdict
+## 2026-08-01 remediation reassessment
+
+The 2026-08-02 workflow-dispatch correlation remediation is covered by the
+broader GitHub gateway/recovery group: **145 passed in 22.88s**. Touched-source
+lint remains **10.00/10**, and `git diff --check` reports no whitespace errors.
+
+### Continuation verification (2026-08-01)
+
+The subsequent working-tree remediation batch was verified with one isolated,
+non-concurrent pytest process: **252 passed in 70.94s**. Pylint remains
+**10.00/10**. Verified changes in this batch are:
+
+- `/decisions` decision persistence and terminal ledger finalization are one
+  transaction; injected terminal-ledger failure rolls back both and releases
+  the key for retry while returning 503.
+- `AgentRuntime` persists ambiguous post-dispatch reporting outcomes as
+  `unknown` in a separate recovery transaction without redispatch.
+- atomic migration 020 owns reconciler heartbeat state; constructor and health
+  checks do no schema writes before the schema gate.
+- all connectors use one complete canonical policy digest and revalidate it
+  immediately before dispatch.
+- observer `max_files` is enforced with fail-closed incomplete-scan evidence.
+- per-operator credentials record the authenticated operator identity; the
+  legacy shared admin credential is explicitly stored as shared provenance.
+- `POST /executions/{execution_id}/retry` is live, authenticated,
+  ownership-checked, and requires an idempotency key.
+- migrations 021/022 add GitHub gateway leases, fencing, durable `unknown`,
+  provider correlation, and content-safe desired-state evidence. Expired
+  pre-dispatch work has exactly one replacement owner; stale owners and
+  post-dispatch work cannot redispatch. The former strict capability-recovery
+  xfail is now a normal passing regression.
+- GitHub success reporting and ledger finalization now share an owned
+  transaction. A transport timeout or injected terminal-persistence failure
+  leaves both the execution and gateway ledger durably `unknown`.
+- `AgentRuntime` and every filesystem, shell, and Git facade boundary require a
+  caller operation key. Mutations claim the scoped operation ledger before
+  stateful preflight, replay terminal safe envelopes, reject fingerprint
+  conflicts, fence expired pre-dispatch owners, and never redispatch an
+  `unknown` outcome. The canonical ledger links action, decision, approval, and
+  execution; audit stores only the key digest, and raw file/shell content is
+  excluded.
+- `/recovery/operations` now provides dual-authenticated, principal/project-
+  scoped list, inspect, conservative reconcile, and bounded-evidence resolution
+  for unified-ledger UNKNOWN/stuck work. Reads and mutations are audited under
+  the named operator; the shared legacy credential is refused. Agent execution
+  routes can no longer self-reconcile caller-asserted outcomes. Migration 023
+  widens the audit vocabulary without rewriting hash history.
+- `voscus approvals` now calls the authenticated Approval Lifecycle API. It no
+  longer accepts `--db` or `--reviewed-by`, never opens SQLite, and sources the
+  operator credential from `VOSCUS_OPERATOR_KEY` rather than command arguments.
+- migration 024 scopes GitHub gateway idempotency by principal, project, and
+  caller key, derives a collision-safe execution key, and isolates unlinked
+  history. GitHub UNKNOWN/stuck rows now participate in the dual-authenticated
+  recovery API through opaque references with atomic execution/ledger resolution.
+- terminal recovery resolution now fails closed unless a server-owned evidence
+  verifier attests the bounded descriptor. A named operator's assertion is no
+  longer treated as proof; missing or rejected verification preserves UNKNOWN.
+- the production composition now builds `github-read-verifier-v1` when the
+  server owns a GitHub credential and repository allowlist. Fixed GET resolvers
+  cover PR update/merge, branch deletion, content update, and release creation;
+  create-PR now uses a verified-empty head/base preflight plus an exact unique
+  desired-state match. Workflow dispatch verifies a required correlation contract
+  in the remote YAML, persists and injects a server-owned correlation before the
+  mutation, stores a returned provider run ID when available, and can recover a
+  lost response from exactly one matching workflow/ref/event/run title.
+- atomic migration 025 adds lease owner/expiry, heartbeat, absolute deadline,
+  and monotonic fencing state to general executions. AgentRuntime and GitHub
+  governed dispatch now claim before start and use fenced terminal CAS. An
+  expired pre-dispatch owner may be replaced; expired post-dispatch work is
+  never reclaimed and is reconciled to `unknown` without redispatch.
+- authenticated execution claim and heartbeat endpoints enforce action
+  ownership and return only the owner/token plus server-owned timing state.
+  Dispatch-capable HTTP transitions require that fenced reference, and the SDK
+  now composes create/authorize/claim/start and carries the lease into terminal
+  result reporting.
+- file-backed AgentRuntime and GitHub gateway dispatch now run automatic renewal
+  on a separately created, thread-owned SQLite connection. Execution plus outer
+  operation/gateway ledger leases advance during slow connector/provider calls;
+  forced fencing is detected before terminal persistence and the result is
+  quarantined as `unknown`.
+
+The GitHub gateway/recovery/migration regression set adds **70 passed in
+13.37s**. The outer-idempotency/runtime/facade group is **143 passed in
+123.68s**; the shared operation-ledger/reconciler group is **87 passed in
+20.89s**. Full source lint remains **10.00/10** and `git diff --check` is clean.
+
+The operator/recovery regression group is **195 passed in 20.42s**, and all CLI
+suites are **91 passed in 23.35s**.
+
+The scoped GitHub recovery/migration/audit group is **173 passed in 22.60s**.
+
+The concrete GitHub verifier/recovery/migration/audit group is **226 passed in
+24.86s**; full source lint remains **10.00/10**.
+
+The focused general-execution lease and migration group is **9 passed in
+1.85s**. The broader execution/reconciler regression group is **116 passed, 1
+skipped in 20.19s**, and the runtime/GitHub/facade integration group is **64
+passed in 46.61s**.
+
+The authenticated remote-worker HTTP/SDK contract group is **97 passed in
+28.73s**. The subsequent execution, reconciler, runtime, GitHub, capability,
+and outer-idempotency regression group is **171 passed, 1 skipped in 87.86s**.
+The complete SDK suite is **152 passed in 11.82s**. Full source lint remains
+**10.00/10**.
+
+The automatic runtime/GitHub heartbeat adversarial tests are **4 passed in
+6.36s**; the related runtime, gateway, lease, and fencing regression group is
+**51 passed in 17.66s**. The final heartbeat plus HTTP/live-SDK integration run
+is **54 passed in 14.38s**.
+
+The authenticated guarded filesystem/shell/Git HTTP and standalone SDK contract
+group is **9 passed in 2.85s**; the touched source lint group is **10.00/10**.
+
+The guarded Git transport/config adversarial group is **19 passed in 18.53s**.
+After frozen-index/ref-CAS hardening, the complete guarded Git suite is **74 passed
+in 214.90s** and the final executor/preflight/policy group is **39 passed in
+145.97s**.
+Effective push URLs now require server-allowlisted protocols and hosts before any
+remote access; local/file/ext transports, URL rewrites, unsafe repository config,
+ambient Git config injection, helpers, and post-authorization config changes fail
+closed. Commits now execute from the exact approved tree through a private index,
+`commit-tree`, and expected-old `update-ref`. Late staging is excluded without
+being lost, concurrent ref movement cannot be overwritten, amend parents are
+capability-bound immutable OIDs, repository author identity is ignored, and
+attributes/hooks/external drivers are outside the execution path.
+
+The GitHub attribution-focused recovery group is **65 passed in 5.52s**. It covers
+unique create-PR recovery, duplicate refusal, exact workflow-run recovery, and the
+crash after provider success but before terminal ledger persistence.
+The broader GitHub gateway/recovery regression group is **144 passed in 22.27s**.
+
+The strengthened containment configuration/negative-authority group is **17
+passed, 2 Docker tests deselected in 4.93s**. After Docker Desktop became
+available, the isolated Compose validation and live containment proof were run
+cleanly against Docker Engine 29.6.2 and Compose 5.3.1: **2 passed, 17 deselected
+in 61.56s**. Project-scoped teardown also proved that no containment containers,
+volumes, or images remained. The same executions are owned by a separate mandatory
+`docker-containment` CI job that first requires a working daemon and Compose. A
+dependent `phase1-release-evidence` job now implements the six-case Gate 5 record;
+a green Actions execution and required-check branch-protection setting remain
+external evidence.
+
+The next workflow implementation batch closed two concrete composition gaps.
+The standalone SDK now has a distinct named-operator client that emits the
+operator credential header (and dual agent authentication only for recovery),
+approval resolution no longer sends a caller-asserted reviewer, and typed
+recovery list/inspect/observe-evidence/reconcile/resolve resources are available. Guarded Git now
+offers an authenticated `stage` operation for explicit regular-file paths. It
+always escalates, binds exact file digests/modes plus the prior index digest,
+uses Git's exclusive index lock, disables filters, rejects concurrent index
+movement, and verifies the installed staged bytes. Shell `git add` remains
+denied. A credential-blind resumable agent runner now composes session/run,
+write/read, verification, stage, commit, push, and create-PR with stable outer
+keys, while a separate operator runner resolves approval. The focused workflow,
+operator SDK, staging route/facade, and guarded SDK group is **12 passed in
+6.11s**. The broader guarded Git group is **79 passed in 335.36s**, the complete
+SDK suite is **160 passed in 14.19s**, and touched-source lint is **10.00/10**.
+The rebuilt live Docker containment proof also remains green: **2 passed, 17
+deselected in 65.35s**, followed by an empty project-scoped container, volume,
+and image inventory.
+
+This does **not** close the release gate. Meaningful brokered Git mutation
+coverage, production containment, and the real disposable GitHub workflow are
+now implemented and executed. The live run completed edit/test/stage/commit/
+push/create-PR through two authenticated approval/restart boundaries, preserved
+complete linkage, and replayed without another commit or PR. Production-shaped
+post-PR reporting-crash recovery, pre-dispatch GitHub outage retry, database/API
+outage replay, concurrent terminal replay, and synchronized in-flight duplicate
+execution now also pass locally. The release-evidence job and hash-bound manifest
+are implemented. The workflow pre-response attribution gap is closed for workflows
+that satisfy the enforced correlation contract. Remaining work is a green Actions
+artifact and required-check branch-protection record.
+
+### Current verdict
+
+**NO — Phase 1 is still not enforcement-ready, but the original critical code
+defects and most high/medium defects are now remediated in the working tree.**
+
+The runnable baseline is repaired, the standalone self-approval API has been
+removed in the current working tree, approvals are bound to persisted governance
+state and consumed once, SQLite and migrations have a substantially stronger
+durability substrate, governed connector audit events carry relational
+linkage, and runtime/facade mutations now have durable outer-operation replay.
+Those changes materially improve the control plane.
+
+The production application now exposes the GitHub gateway and authenticated
+guarded filesystem/shell/Git executor surfaces with standalone typed SDK clients.
+Workflow dispatch now fails closed unless the remote workflow implements the
+server-owned correlation-input/run-name contract; a lost provider response can be
+resolved from one exact read-only run match without redispatch. The release gate
+remains blocked because the completed failure/duplicate matrix has not yet been
+captured by the mandatory release runner. The real edit/test/commit/push/PR workload,
+authenticated approval/restart sequence, terminal replay, linkage verification,
+and credential-persistence scan have now passed.
+
+Status meanings in this reassessment:
+
+- **Remediated:** implemented in the inspected code and covered by a targeted
+  regression test.
+- **Partial:** useful implementation exists, but the original assurance claim is
+  not yet established end to end.
+- **Open:** the original finding remains materially true.
+
+### Original release-blocker status
+
+| Finding | Current status | Current evidence and remaining work |
+|---|---|---|
+| P1-01 — Standalone self-approval | **Remediated (working tree)** | Filesystem, shell, and Git facades no longer expose public `authorize(approver=...)` or caller-provided `capability=` paths. They delegate to `AgentRuntime`; escalation returns a persisted `approval_id`, and resumption consumes an authenticated approved record. Capability recovery is implemented for the runtime. Gateway recovery remains dependent on execution/gateway leases and is tracked under P1-06. |
+| P1-02 — Python 3.12 identifier failure | **Remediated (committed)** | Core now has a portable RFC 9562 UUIDv7 generator. CI runs Python 3.12, triggers on both `main` and `master`, builds the image, and runs `scripts/container_smoke.py` inside it. |
+| P1-03 — GitHub gateway absent from production composition | **Remediated (working tree)** | The application composes `GitHubGateway`, a server-owned credential, shared bounded transport, and GET-only recovery verifier only when token plus repository allowlist are configured. Authenticated `POST /github/operations` exposes exactly seven typed mutations, requires outer idempotency, binds actor/project server-side, and returns persisted approval linkage without blocking. The standalone SDK implements the same closed typed surface. Route, SDK, production-composition, real-gateway approval/resume tests, and a disposable public GitHub push/PR proof pass. |
+| P1-04 — Decision retries not idempotent | **Remediated (working tree)** | `/decisions` requires `Idempotency-Key`, detects fingerprint conflicts, and replays terminal envelopes. Decision persistence and claimed-to-responded ledger finalization share one owned transaction; injected finalization failure rolls both back, releases the claim, and returns 503. |
+| P1-05 — Runtime retries can duplicate mutation | **Remediated (working tree)** | `AgentRuntime.execute()` and all filesystem, shell, and Git facade methods require a caller operation key. Mutations claim a principal/project/connector-scoped ledger before preflight, reuse the key for execution idempotency, replay terminal safe envelopes, reject conflicting fingerprints, fence expired pre-dispatch owners, and preserve `unknown` without redispatch. GitHub separately requires and durably claims its gateway key. |
+| P1-06 — Unknown outcomes/recovery | **Partial** | Runtime and GitHub ambiguity durably transition to `unknown` without redispatch. Unified and GitHub ledgers have authenticated, audited, ownership-scoped operator APIs and atomic evidence resolution; GitHub idempotency is principal/project scoped. General execution ownership is durable and fenced in governed runtime/gateway and authenticated HTTP/SDK paths, with deadline reconciliation that never reclaims dispatched work. File-backed runtime and gateway connector calls automatically renew execution plus ledger ownership. Create-PR recovery requires an empty exact-pair preflight and one exact desired-state match. Workflow dispatch requires a verified correlation contract, persists its server-owned token before mutation, and resolves a lost response only from one exact matching run. Broader per-mutation crash-window evidence remains incomplete. |
+| P1-07 — Agents can bypass the control point | **Remediated (working tree; external release record pending)** | The production Compose overlay runs an SDK-only agent with no authority mounts, Git, reusable provider/operator credentials, or provider egress. Application roles split workspace/shell, Git-only transport, and workspace-free GitHub authority. The live Docker bypass proof and complete disposable-repository workflow passed. CI now defines a dependent six-case `phase1-release-evidence` job with a hash-bound retained artifact; its green Actions record and required-check setting remain external evidence. |
+
+### Additional remediation completed
+
+| Area | Status | Verified implementation |
+|---|---|---|
+| Atomic schema upgrades | **Remediated (committed)** | The migration runner now splits complete SQL statements, takes a cross-process migration lock, rechecks schema version after the lock, wraps atomic/rebuild migrations transactionally, and performs rollback/upgrade checks. |
+| Audit protocol and linkage schema | **Remediated (committed)** | Migration 016 promotes `execution_id` to an indexed foreign key, introduces hash protocol v2 while retaining v1 verification, and uses an event-specific linkage matrix. |
+| Governed connector linkage | **Remediated (working tree)** | Post-normalization filesystem, shell, Git, and GitHub audit stages now require real `action_id` and `decision_id`; execution/escalation identifiers are included where available. Preflight rejection is the explicit no-action exception. |
+| SQLite multiprocess substrate | **Remediated (committed)** | File-backed connections enable WAL and `busy_timeout`; bounded retry is confined to database-only work. Web and reconciler services share one data volume. |
+| Transaction ownership | **Remediated (working tree)** | Ownership is tracked per SQLite connection rather than by one context-wide boolean, preventing a transaction on one connection from suppressing a commit on another. |
+| Approval provenance supplied by request body | **Remediated (committed)** | The approval route no longer accepts caller-selected `reviewed_by`; it records the authenticated principal. Legacy approvals are superseded during migration and cannot authorize new work. |
+| Approval binding and single-use consumption | **Remediated (working tree)** | Authorization verifies approval status, decision/action binding, expiry, policy version, provenance, and conditions, then consumes the approval with the execution claim. Runtime recovery can reissue a lost capability only for an authorized, never-dispatched execution. |
+| Approval conditions silently ignored | **Remediated (working tree)** | The operator route rejects non-null conditions, and authorization also fails closed if conditioned legacy/database state is encountered. |
+| Generic payload secret persistence | **Remediated (committed)** | `/decisions` performs bounded secret screening before action construction or persistence and audits rejection without recording payload, match, or location. |
+| Reconciler health truthfulness | **Remediated (working tree)** | A sweep updates `last_success_at` only when row processing succeeds; repeated row errors make health stale/unhealthy. |
+| Lint defect | **Remediated** | `python -m pylint src/` completes with 10.00/10 and exit code 0 on the reassessed tree. |
+
+### Remaining partial and open findings
+
+| Area | Status | Remaining acceptance evidence |
+|---|---|---|
+| Operator identity | **Remediated (working tree)** | `VOSCUS_OPERATOR_KEYS` authenticates stable per-operator identities. The legacy shared key is explicitly attributed to `shared:legacy-admin` with `api_shared_credential`, not individual provenance, and cannot authorize execution. |
+| Complete policy binding | **Remediated (working tree)** | One canonical digest binds ordered effects/rules, complete conditions, reasons, defaults, and evaluator configuration; every executor revalidates the active digest immediately before dispatch. |
+| Capability-mint crash recovery | **Remediated (working tree)** | Runtime and GitHub recovery are restricted to authorized, never-dispatched executions. GitHub lease takeover selects exactly one fenced owner; the former strict xfail now passes normally. |
+| Decision atomicity | **Remediated (working tree)** | Decision persistence and `evaluated -> responded` finalization share one transaction. Injected terminal failure rolls back both, returns 503, and releases the key rather than caching the outage. |
+| Sequential/concurrent replay coverage | **Partial** | Decision and GitHub replay are covered. Filesystem proves sequential replay, conflict, concurrent duplicate calls, expired-lease fencing, and one dispatch; shell approval/resume and Git commit each prove both sequential and concurrent replay with one side effect. Shell/Git-specific takeover and stale-owner cases plus a separate case for every individual mutation remain. |
+| Durable execution unknown | **Remediated (working tree)** | AgentRuntime and GitHub persist `unknown` in separate recovery transactions without redispatch; GitHub also atomically rolls back partial success reporting first. |
+| General execution ownership | **Remediated (working tree)** | Migration 025, `ExecutionService`, AgentRuntime, GitHub gateway, HTTP routes, SDK, and the reconciler implement durable claim/heartbeat/deadline state and fenced start/terminal CAS. File-backed runtime/gateway calls automatically renew execution plus outer-ledger ownership. Expired `authorized` work is replaceable; expired or fenced `executing` work becomes `unknown` and is never redispatched. |
+| GitHub recovery evidence | **Remediated (working tree)** | Safe operation-specific desired state and provider correlation are persisted. A server-owned, allowlisted, GET-only verifier resolves PR create/update/merge, branch deletion, content update, release creation, and workflow dispatch. Create PR requires a verified-empty preflight and one exact post-state candidate. Workflow dispatch requires a remotely verified correlation input/run-name contract, persists the opaque token before mutation, injects it server-side, and resolves a timeout or missing-ID response only from one exact workflow/ref/event/title match. Zero or multiple matches stay UNKNOWN without redispatch. |
+| Operator reconciliation API | **Remediated (working tree)** | Unified-ledger and GitHub gateway list/inspect/observe-evidence/reconcile/resolve are dual-authenticated, exact-project/principal scoped, audited, and refuse shared credentials. Migration 024 prevents cross-tenant GitHub key collisions and recovery disclosure. The observation endpoint returns only a fresh bounded descriptor from the server-owned read verifier; terminal resolution reattests it, so operator assertions alone fail closed. External repository scope and canonical lifecycle project UUID linkage are validated separately. |
+| SDK and API completeness | **Remediated (working tree)** | Execution retry, persistent authenticated session/run lifecycle, atomic decision hierarchy linkage, the seven-operation GitHub gateway, and guarded filesystem/shell/Git executors all have authenticated live HTTP and standalone typed SDK workflows. |
+| Observer `max_files` | **Remediated (working tree)** | Diff headers and independent changed-path lists are capped; overflow records `max_files`, truncates bounded processing, and marks coverage incomplete. |
+| Git mutation coverage | **Remediated (working tree)** | Commit and push are the only typed guarded Git mutations. The authenticated API, SDK, enum, request union, facade, and executor remain closed to those operations; every canonically resolved Git CLI invocation (including branch, checkout/switch, reset, rebase, merge, tag, staging/index mutations, aliases, plumbing writers, unsafe global options, unknown commands, and apparent inspections with possible optional writes/helpers) is structurally denied through the shell facade before policy, approval, or spawn. Direct process bypass outside the broker remains the separate containment gate. |
+| Git transport/config hardening | **Remediated (working tree)** | Effective push URLs, protocols, hosts, rewrites, multiple push URLs, unsafe local config, ambient `GIT_*`, and helpers are fail-closed and revalidated. Push execution uses the immutable approved source OID and validated URL, so a late source-ref or remote-config race cannot redirect it. A fixed askpass helper reads a bounded file-mounted token without putting it in Flask config, argv, or environment. Commits use a private index of the approved tree, immutable capability-bound parents, plumbing-only creation, server-owned identity, and expected-old branch-ref CAS. Late index/ref/config/attributes changes cannot alter the committed tree or overwrite a concurrent ref. |
+| Production GitHub gateway | **Remediated (working tree)** | Authenticated typed routes, server-owned credentials/repository allowlists, all seven SDK operations, approval-safe replay, deployment-egress isolation, and a real disposable public-repository push/create-PR proof have passed. |
+| OS/process/network containment | **Remediated (working tree; external release record pending)** | The route-only proxy, service roles, and containment overlay isolate the SDK agent from backend networks, authority mounts, Git, reusable credentials, and provider egress. The live Docker negative proof and real contained edit/test/stage/commit/push/PR workload passed. The release job depends on the non-skippable Docker check; a green Actions record and required-check setting remain. |
+| Production-shaped end-to-end proof | **Partial — local matrix and runner implementation complete** | Real disposable GitHub edit/test/stage/commit/push/PR, two authenticated approval/restart boundaries, terminal replay, complete linkage/audit verification, credential non-persistence, and authenticated rejection with no downstream dispatch pass. Local real-HTTP evidence also covers a post-PR terminal-report crash resolved from a server-owned GET without redispatch, a pre-dispatch GitHub 503 fenced retry, transient SQLite failure, a lost successful run-creation response after commit, two concurrent terminal callers, and two callers synchronized after both observe the same RUNNING run. CI executes the exact six-case matrix in isolated processes, rejects non-green or non-exact JUnit evidence, binds report hashes to the source/run identity, and retains the artifact for 90 days. The green external record and required-check setting remain. |
+
+### Reassessment verification
+
+The production rejection continuation added a distinct terminal outcome at the
+guarded runtime boundary and a workflow-level `stage=stopped` checkpoint. Its
+focused authorization/workflow group is **35 passed**, the real-HTTP rejection
+proof is **1 passed**, and touched production-source lint is **10.00/10**. The
+proof records an authenticated named reviewer, a cancelled run, an ended
+session, and zero shell/Git/GitHub success events.
+
+The Gate 5 failure/replay continuation adds production-shaped real-HTTP proofs
+for four distinct boundaries. Post-PR terminal-report failure becomes linked
+UNKNOWN and is resolved from fresh server-owned GitHub GET evidence with exactly
+one provider POST (**1 passed in 26.05s**). A GitHub preflight 503 releases and
+fences the pre-dispatch claim before one successful mutation, followed by two
+terminal duplicate replays (**1 passed in 25.10s**). A transient SQLite failure
+before session persistence and a deliberately lost run-creation response after
+durable commit replay into exactly one session and one run (**1 passed in
+23.58s**). Finally, two callers synchronized after both receive the same RUNNING
+run complete through one commit and one PR without UNKNOWN executions (**1 passed
+in 24.67s**). The consolidated recovery/API/SDK/preflight/push/workflow unit group
+is **57 passed in 9.80s**; the database/API plus in-flight pair also passes
+together (**2 passed in 47.18s**). Touched production-source lint is **10.00/10**.
+
+The release-runner continuation adds `phase1-release-evidence` as a distinct CI
+check that depends on both ordinary build/test and non-skippable Docker containment.
+It executes the six production cases in separate processes and uploads their JUnit
+reports plus a 90-day manifest artifact. The manifest validates an exact all-green
+case set, refuses skips and extras, hashes every report, and binds the evidence to
+the commit and Actions run identity. Manifest/YAML contract regressions are **8
+passed in 0.65s** and script/test lint is **10.00/10**. This is implementation
+evidence only; no green GitHub Actions run or branch-protection configuration was
+asserted from the local workspace.
+
+The following focused command was run against the current working tree with an
+isolated workspace `--basetemp`:
+
+```text
+domain identifiers, Docker config, migration runner, SQLite substrate,
+operation ledger, decision idempotency, approval authorization/policy binding,
+capability recovery, audit protocol v2, guarded facade authorization,
+and reconciler suites
+
+351 passed, 8 skipped, 1 xfailed in 93.21s
+```
+
+That historical run contained the strict xfail which pinned the gateway
+capability recovery/lease gap. The continuation batch closes that xfail with
+leased, fenced single-owner recovery. Current lint verification:
+
+```text
+python -m pylint src/
+10.00/10, exit 0
+```
+
+The remediation checklist also records a clean full-suite run of **2938 passed,
+13 skipped, 3 deselected** after the current Gate 1 fixes. That full run was not
+repeated for this document update, so the focused reassessment above is the
+independently rerun evidence.
+
+### Current exit-criteria decision
+
+| Exit criterion | Current verdict | Change since original audit |
+|---|---|---|
+| 1. Blocked actions cannot execute | **Pass in implemented production topology** | Guarded paths, live container bypass proof, complete real workflow, and the production-shaped authenticated rejection proof pass without a direct mutation route. |
+| 2. Escalated actions pause for real approval | **Pass** | The real contained workflow paused at shell and staging across separate container runs and resumed only after named authenticated operator approvals. |
+| 3. Approval resumes or stops exactly once | **Pass in implemented production topology** | Approval/resume, completed-workflow replay, authenticated rejection with zero downstream dispatch, post-PR crash recovery, concurrent terminal replay, and synchronized in-flight whole-workflow duplicates pass. |
+| 4. Every outcome is durably stored and auditable | **Pass in implemented gateway paths** | Ambiguous outcomes are durably stored with linked safe evidence. Workflow dispatch stores correlation intent before mutation and can attribute a lost response from one exact run match; inconclusive evidence remains UNKNOWN. |
+| 5. Duplicate requests cannot duplicate execution | **Partial** | Decision, runtime/facade, and GitHub keys prevent duplicate dispatch in tested paths. Two synchronized callers that both observe the RUNNING lifecycle share one mutation pipeline, one commit, and one provider POST; terminal callers also replay without dispatch. The complete individual-mutation adversarial matrix remains broader than the demonstrated product workflow. |
+| 6. Outages have defined, implemented, tested behavior | **Partial** | SQLite, migration, ledger, reconciler, authenticated operator resolution, concrete GitHub read verification, fenced remote-worker token propagation, and automatic server-owned heartbeats exist. Production-shaped evidence covers a GitHub preflight 503, post-PR reporting crash, transient SQLite failure before persistence, and a lost HTTP response after durable run creation. Workflow-dispatch lost-response recovery is implemented and locally tested; its production-shaped release evidence remains to be captured. |
+| 7. Every meaningful mutation is routed through controls | **Pass in demonstrated workflow** | The real disposable-repository edit/test/stage/commit/push/PR ran through authenticated guarded routes, while Docker tests proved the agent lacked direct filesystem, Git, provider, credential, and egress paths. |
+
+**Current Phase 1 release gate: NOT MET.**
+
+The next release-critical sequence is to push the candidate, capture a green
+`phase1-release-evidence` artifact, and configure branch protection to require that
+named check alongside the existing build and containment jobs. Workflow dispatch
+must remain limited to workflows satisfying the enforced correlation contract;
+zero or multiple recovery matches remain operator-visible UNKNOWN.
+
+## Original executive verdict (2026-07-31)
+
+> Historical snapshot: the sections below preserve the findings, evidence,
+> verification results, and recommended sequence as recorded on 2026-07-31.
+> Their original `Status` labels and matrices are superseded by the 2026-08-01
+> reassessment above.
 
 **NO — Phase 1 is not enforcement-ready.**
 
@@ -122,12 +464,13 @@ Add a container smoke test that creates a decision and execution.
 ### P1-03 — GitHub gateway is not reachable in the deployed application
 
 **Severity:** Critical  
-**Status:** Confirmed by composition trace
+**Status:** Remediated in the working tree; disposable-repository proof remains
 
-The Flask composition root wires webhook handling but never constructs
-`GitHubGateway`, `GitHubCredential`, or `HttpxTransport`. No route exposes a
-gateway operation. The gateway exists only as an in-process class and in demos
-and tests.
+The original composition trace found only webhook handling. The working tree now
+constructs `GitHubGateway`, `GitHubCredential`, and `HttpxTransport` when the
+server-owned credential and repository allowlist are complete. Authenticated
+`POST /github/operations` and `client.github.execute(...)` expose all seven typed
+operations without accepting caller credentials, URLs, methods, or headers.
 
 Relevant code:
 
@@ -135,8 +478,11 @@ Relevant code:
 - `src/voscus/github_gateway/service.py:62`
 - `src/voscus/routes/`
 
-The seven typed operations work against the fake transport, but no production
-agent or SDK client can reach those controls.
+Targeted tests cover all seven HTTP/SDK request shapes, fail-closed partial
+configuration, actor/project/idempotency binding, and the real gateway's nonblocking
+approval/retry path with exactly one recorded mutation. No live GitHub credential was
+used during remediation, so the disposable-repository demonstration and deployment
+egress proof remain required under Gate 5/P1-07.
 
 **Required remediation:** Add an authenticated production composition and typed
 routes, bind the actor and repository allowlist server-side, keep credentials
@@ -669,7 +1015,7 @@ The proof must include:
 Only after all seven exit criteria pass in that environment should Phase 1 be
 described as enforcement-ready.
 
-## Final assessment
+## Original final assessment (2026-07-31)
 
 This codebase is a strong prototype of the control-plane concepts and has an
 unusually broad test corpus. It is not yet a trustworthy enforcement boundary.

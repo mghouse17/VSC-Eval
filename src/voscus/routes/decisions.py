@@ -10,16 +10,23 @@ import sqlite3
 from flask import Blueprint, current_app, jsonify, request
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from voscus.db import DatabaseService
+from voscus.db import DatabaseService, domain_store
+from voscus.db.lifecycle_service import (
+    LifecycleNotFoundError,
+    LifecycleTransitionError,
+    SessionRunLifecycleService,
+)
 from voscus.db.operation_ledger import (
     LedgerConflictError,
     LedgerStatus,
     ReservedScopeError,
     claim as ledger_claim,
+    release as ledger_release,
     safe_outcome_envelope,
     transition as ledger_transition,
 )
 from voscus.db.store import DatabaseError, append_audit_event
+from voscus.db.txn import owned_transaction
 from voscus.payload_safety import assess_payload_safety
 from voscus.engine.action_schema import ActionValidationError, build_action_from_agent_input
 from voscus.engine.blast_radius import BlastRadiusError
@@ -33,7 +40,6 @@ from voscus.routes.support import (
     error_response,
     inject_request_id,
     load_json_object_request,
-    reject_unknown_top_level_fields,
     request_id_error,
     require_agent_for_action,
     resolve_header_request_id,
@@ -114,7 +120,8 @@ def _replay_response(envelope: dict, request_id: str):
 
 
 def _claim_idempotency(  # pylint: disable=too-many-return-statements
-    svc: DatabaseService, action_data: object, *, principal_id: str, request_id: str
+    svc: DatabaseService, semantic_request: object, *, principal_id: str,
+    project_id: str | None, request_id: str,
 ):
     """Claim the operation for this request.
 
@@ -135,10 +142,10 @@ def _claim_idempotency(  # pylint: disable=too-many-return-statements
             result = ledger_claim(
                 svc.connection,
                 principal_id=principal_id,
-                project_id=None,
+                project_id=project_id,
                 operation=_LEDGER_OPERATION,
                 idempotency_key=idem_key,
-                request_fingerprint=_canonical_request_fingerprint(action_data),
+                request_fingerprint=_canonical_request_fingerprint(semantic_request),
                 actor_id=principal_id,
                 lease_owner=f"decisions:{request_id}",
             )
@@ -226,10 +233,21 @@ def _reject_unsafe_payload(action_data: object, request_id: str):
     return _make_rid_error(400, verdict.code, verdict.message, request_id)
 
 
+def _optional_link(data: dict, field: str, request_id: str):
+    value = data.get(field)
+    if value is None:
+        return None, None
+    if not isinstance(value, str) or not value.strip():
+        return None, _make_rid_error(
+            400, "invalid_request", f"{field} must be a non-empty string", request_id,
+        )
+    return value, None
+
+
 @decisions_blueprint.post("/decisions")
 # Sequential HTTP validation ladder; extracting helpers would split the
 # request_id/auth invariants documented inline.
-def create_decision():  # pylint: disable=too-many-return-statements,too-many-locals,too-many-branches
+def create_decision():  # pylint: disable=too-many-return-statements,too-many-locals,too-many-branches,too-many-statements
     # --- Step 1: Extract/validate request_id from header BEFORE auth ---
     # This ensures every response — including auth failures — carries a stable request_id.
     request_id, header_present, rid_error = resolve_header_request_id()
@@ -255,10 +273,12 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
         if body_rid_error is not None:
             return body_rid_error
 
-    # --- Strict top-level schema: allowlist shared with /evaluate ---
-    unknown_error = reject_unknown_top_level_fields(data, request_id)
-    if unknown_error is not None:
-        return unknown_error
+    # /decisions additionally accepts authenticated lifecycle linkage. Preview
+    # /evaluate retains the smaller shared allowlist and cannot claim lineage.
+    if set(data) - {"action", "request_id", "session_id", "run_id"}:
+        return _make_rid_error(
+            400, "invalid_request", "Request contains unsupported fields", request_id,
+        )
 
     # --- Agent authorization ---
     action_data = data["action"]
@@ -276,6 +296,35 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
     if safety_error is not None:
         return safety_error
 
+    session_id, link_error = _optional_link(data, "session_id", request_id)
+    if link_error is not None:
+        return link_error
+    run_id, link_error = _optional_link(data, "run_id", request_id)
+    if link_error is not None:
+        return link_error
+    project_scope = request.headers.get("X-Voscus-Project-ID")
+    lifecycle: SessionRunLifecycleService | None = current_app.config.get(
+        "VOSCUS_LIFECYCLE_SERVICE"
+    )
+    try:
+        hierarchy = (
+            lifecycle.resolve_hierarchy(
+                agent_id=auth_result.principal.id, project_scope=project_scope,
+                session_id=session_id, run_id=run_id, require_active=False,
+            )
+            if lifecycle is not None else (None, None, None)
+        )
+    except LifecycleNotFoundError:
+        return _make_rid_error(404, "lifecycle_not_found", "Resource not found", request_id)
+    except (LifecycleTransitionError, ReservedScopeError):
+        return _make_rid_error(
+            400, "invalid_lifecycle_link", "Lifecycle linkage is invalid", request_id,
+        )
+    if (session_id is not None or run_id is not None) and lifecycle is None:
+        return _make_rid_error(
+            503, "lifecycle_unavailable", "Lifecycle service is unavailable", request_id,
+        )
+
     # --- Idempotency (audit P1-04: the header was read by the SDK and ignored
     # here, so a lost response followed by a retry created a second decision) ---
     svc_for_ledger: DatabaseService | None = current_app.config.get("VOSCUS_DB_SERVICE")
@@ -284,11 +333,29 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
             503, "db_not_configured", "Database service is not available", request_id
         )
     ledger_row, ledger_response = _claim_idempotency(
-        svc_for_ledger, action_data,
-        principal_id=auth_result.principal.id, request_id=request_id,
+        svc_for_ledger,
+        {"action": action_data, "session_id": session_id, "run_id": run_id},
+        principal_id=auth_result.principal.id, project_id=project_scope,
+        request_id=request_id,
     )
     if ledger_response is not None:
         return ledger_response
+
+    if lifecycle is not None and session_id is not None:
+        try:
+            hierarchy = lifecycle.resolve_hierarchy(
+                agent_id=auth_result.principal.id, project_scope=project_scope,
+                session_id=session_id, run_id=run_id, require_active=True,
+            )
+        except (LifecycleNotFoundError, LifecycleTransitionError):
+            if ledger_row is not None:
+                _release_ledger_after_transient_failure(
+                    svc_for_ledger, ledger_row, request_id,
+                )
+            return _make_rid_error(
+                409, "invalid_lifecycle_transition",
+                "The linked lifecycle is not active", request_id,
+            )
 
     # --- Policy evaluation ---
     provider: PolicyProvider | None = current_app.config.get("VOSCUS_POLICY_PROVIDER")
@@ -340,11 +407,42 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
         # record and the API response are derived from the same object. The
         # server-assigned action_id/decision_id are returned to the caller so the
         # decision -> execution handoff is fully API-driven (no client DB access).
-        action_id, decision_id, _escalation_id = svc.persist_evaluation(
-            action=action,
-            evaluation=result,
-            request_id=request_id,
-        )
+        with owned_transaction(svc.connection):
+            # Serialize the authoritative lifecycle recheck with hierarchy
+            # linkage. The earlier check gives a fast client error; this one
+            # closes termination-between-check-and-persist across processes.
+            svc.connection.execute("BEGIN IMMEDIATE")
+            if lifecycle is not None and session_id is not None:
+                hierarchy = lifecycle.resolve_hierarchy(
+                    agent_id=auth_result.principal.id, project_scope=project_scope,
+                    session_id=session_id, run_id=run_id, require_active=True,
+                )
+            action_id, decision_id, _escalation_id = svc.persist_evaluation(
+                action=action,
+                evaluation=result,
+                request_id=request_id,
+            )
+            project_id, linked_session_id, linked_run_id = hierarchy
+            if linked_session_id is not None:
+                domain_store.link_action_hierarchy(
+                    svc.connection, action_id, project_id=project_id,
+                    session_id=linked_session_id, run_id=linked_run_id,
+                )
+                domain_store.link_decision_hierarchy(
+                    svc.connection, decision_id, project_id=project_id,
+                    session_id=linked_session_id, run_id=linked_run_id,
+                )
+            response_body = result.to_dict()
+            response_body["action_id"] = action_id
+            response_body["decision_id"] = decision_id
+            response_body["request_id"] = request_id
+            if ledger_row is not None:
+                _finalize_ledger(
+                    svc, ledger_row,
+                    response_body=response_body,
+                    policy_outcome=result.decision_result.decision.value,
+                    action_id=action_id, decision_id=decision_id,
+                )
     # Fail closed on ANY persistence failure: a 200 must guarantee durability.
     except Exception as exc:  # pylint: disable=broad-except
         _log.error(
@@ -355,31 +453,19 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
                 "exception_type": type(exc).__name__,
             },
         )
+        if ledger_row is not None:
+            _release_ledger_after_transient_failure(
+                svc_for_ledger, ledger_row, request_id
+            )
         return _make_rid_error(
-            500, "persistence_error", "Failed to persist decision record", request_id
-        )
-
-    response_body = result.to_dict()
-    response_body["action_id"] = action_id
-    response_body["decision_id"] = decision_id
-    response_body["request_id"] = request_id
-
-    if ledger_row is not None:
-        # A decision-only request terminates at `responded`: it completed
-        # successfully and dispatched nothing. The POLICY outcome is recorded
-        # separately, so a returned BLOCK is still a successfully completed
-        # request rather than a failure.
-        _finalize_ledger(
-            svc_for_ledger, ledger_row, request_id,
-            response_body=response_body,
-            policy_outcome=result.decision_result.decision.value,
-            action_id=action_id, decision_id=decision_id,
+            503, "persistence_unavailable",
+            "Decision persistence is temporarily unavailable", request_id,
         )
     return jsonify(response_body), 200
 
 
 def _finalize_ledger(  # pylint: disable=too-many-arguments
-    svc: DatabaseService, ledger_row, request_id: str, *,
+    svc: DatabaseService, ledger_row, *,
     response_body: dict, policy_outcome: str,
     action_id: str, decision_id: str,
 ) -> None:
@@ -399,29 +485,33 @@ def _finalize_ledger(  # pylint: disable=too-many-arguments
     # The stored envelope must not carry a per-attempt request id: a replay
     # gets its own, and echoing the original would misattribute the response.
     envelope["result"].pop("request_id", None)
+    evaluated = ledger_transition(
+        svc.connection, ledger_row,
+        to_status=LedgerStatus.EVALUATED,
+        expected_fencing_token=ledger_row.fencing_token,
+        policy_outcome=policy_outcome,
+        action_id=action_id, decision_id=decision_id,
+    )
+    ledger_transition(
+        svc.connection, evaluated,
+        to_status=LedgerStatus.RESPONDED,
+        expected_fencing_token=evaluated.fencing_token,
+        outcome_envelope=envelope,
+    )
+
+
+def _release_ledger_after_transient_failure(
+    svc: DatabaseService, ledger_row, request_id: str,
+) -> None:
+    """Best-effort release after the atomic persistence transaction rolls back."""
     try:
         with svc.connection:
-            # Walk the real states rather than jumping to the terminal one:
-            # the operation genuinely was evaluated, and the transition matrix
-            # rejects `claimed -> responded` precisely so a skipped step cannot
-            # be recorded as if it happened.
-            evaluated = ledger_transition(
+            ledger_release(
                 svc.connection, ledger_row,
-                to_status=LedgerStatus.EVALUATED,
                 expected_fencing_token=ledger_row.fencing_token,
-                policy_outcome=policy_outcome,
-                action_id=action_id, decision_id=decision_id,
-            )
-            # Decision-only: nothing is dispatched, so the request completes at
-            # `responded` whatever the policy outcome was.
-            ledger_transition(
-                svc.connection, evaluated,
-                to_status=LedgerStatus.RESPONDED,
-                expected_fencing_token=evaluated.fencing_token,
-                outcome_envelope=envelope,
             )
     except Exception as exc:  # pylint: disable=broad-except
         _log.error(
-            "voscus.decisions.ledger_finalize_failed",
+            "voscus.decisions.ledger_release_failed",
             extra={"request_id": request_id, "exception_type": type(exc).__name__},
         )

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Mapping
 
 from voscus.db import domain_store
@@ -27,6 +27,10 @@ from voscus.db.errors import (
     ApprovalRequiredError,
     ExecutionNotAuthorizedError,
     ExecutionNotFoundError,
+    ExecutionLeaseBusyError,
+    ExecutionLeaseFencedError,
+    ExecutionDeadlineExceededError,
+    ExecutionOutcomeUnknownError,
     ExecutionStaleStateError,
     IdempotencyConflictError,
     ReauthorizationRequiredError,
@@ -79,6 +83,17 @@ class ExecutionCreationResult:
     replayed: bool
 
 
+@dataclass(frozen=True, slots=True)
+class ExecutionLease:
+    """A fenced, durable ownership grant for one execution worker."""
+
+    execution_id: str
+    lease_owner: str
+    fencing_token: int
+    lease_expires_at: datetime
+    execution_deadline_at: datetime
+
+
 class _StaleCas(Exception):
     """Internal: a compare-and-swap matched zero rows inside a transaction."""
 
@@ -93,6 +108,112 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
     def connection(self) -> sqlite3.Connection:
         """Exposed for tests/diagnostics only; application code uses the service API."""
         return self._conn
+
+    # ------------------------------------------------------------------
+    # Durable worker ownership
+    # ------------------------------------------------------------------
+
+    def claim_execution(  # pylint: disable=too-many-arguments,too-many-locals
+        self, execution_id: str, *, lease_owner: str, lease_seconds: int = 300,
+        deadline_seconds: int = 3600, now: datetime | None = None,
+    ) -> ExecutionLease:
+        """Claim an AUTHORIZED execution; never reclaim possibly-dispatched work."""
+        moment = _aware(now or utc_now())
+        if not isinstance(lease_owner, str) or not lease_owner.strip():
+            raise ExecutionLeaseFencedError("execution lease owner is required")
+        if lease_seconds < 1 or deadline_seconds < 1:
+            raise ExecutionDeadlineExceededError("execution lease durations must be positive")
+        with unit_of_work(self._conn):
+            row = self._lease_row(execution_id)
+            status = ExecutionStatus(row["status"])
+            existing_deadline = _parse_optional_ts(row["execution_deadline_at"])
+            deadline = existing_deadline or (moment + timedelta(seconds=deadline_seconds))
+            if deadline <= moment:
+                raise ExecutionDeadlineExceededError("execution deadline has elapsed")
+            expires = _parse_optional_ts(row["lease_expires_at"])
+            if status is ExecutionStatus.EXECUTING:
+                raise ExecutionOutcomeUnknownError(
+                    "executing work cannot be reclaimed or redispatched"
+                )
+            if status is not ExecutionStatus.AUTHORIZED:
+                raise ExecutionLeaseFencedError("execution is not claimable")
+            if expires is not None and expires > moment:
+                if row["lease_owner"] == lease_owner:
+                    return _lease_from_row(row)
+                raise ExecutionLeaseBusyError("another worker owns the execution")
+            lease_expires = min(moment + timedelta(seconds=lease_seconds), deadline)
+            cursor = self._conn.execute(
+                "UPDATE executions SET lease_owner = ?, lease_expires_at = ?, "
+                "heartbeat_at = ?, execution_deadline_at = ?, "
+                "fencing_token = fencing_token + 1 "
+                "WHERE execution_id = ? AND status = 'authorized' "
+                "AND fencing_token = ? "
+                "AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
+                (lease_owner.strip(), lease_expires.isoformat(), moment.isoformat(),
+                 deadline.isoformat(), execution_id, row["fencing_token"],
+                 moment.isoformat()),
+            )
+            if cursor.rowcount != 1:
+                raise ExecutionLeaseBusyError("another worker won the execution claim")
+        fresh = self._lease_row(execution_id)
+        return _lease_from_row(fresh)
+
+    def heartbeat_execution(
+        self, lease: ExecutionLease, *, lease_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> ExecutionLease:
+        """Extend a live lease without crossing its absolute execution deadline."""
+        moment = _aware(now or utc_now())
+        if lease_seconds < 1 or lease.execution_deadline_at <= moment:
+            raise ExecutionDeadlineExceededError("execution deadline has elapsed")
+        expires = min(moment + timedelta(seconds=lease_seconds),
+                      lease.execution_deadline_at)
+        with unit_of_work(self._conn):
+            cursor = self._conn.execute(
+                "UPDATE executions SET heartbeat_at = ?, lease_expires_at = ? "
+                "WHERE execution_id = ? AND lease_owner = ? AND fencing_token = ? "
+                "AND status IN ('authorized', 'executing') "
+                "AND lease_expires_at > ? AND execution_deadline_at > ?",
+                (moment.isoformat(), expires.isoformat(), lease.execution_id,
+                 lease.lease_owner, lease.fencing_token, moment.isoformat(),
+                 moment.isoformat()),
+            )
+            if cursor.rowcount != 1:
+                raise ExecutionLeaseFencedError("execution lease is stale or expired")
+        return ExecutionLease(
+            execution_id=lease.execution_id, lease_owner=lease.lease_owner,
+            fencing_token=lease.fencing_token, lease_expires_at=expires,
+            execution_deadline_at=lease.execution_deadline_at,
+        )
+
+    def resolve_execution_lease(
+        self, execution_id: str, *, lease_owner: str, fencing_token: int,
+    ) -> ExecutionLease:
+        """Resolve an untrusted wire reference to server-owned lease state.
+
+        Callers never supply expiry or deadline timestamps.  HTTP/SDK workers
+        carry only the owner and monotonic token; this method reloads the
+        authoritative timestamps which the fenced transition CAS then checks.
+        """
+        if not isinstance(lease_owner, str) or not lease_owner.strip():
+            raise ExecutionLeaseFencedError("execution lease owner is required")
+        if isinstance(fencing_token, bool) or not isinstance(fencing_token, int):
+            raise ExecutionLeaseFencedError("execution fencing token is invalid")
+        row = self._lease_row(execution_id)
+        if (row["lease_owner"] != lease_owner.strip()
+                or row["fencing_token"] != fencing_token):
+            raise ExecutionLeaseFencedError("execution lease is stale or replaced")
+        return _lease_from_row(row)
+
+    def _lease_row(self, execution_id: str):
+        row = self._conn.execute(
+            "SELECT execution_id, status, lease_owner, lease_expires_at, heartbeat_at, "
+            "fencing_token, execution_deadline_at FROM executions WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone()
+        if row is None:
+            raise ExecutionNotFoundError(f"execution {execution_id!r} not found")
+        return row
 
     # ------------------------------------------------------------------
     # Creation
@@ -223,9 +344,9 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
         target = self._with_changes(current, status=ExecutionStatus.AUTHORIZED, authorized_at=now)
         return self._persist_transition(current, target, actor=actor, request_id=request_id)
 
-    def start_execution(
+    def start_execution(  # pylint: disable=too-many-arguments
         self, execution_id: str, *, actor: str = "system", request_id: str | None = None,
-        now: datetime | None = None,
+        now: datetime | None = None, lease: ExecutionLease | None = None,
     ) -> Execution:
         """AUTHORIZED -> EXECUTING, re-checking approval expiration at dispatch.
 
@@ -240,14 +361,20 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
                 current, status=ExecutionStatus.CANCELLED, completed_at=now,
                 cancelled_at=now, cancellation_reason="approval_expired_before_dispatch",
             )
-            return self._persist_transition(current, target, actor=actor, request_id=request_id)
+            return self._persist_transition(
+                current, target, actor=actor, request_id=request_id,
+                lease=lease, now=now,
+            )
         target = self._with_changes(current, status=ExecutionStatus.EXECUTING, started_at=now)
-        return self._persist_transition(current, target, actor=actor, request_id=request_id)
+        return self._persist_transition(
+            current, target, actor=actor, request_id=request_id, lease=lease, now=now,
+        )
 
     def complete_execution(  # pylint: disable=too-many-arguments
         self, execution_id: str, *, result_summary: str | None = None,
         result_reference: str | None = None, observed_effects: Mapping[str, Any] | None = None,
         actor: str = "system", request_id: str | None = None, now: datetime | None = None,
+        lease: ExecutionLease | None = None,
     ) -> Execution:
         """EXECUTING -> SUCCEEDED (positively confirmed success)."""
         now = now or utc_now()
@@ -257,12 +384,15 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
             result_summary=result_summary, result_reference=result_reference,
             observed_effects=observed_effects,
         )
-        return self._persist_transition(current, target, actor=actor, request_id=request_id)
+        return self._persist_transition(
+            current, target, actor=actor, request_id=request_id, lease=lease, now=now,
+        )
 
     def fail_execution(  # pylint: disable=too-many-arguments
         self, execution_id: str, *, failure_code: str, failure_summary: str | None = None,
         observed_effects: Mapping[str, Any] | None = None, actor: str = "system",
         request_id: str | None = None, now: datetime | None = None,
+        lease: ExecutionLease | None = None,
     ) -> Execution:
         """PENDING/AUTHORIZED/EXECUTING -> FAILED (positively confirmed failure)."""
         now = now or utc_now()
@@ -272,7 +402,9 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
             failure_code=failure_code, failure_summary=failure_summary,
             observed_effects=observed_effects,
         )
-        return self._persist_transition(current, target, actor=actor, request_id=request_id)
+        return self._persist_transition(
+            current, target, actor=actor, request_id=request_id, lease=lease, now=now,
+        )
 
     def cancel_execution(  # pylint: disable=too-many-arguments
         self, execution_id: str, *, reason: str, actor: str = "system",
@@ -304,6 +436,7 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
     def confirm_execution_cancelled(  # pylint: disable=too-many-arguments
         self, execution_id: str, *, reason: str, confirmed_by_executor: bool,
         actor: str = "system", request_id: str | None = None, now: datetime | None = None,
+        lease: ExecutionLease | None = None,
     ) -> Execution:
         """EXECUTING -> CANCELLED, only with positive executor confirmation.
 
@@ -325,27 +458,33 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
             current, status=ExecutionStatus.CANCELLED, completed_at=now,
             cancelled_at=now, cancellation_reason=reason,
         )
-        return self._persist_transition(current, target, actor=actor, request_id=request_id)
+        return self._persist_transition(
+            current, target, actor=actor, request_id=request_id, lease=lease, now=now,
+        )
 
-    def mark_execution_timed_out(
+    def mark_execution_timed_out(  # pylint: disable=too-many-arguments
         self, execution_id: str, *, actor: str = "system", request_id: str | None = None,
-        now: datetime | None = None,
+        now: datetime | None = None, lease: ExecutionLease | None = None,
     ) -> Execution:
         """EXECUTING -> TIMED_OUT. A timeout is not a failure — reconcile later."""
         now = now or utc_now()
         current = self._load_or_raise(execution_id)
         target = self._with_changes(current, status=ExecutionStatus.TIMED_OUT, timed_out_at=now)
-        return self._persist_transition(current, target, actor=actor, request_id=request_id)
+        return self._persist_transition(
+            current, target, actor=actor, request_id=request_id, lease=lease, now=now,
+        )
 
-    def mark_execution_unknown(
+    def mark_execution_unknown(  # pylint: disable=too-many-arguments
         self, execution_id: str, *, actor: str = "system", request_id: str | None = None,
-        now: datetime | None = None,
+        now: datetime | None = None, lease: ExecutionLease | None = None,
     ) -> Execution:
         """EXECUTING -> UNKNOWN (external outcome cannot be established)."""
         now = now or utc_now()
         current = self._load_or_raise(execution_id)
         target = self._with_changes(current, status=ExecutionStatus.UNKNOWN, unknown_at=now)
-        return self._persist_transition(current, target, actor=actor, request_id=request_id)
+        return self._persist_transition(
+            current, target, actor=actor, request_id=request_id, lease=lease, now=now,
+        )
 
     def reconcile_execution(  # pylint: disable=too-many-arguments,too-many-locals
         self, execution_id: str, *, observed_outcome: ExecutionStatus | str,
@@ -393,7 +532,8 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
             )
         target = self._with_changes(current, **changes)
         return self._persist_transition(
-            current, target, actor=actor, request_id=request_id, evidence=evidence
+            current, target, actor=actor, request_id=request_id, evidence=evidence,
+            event_type="execution_reconciliation_resolved",
         )
 
     # ------------------------------------------------------------------
@@ -467,8 +607,14 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
         """Enforce the authorization invariants for PENDING -> AUTHORIZED.
 
         Mirrors voscus.domain_model.relationships.assert_execution_authorized but
-        raises the specific service errors (with stable API codes) and audits a
-        committed rejection before raising.
+        raises the specific service errors (with stable API codes) and records a
+        rejection before raising.
+
+        The rejection commits on its own; inside a caller-owned transaction it
+        does NOT, and rolls back with the claim that failed. That is the correct
+        outcome there — the approval was not spent and no execution row survives,
+        so there is nothing for a rejection event to describe — but it means this
+        method does not promise a durable rejection record to every caller.
         """
         decision = domain_store.load_decision(self._conn, current.decision_id)
         approval = (
@@ -582,6 +728,8 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
     def _persist_transition(  # pylint: disable=too-many-arguments
         self, current: Execution, target: Execution, *, actor: str,
         request_id: str | None, evidence: Mapping[str, Any] | None = None,
+        event_type: str = "execution_transitioned",
+        lease: ExecutionLease | None = None, now: datetime | None = None,
     ) -> Execution:
         try:
             validate_transition(current.status, target.status)
@@ -590,20 +738,37 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
                                    request_id=request_id, reason_code="invalid_transition")
             raise
         updates = _diff_updates(current, target)
+        if target.status in {
+            ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED,
+            ExecutionStatus.CANCELLED, ExecutionStatus.TIMED_OUT,
+            ExecutionStatus.UNKNOWN,
+        }:
+            updates.update({"lease_owner": None, "lease_expires_at": None})
         try:
             with unit_of_work(self._conn):
                 rowcount = domain_store.cas_update_execution_status(
                     self._conn, current.execution_id,
                     expected_status=current.status.value, updates=updates,
+                    lease_owner=lease.lease_owner if lease else None,
+                    fencing_token=lease.fencing_token if lease else None,
+                    lease_valid_at=_aware(now or utc_now()).isoformat() if lease else None,
                 )
                 if rowcount == 0:
                     raise _StaleCas()
                 self._audit(
                     target, previous=current.status, new=target.status,
-                    event_type="execution_transitioned", actor=actor,
+                    event_type=event_type, actor=actor,
                     request_id=request_id, evidence=evidence,
                 )
         except _StaleCas:
+            if lease is not None:
+                self._commit_rejection(
+                    current, target.status, actor=actor, request_id=request_id,
+                    reason_code="stale_execution_lease",
+                )
+                raise ExecutionLeaseFencedError(
+                    "execution lease is stale, expired, or past its deadline"
+                ) from None
             self._handle_stale(current, target.status, actor=actor, request_id=request_id)
         return target
 
@@ -708,6 +873,29 @@ def _coerce_status(value: ExecutionStatus | str) -> ExecutionStatus:
         return ExecutionStatus(value)
     except ValueError as exc:
         raise ExecutionTransitionError(f"invalid execution status {value!r}") from exc
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _parse_optional_ts(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    return _aware(datetime.fromisoformat(value.replace("Z", "+00:00")))
+
+
+def _lease_from_row(row) -> ExecutionLease:
+    expires = _parse_optional_ts(row["lease_expires_at"])
+    deadline = _parse_optional_ts(row["execution_deadline_at"])
+    owner = row["lease_owner"]
+    if expires is None or deadline is None or not owner:
+        raise ExecutionLeaseFencedError("execution lease state is incomplete")
+    return ExecutionLease(
+        execution_id=row["execution_id"], lease_owner=owner,
+        fencing_token=row["fencing_token"], lease_expires_at=expires,
+        execution_deadline_at=deadline,
+    )
 
 
 def _diff_updates(current: Execution, target: Execution) -> dict[str, Any]:

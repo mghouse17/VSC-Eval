@@ -3,14 +3,20 @@
 Each adapter is the connector's runtime-facing surface: it exposes the connector's
 preflight/decision/execution primitives and **owns capability issuance** (the
 runtime never mints a capability itself). Adapters reuse each connector's shared
-``CapabilityRegistry``, ``_policy_digest``, config, and executor — no facade
-changes. The runtime is connector-agnostic and drives them through the
-``RuntimeConnector`` protocol.
+``CapabilityRegistry``, ``policy_digest``, config, and executor. The runtime is
+connector-agnostic and drives them through the ``RuntimeConnector`` protocol.
+
+Imports come from each connector's ``policy`` module, never from its ``service``
+module: the facades now delegate to the runtime, so importing them here would
+close an import cycle.
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import hashlib
+import hmac
+import json
 from typing import Any, Callable, Protocol
 
 from voscus.approvals.authorization import ConsumedApproval
@@ -29,16 +35,33 @@ from voscus.guarded_files.authorization import CapabilityRegistry as FsRegistry
 from voscus.guarded_files.config import GuardedFilesystemConfig
 from voscus.guarded_files.executor import FilesystemExecutor
 from voscus.guarded_files.git_inspector import GitInspector
-from voscus.guarded_files.models import AuditOutcome
-from voscus.guarded_files.service import _policy_digest as fs_policy_digest
+from voscus.guarded_files.models import (
+    AuditOutcome,
+    FilesystemActionRequest,
+    FilesystemDeleteResult,
+    FilesystemMkdirResult,
+    FilesystemMoveResult,
+    FilesystemOperation,
+    FilesystemRenameResult,
+    FilesystemResult,
+    FilesystemWriteResult,
+)
+from voscus.guarded_files.policy import policy_digest as fs_policy_digest
 
 from voscus.guarded_shell import normalizer as sh_normalizer
 from voscus.guarded_shell import preflight as sh_preflight
 from voscus.guarded_shell.authorization import CapabilityRegistry as ShRegistry
 from voscus.guarded_shell.config import GuardedShellConfig
 from voscus.guarded_shell.executor import ShellExecutor
-from voscus.guarded_shell.models import ShellPublicOutcome
-from voscus.guarded_shell.service import _policy_digest as sh_policy_digest
+from voscus.guarded_shell.models import (
+    DriftCoverage,
+    DriftResult,
+    ShellExecutionResult,
+    ShellExecutionState,
+    ShellPublicOutcome,
+    TerminationStatus,
+)
+from voscus.guarded_shell.policy import policy_digest as sh_policy_digest
 
 __all__ = [
     "RuntimeConnector",
@@ -83,6 +106,18 @@ class RuntimeConnector(Protocol):
 
     def outcome(self, result: Any) -> ExecutionStatus:
         """Map the connector result to a terminal ExecutionStatus."""
+
+    def is_mutation(self, request: Any) -> bool:
+        """Whether the request needs durable no-double-dispatch semantics."""
+
+    def outer_request_fingerprint(self, request: Any) -> str:
+        """Digest caller intent before stateful preflight or mutation."""
+
+    def safe_result(self, result: Any) -> dict[str, Any]:
+        """Serialize a result without raw content, output, or secrets."""
+
+    def replay_result(self, data: dict[str, Any]) -> Any:
+        """Rebuild the connector's typed result from its safe envelope."""
 
     @staticmethod
     def capability_ids(capability: ExecutionCapability) -> tuple[str, str]:
@@ -191,11 +226,15 @@ class FilesystemRuntimeConnector(_BaseAdapter):
     ) -> None:
         clock = clock or (lambda: datetime.now(UTC))
         reg = registry or FsRegistry(clock=clock)
+        provider = policy_provider or PolicyProvider.from_file(config.policy_path)
         super().__init__(
             config=config,
-            policy_provider=policy_provider or PolicyProvider.from_file(config.policy_path),
+            policy_provider=provider,
             registry=reg,
-            executor=FilesystemExecutor(config, reg, clock=clock),
+            executor=FilesystemExecutor(
+                config, reg, active_policy_digest=lambda: fs_policy_digest(provider.get()),
+                clock=clock,
+            ),
             git_inspector=git_inspector or GitInspector(),
             preflight_assess=fs_preflight.assess,
             build_action=fs_normalizer.build_action_and_observation,
@@ -215,6 +254,64 @@ class FilesystemRuntimeConnector(_BaseAdapter):
     def outcome(self, result: Any) -> ExecutionStatus:
         return self._FS_OUTCOMES.get(result.audit_outcome, ExecutionStatus.UNKNOWN)
 
+    @staticmethod
+    def is_mutation(request: FilesystemActionRequest) -> bool:
+        return request.operation is not FilesystemOperation.READ
+
+    @staticmethod
+    def outer_request_fingerprint(request: FilesystemActionRequest) -> str:
+        return _json_digest({
+            "operation": request.operation.value, "path": request.path,
+            "destination": request.destination, "overwrite": request.overwrite,
+            "recursive": request.recursive, "create_parents": request.create_parents,
+            "expected_sha256": request.expected_sha256,
+            "content_sha256": request.content_sha256(),
+        })
+
+    @staticmethod
+    def safe_result(result: FilesystemResult) -> dict[str, Any]:
+        return result.to_dict()
+
+    @staticmethod
+    def replay_result(data: dict[str, Any]) -> FilesystemResult:
+        common = {
+            "operation": FilesystemOperation(data["operation"]),
+            "operation_id": data["operation_id"], "decision": data["decision"],
+            "warnings": tuple(data.get("warnings", ())), "source": data["source"],
+            "destination": data.get("destination"),
+            "audit_outcome": AuditOutcome(data["audit_outcome"]),
+        }
+        operation = common["operation"]
+        if operation is FilesystemOperation.WRITE:
+            return FilesystemWriteResult(
+                **common, created=bool(data["created"]),
+                overwrote=bool(data["overwrote"]),
+                previous_sha256=data.get("previous_sha256"),
+                new_sha256=data["new_sha256"], previous_size=data.get("previous_size"),
+                new_size=int(data["new_size"]),
+                backup_created=bool(data["backup_created"]),
+            )
+        if operation is FilesystemOperation.DELETE:
+            return FilesystemDeleteResult(
+                **common, was_directory=bool(data["was_directory"]),
+                entries_removed=int(data["entries_removed"]),
+                quarantined=bool(data["quarantined"]),
+                quarantine_id=data.get("quarantine_id"),
+            )
+        if operation is FilesystemOperation.MKDIR:
+            return FilesystemMkdirResult(
+                **common, directories_created=tuple(data["directories_created"]),
+                already_existed=bool(data["already_existed"]),
+            )
+        cls = (FilesystemRenameResult if operation is FilesystemOperation.RENAME
+               else FilesystemMoveResult)
+        extra = ({"entries_moved": int(data["entries_moved"])}
+                 if cls is FilesystemMoveResult else {})
+        return cls(
+            **common, overwrote=bool(data["overwrote"]),
+            quarantined_destination=bool(data["quarantined_destination"]), **extra,
+        )
+
 
 class ShellRuntimeConnector(_BaseAdapter):
     """Runtime adapter over ``voscus.guarded_shell``."""
@@ -230,11 +327,15 @@ class ShellRuntimeConnector(_BaseAdapter):
     ) -> None:
         clock = clock or (lambda: datetime.now(UTC))
         reg = registry or ShRegistry(clock=clock)
+        provider = policy_provider or PolicyProvider.from_file(config.policy_path)
         super().__init__(
             config=config,
-            policy_provider=policy_provider or PolicyProvider.from_file(config.policy_path),
+            policy_provider=provider,
             registry=reg,
-            executor=ShellExecutor(config, reg, clock=clock),
+            executor=ShellExecutor(
+                config, reg, active_policy_digest=lambda: sh_policy_digest(provider.get()),
+                clock=clock,
+            ),
             git_inspector=git_inspector or GitInspector(),
             preflight_assess=sh_preflight.assess,
             build_action=sh_normalizer.build_action_and_observation,
@@ -252,3 +353,61 @@ class ShellRuntimeConnector(_BaseAdapter):
 
     def outcome(self, result: Any) -> ExecutionStatus:
         return self._SH_OUTCOMES.get(result.public_outcome, ExecutionStatus.UNKNOWN)
+
+    @staticmethod
+    def is_mutation(_request: Any) -> bool:
+        return True
+
+    def outer_request_fingerprint(self, request: Any) -> str:
+        # Keyed binding prevents dictionary attacks against secret argv/env/stdin
+        # while remaining stable across workers and restarts.
+        payload = json.dumps({
+            "executable": request.executable,
+            "arguments": list(request.arguments),
+            "working_directory": request.working_directory,
+            "environment": dict(sorted((request.environment or {}).items())),
+            "timeout_seconds": request.timeout_seconds,
+            "declared_paths": list(request.declared_paths),
+            "declared_network": request.declared_network.to_dict(),
+            "stdin_mode": request.stdin_policy.mode.value,
+            "stdin": request.stdin_policy.content_bytes().decode("latin-1"),
+            "requested_privilege": request.requested_privilege,
+        }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hmac.new(self._config.hmac_key, payload, hashlib.sha256).hexdigest()
+
+    @staticmethod
+    def safe_result(result: ShellExecutionResult) -> dict[str, Any]:
+        return result.to_dict()
+
+    @staticmethod
+    def replay_result(data: dict[str, Any]) -> ShellExecutionResult:
+        drift = data["filesystem_drift"]
+        return ShellExecutionResult(
+            operation_id=data["operation_id"], decision=data["decision"],
+            warnings=tuple(data.get("warnings", ())), executable=data["executable"],
+            public_outcome=ShellPublicOutcome(data["public_outcome"]),
+            exit_code=data.get("exit_code"),
+            duration_seconds=float(data["duration_seconds"]),
+            timed_out=bool(data["timed_out"]),
+            termination_status=TerminationStatus(data["termination_status"]),
+            stdout_summary="", stderr_summary="",
+            stdout_sha256=data["stdout_sha256"], stderr_sha256=data["stderr_sha256"],
+            captured_bytes=int(data["captured_bytes"]),
+            observed_bytes=int(data["observed_bytes"]), line_count=int(data["line_count"]),
+            truncated=bool(data["truncated"]),
+            filesystem_drift=DriftResult(
+                drift_detected=bool(drift["drift_detected"]),
+                drift_coverage=DriftCoverage(drift["drift_coverage"]),
+                drift_truncated=bool(drift["drift_truncated"]),
+                new_paths=tuple(drift.get("new_paths", ())),
+                deleted_paths=tuple(drift.get("deleted_paths", ())),
+                modified_paths=tuple(drift.get("modified_paths", ())),
+            ),
+            network_summary=dict(data["network_summary"]),
+            audit_outcome=ShellExecutionState(data["audit_outcome"]),
+        )
+
+
+def _json_digest(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

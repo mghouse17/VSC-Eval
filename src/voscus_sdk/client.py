@@ -2,8 +2,8 @@
 
 Constructs the immutable :class:`~voscus_sdk.config.ClientConfig` and the
 :class:`~voscus_sdk.transport.http.HttpTransport`, and exposes the resource
-namespaces (``decisions``, ``approvals``, ``executions``, plus local-only
-``sessions``/``runs``) together with thin top-level workflow wrappers. The client
+namespaces (``sessions``, ``runs``, ``decisions``, ``approvals``, ``executions``,
+and ``github``) together with thin top-level workflow wrappers. The client
 is a context manager that closes the underlying httpx client on exit; its
 ``__repr__`` never renders the API key.
 """
@@ -19,12 +19,14 @@ from voscus_sdk.interceptors.base import Interceptor
 from voscus_sdk.logging import logger
 from voscus_sdk.models.approvals import Approval
 from voscus_sdk.models.decisions import EvaluationResponse
-from voscus_sdk.models.executions import Execution, ExecutionStatus
+from voscus_sdk.models.executions import Execution, ExecutionLease, ExecutionStatus
 from voscus_sdk.models.runs import Run, RunStatus
 from voscus_sdk.models.sessions import Session, SessionStatus
 from voscus_sdk.resources.approvals import Approvals
 from voscus_sdk.resources.decisions import Decisions
 from voscus_sdk.resources.executions import Executions
+from voscus_sdk.resources.github import GitHubOperations
+from voscus_sdk.resources.guarded import FilesystemOperations, GitOperations, ShellOperations
 from voscus_sdk.resources.runs import RunsResource
 from voscus_sdk.resources.sessions import SessionsResource
 from voscus_sdk.transport.http import HttpTransport
@@ -32,7 +34,7 @@ from voscus_sdk.transport.http import HttpTransport
 __all__ = ["VoscusClient"]
 
 
-class VoscusClient:
+class VoscusClient:  # pylint: disable=too-many-instance-attributes
     """Synchronous, typed client for the Voscus HTTP API.
 
     Example::
@@ -85,8 +87,12 @@ class VoscusClient:
         self.decisions = Decisions(self._transport, self._config)
         self.approvals = Approvals(self._transport, self._config)
         self.executions = Executions(self._transport, self._config)
-        self.sessions = SessionsResource()  # local-only; no transport
-        self.runs = RunsResource()  # local-only; no transport
+        self.github = GitHubOperations(self._transport, self._config)
+        self.filesystem = FilesystemOperations(self._transport, self._config)
+        self.shell = ShellOperations(self._transport, self._config)
+        self.git = GitOperations(self._transport, self._config)
+        self.sessions = SessionsResource(self._transport, self._config)
+        self.runs = RunsResource(self._transport, self._config)
 
     @property
     def config(self) -> ClientConfig:
@@ -100,40 +106,59 @@ class VoscusClient:
     # ------------------------------------------------------------------
 
     def start_session(
-        self, *, agent_name: str, metadata: Mapping[str, Any] | None = None
+        self, *, agent_name: str, metadata: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None, project_id: str | None = None,
     ) -> Session:
-        """Delegate to :meth:`sessions.start` (local-only correlation object)."""
-        return self.sessions.start(agent_name=agent_name, metadata=metadata)
+        """Delegate to the live persisted :meth:`sessions.start` route."""
+        return self.sessions.start(
+            agent_name=agent_name, metadata=metadata,
+            idempotency_key=idempotency_key, project_id=project_id,
+        )
 
     def complete_session(
-        self, session: Session, *, status: SessionStatus = SessionStatus.ENDED
+        self, session: Session, *, status: SessionStatus = SessionStatus.ENDED,
+        idempotency_key: str | None = None, project_id: str | None = None,
     ) -> Session:
         """Delegate to :meth:`sessions.complete`."""
-        return self.sessions.complete(session, status=status)
+        return self.sessions.complete(
+            session, status=status, idempotency_key=idempotency_key,
+            project_id=project_id,
+        )
 
-    def start_run(
-        self, *, session: Session, objective: str, metadata: Mapping[str, Any] | None = None
+    def start_run(  # pylint: disable=too-many-arguments
+        self, *, session: Session, objective: str,
+        metadata: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None, project_id: str | None = None,
     ) -> Run:
-        """Delegate to :meth:`runs.start` (local-only correlation object)."""
-        return self.runs.start(session=session, objective=objective, metadata=metadata)
+        """Delegate to the live persisted :meth:`runs.start` route."""
+        return self.runs.start(
+            session=session, objective=objective, metadata=metadata,
+            idempotency_key=idempotency_key, project_id=project_id,
+        )
 
-    def complete_run(
-        self, run: Run, *, status: RunStatus, summary: str | None = None
+    def complete_run(  # pylint: disable=too-many-arguments
+        self, run: Run, *, status: RunStatus, summary: str | None = None,
+        idempotency_key: str | None = None, project_id: str | None = None,
     ) -> Run:
         """Delegate to :meth:`runs.complete`."""
-        return self.runs.complete(run, status=status, summary=summary)
+        return self.runs.complete(
+            run, status=status, summary=summary,
+            idempotency_key=idempotency_key, project_id=project_id,
+        )
 
-    def request_decision(
+    def request_decision(  # pylint: disable=too-many-arguments
         self,
         action: Mapping[str, Any],
         *,
         session_id: str | None = None,
         run_id: str | None = None,
         idempotency_key: str | None = None,
+        project_id: str | None = None,
     ) -> EvaluationResponse:
         """Delegate to :meth:`decisions.request` (live ``POST /decisions``)."""
         return self.decisions.request(
-            action, session_id=session_id, run_id=run_id, idempotency_key=idempotency_key
+            action, session_id=session_id, run_id=run_id,
+            idempotency_key=idempotency_key, project_id=project_id,
         )
 
     def wait_for_approval(
@@ -156,7 +181,7 @@ class VoscusClient:
         metadata: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
     ) -> Execution:
-        """Delegate to :meth:`executions.report_started` (pending route)."""
+        """Delegate to the live leased :meth:`executions.report_started` flow."""
         return self.executions.report_started(
             action_id=action_id,
             decision_id=decision_id,
@@ -172,6 +197,7 @@ class VoscusClient:
         self,
         execution_id: str,
         *,
+        lease: ExecutionLease,
         status: ExecutionStatus,
         result_summary: str | None = None,
         result_reference: str | None = None,
@@ -182,9 +208,10 @@ class VoscusClient:
         result_metadata: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
     ) -> Execution:
-        """Delegate to :meth:`executions.report_result` (pending route)."""
+        """Delegate to fenced :meth:`executions.report_result`."""
         return self.executions.report_result(
             execution_id,
+            lease=lease,
             status=status,
             result_summary=result_summary,
             result_reference=result_reference,

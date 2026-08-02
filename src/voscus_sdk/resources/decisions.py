@@ -33,13 +33,14 @@ __all__ = ["Decisions"]
 class Decisions(Resource):
     """Client for the live ``/decisions`` and ``/evaluate`` endpoints."""
 
-    def request(
+    def request(  # pylint: disable=too-many-arguments
         self,
         action: Mapping[str, Any],
         *,
         session_id: str | None = None,
         run_id: str | None = None,
         idempotency_key: str | None = None,
+        project_id: str | None = None,
     ) -> EvaluationResponse:
         """High-level decision request — composes :meth:`create` (``POST /decisions``).
 
@@ -47,13 +48,12 @@ class Decisions(Resource):
         ``requires_approval`` property (True iff the decision is ESCALATE) to decide
         whether to wait for an approval.
 
-        ``session_id``/``run_id`` are **correlation-only**: they are attached to the
-        SDK's structured log for this call and are **never** sent to the server
-        (the ``/decisions`` contract accepts only ``{"action": ...}``; unknown
-        top-level and Action fields are rejected). They imply no server-side linkage.
+        ``session_id``/``run_id`` are sent as authenticated server-side linkage.
         """
-        response = self.create(action, idempotency_key=idempotency_key)
-        # Correlation ids are logged ONLY — never transmitted.
+        response = self.create(
+            action, session_id=session_id, run_id=run_id,
+            idempotency_key=idempotency_key, project_id=project_id,
+        )
         logger.info(
             "voscus_sdk.decision_requested",
             extra={
@@ -66,11 +66,14 @@ class Decisions(Resource):
         )
         return response
 
-    def create(
+    def create(  # pylint: disable=too-many-arguments
         self,
         action: Mapping[str, Any],
         *,
+        session_id: str | None = None,
+        run_id: str | None = None,
         idempotency_key: str | None = None,
+        project_id: str | None = None,
     ) -> EvaluationResponse:
         """Evaluate and **persist** an audited decision via ``POST /decisions``.
 
@@ -80,8 +83,15 @@ class Decisions(Resource):
         failures. Use :func:`~voscus_sdk.identifiers.generate_idempotency_key`.
         """
         payload = {"action": _require_action(action)}
+        if session_id is not None:
+            payload["session_id"] = session_id
+        if run_id is not None:
+            payload["run_id"] = run_id
         response = self._transport.request(
-            "POST", "/decisions", json=payload, idempotency_key=idempotency_key
+            "POST", "/decisions", json=payload, idempotency_key=idempotency_key,
+            project_id=(
+                project_id if project_id is not None else self._config.default_project_id
+            ),
         )
         return EvaluationResponse.from_response(response.body, meta=self._meta(response))
 

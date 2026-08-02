@@ -114,6 +114,8 @@ def _list_item(row: dict[str, Any], *, now) -> dict[str, Any]:
         "action_id": row["action_id"],
         "project_id": row["project_id"],
         "status": row["status"],
+        "role": row["role"],
+        "urgency": row["urgency"],
         "reviewer": row["reviewer"],
         "review_outcome": row["review_outcome"],
         "reason": row["reason"],
@@ -260,10 +262,14 @@ def _resolve(approval_id: str, verb: str):  # pylint: disable=too-many-return-st
         f"{outcome} via operator API"
     )
 
+    identity_source = (
+        "api_shared_credential"
+        if principal.id.startswith("shared:") else "api_authenticated"
+    )
     try:
         svc.resolve_approval(
             approval_id=approval_id, outcome=outcome, reason=effective_reason,
-            reviewed_by=reviewed_by, identity_source="api_authenticated",
+            reviewed_by=reviewed_by, identity_source=identity_source,
         )
     except ApprovalNotFoundError:
         return request_id_error(404, "approval_not_found", "Approval not found", request_id)
