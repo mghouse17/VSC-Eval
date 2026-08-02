@@ -134,10 +134,18 @@ rejection, post-provider crash recovery, provider preflight outage, database plu
 lost-response replay, and synchronized in-flight duplicates. No real provider or
 reusable credential is used by this matrix.
 
-Each case emits a JUnit report. `scripts/release_evidence_manifest.py` refuses
-failed, errored, skipped, missing, or extra cases, hashes every report, and binds
-the exact green matrix to the commit, repository, workflow ref, Actions run and
-attempt, runner OS, and Python version. The job retains the reports and manifest
+The same job separately crosses all nine guarded local mutations — filesystem
+write/delete/mkdir/rename/move, shell execute, and Git stage/commit/push — with
+five duplicate/failure adversaries: sequential replay, synchronized concurrent
+replay, conflicting key reuse, expired-owner takeover plus stale-owner fencing,
+and post-dispatch terminal ambiguity. This produces 45 additional cells without
+changing the six production-workflow cases.
+
+Each production case emits a JUnit report and the guarded-mutation matrix emits
+one additional report. `scripts/release_evidence_manifest.py` refuses failed,
+errored, skipped, missing, or extra cases/cells, hashes every report, and binds
+the exact green evidence to the commit, repository, workflow ref, Actions run
+and attempt, runner OS, and Python version. The job retains the reports and manifest
 for 90 days as `phase1-release-evidence-<run>-<attempt>`. Repository branch
 protection must require the named `phase1-release-evidence` check alongside the
 existing two jobs; defining a job in YAML cannot change that GitHub setting.

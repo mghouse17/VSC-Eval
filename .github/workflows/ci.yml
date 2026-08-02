@@ -133,10 +133,21 @@ jobs:
           pytest tests/test_production_workflow_live.py::test_database_outage_and_lost_api_response_replay_one_lifecycle -q --basetemp=.pytest-tmp-release-database-api --junitxml=release-evidence/05-database-api.xml
           pytest tests/test_production_workflow_live.py::test_two_inflight_workflows_share_one_mutation_pipeline -q --basetemp=.pytest-tmp-release-inflight --junitxml=release-evidence/06-inflight.xml
 
+      # Keep the six production workflow cases stable while binding the full
+      # 9 mutations x 5 failure boundaries matrix into the same artifact.
+      - name: Execute guarded mutation adversarial matrix
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: >-
+          pytest tests/test_mutation_adversarial_matrix.py -q
+          --basetemp=.pytest-tmp-release-adversarial
+          --junitxml=release-evidence/adversarial-matrix.xml
+
       - name: Validate and bind release evidence manifest
         run: >-
           python scripts/release_evidence_manifest.py
-          --junit release-evidence/*.xml
+          --junit release-evidence/0[1-6]-*.xml
+          --adversarial-junit release-evidence/adversarial-matrix.xml
           --output release-evidence/manifest.json
           --commit "${{ github.sha }}"
           --repository "${{ github.repository }}"

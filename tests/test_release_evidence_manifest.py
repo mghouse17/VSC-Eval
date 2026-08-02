@@ -8,7 +8,14 @@ from pathlib import Path
 import pytest
 import yaml
 
-from scripts.release_evidence_manifest import REQUIRED_CASES, build_manifest, main
+from scripts.release_evidence_manifest import (
+    ADVERSARIAL_BOUNDARIES,
+    ADVERSARIAL_MUTATIONS,
+    REQUIRED_ADVERSARIAL_CASES,
+    REQUIRED_CASES,
+    build_manifest,
+    main,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,14 +52,36 @@ def _metadata() -> dict[str, str]:
     }
 
 
+def _adversarial_report(path: Path, *, missing: bool = False) -> Path:
+    cases = sorted(REQUIRED_ADVERSARIAL_CASES)
+    if missing:
+        cases.pop()
+    testcases = "".join(f'<testcase name="{case}" />' for case in cases)
+    path.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        f'<testsuites><testsuite tests="{len(cases)}" failures="0" '
+        f'errors="0" skipped="0">{testcases}</testsuite></testsuites>',
+        encoding="utf-8",
+    )
+    return path
+
+
 def test_manifest_binds_exact_green_matrix_and_report_hashes(tmp_path):
     reports = _reports(tmp_path)
-    manifest = build_manifest(reports, _metadata())
+    matrix = _adversarial_report(tmp_path / "adversarial.xml")
+    manifest = build_manifest(reports, _metadata(), matrix)
 
     assert manifest["result"] == "passed"
     assert manifest["tests"] == 6
     assert manifest["required_cases"] == sorted(REQUIRED_CASES)
     assert all(len(item["sha256"]) == 64 for item in manifest["reports"])
+    assert manifest["adversarial_matrix"]["cells"] == 45
+    assert manifest["adversarial_matrix"]["mutations"] == list(
+        ADVERSARIAL_MUTATIONS
+    )
+    assert manifest["adversarial_matrix"]["boundaries"] == list(
+        ADVERSARIAL_BOUNDARIES
+    )
 
 
 @pytest.mark.parametrize("kind", ["missing", "failed", "unexpected"])
@@ -68,21 +97,40 @@ def test_manifest_refuses_incomplete_or_non_green_evidence(tmp_path, kind):
         reports[-1] = _report(reports[-1], "test_untrusted_extra_case")
 
     with pytest.raises(RuntimeError, match="release evidence"):
-        build_manifest(reports, _metadata())
+        build_manifest(
+            reports,
+            _metadata(),
+            _adversarial_report(tmp_path / "adversarial.xml"),
+        )
+
+
+def test_manifest_refuses_incomplete_adversarial_matrix(tmp_path):
+    with pytest.raises(RuntimeError, match="adversarial evidence"):
+        build_manifest(
+            _reports(tmp_path),
+            _metadata(),
+            _adversarial_report(tmp_path / "adversarial.xml", missing=True),
+        )
 
 
 def test_manifest_refuses_unbound_source_identity(tmp_path):
     metadata = _metadata()
     metadata["commit"] = "not-a-commit"
     with pytest.raises(RuntimeError, match="commit is invalid"):
-        build_manifest(_reports(tmp_path), metadata)
+        build_manifest(
+            _reports(tmp_path),
+            metadata,
+            _adversarial_report(tmp_path / "adversarial.xml"),
+        )
 
 
 def test_cli_writes_bounded_manifest(tmp_path, monkeypatch, capsys):
     reports = _reports(tmp_path)
+    matrix = _adversarial_report(tmp_path / "adversarial.xml")
     output = tmp_path / "evidence" / "manifest.json"
     argv = [
         "release_evidence_manifest.py", "--junit", *map(str, reports),
+        "--adversarial-junit", str(matrix),
         "--output", str(output), "--commit", "a" * 40,
         "--repository", "owner/repository", "--run-id", "123",
         "--run-attempt", "1", "--workflow-ref",
@@ -113,6 +161,10 @@ def test_ci_release_evidence_job_is_a_dependent_retained_check():
         step for step in steps
         if step["name"] == "Execute Phase 1 production workflow matrix"
     )
+    adversarial = next(
+        step for step in steps
+        if step["name"] == "Execute guarded mutation adversarial matrix"
+    )
     validate = next(
         step for step in steps
         if step["name"] == "Validate and bind release evidence manifest"
@@ -120,7 +172,10 @@ def test_ci_release_evidence_job_is_a_dependent_retained_check():
     upload = next(step for step in steps if step["name"] == "Preserve Phase 1 release evidence")
     assert checkout["with"]["persist-credentials"] is False
     assert all(case in matrix["run"] for case in REQUIRED_CASES)
+    assert "test_mutation_adversarial_matrix.py" in adversarial["run"]
+    assert "adversarial-matrix.xml" in adversarial["run"]
     assert "release_evidence_manifest.py" in validate["run"]
+    assert "--adversarial-junit" in validate["run"]
     assert upload["if"] == "always()"
     assert upload["uses"] == "actions/upload-artifact@v4"
     assert upload["with"]["retention-days"] == 90

@@ -116,7 +116,7 @@ def test_operation_key_is_required_at_runtime_and_every_facade_boundary():
         AgentRuntime.execute,
         GuardedFilesystem.read, GuardedFilesystem.write, GuardedFilesystem.delete,
         GuardedFilesystem.mkdir, GuardedFilesystem.rename, GuardedFilesystem.move,
-        GuardedShell.run, GuardedGit.commit, GuardedGit.push,
+        GuardedShell.run, GuardedGit.stage, GuardedGit.commit, GuardedGit.push,
     )
     for method in methods:
         parameter = inspect.signature(method).parameters["operation_key"]

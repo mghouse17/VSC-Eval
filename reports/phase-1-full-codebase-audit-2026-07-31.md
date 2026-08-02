@@ -10,7 +10,7 @@ full test suite, coverage, lint, and deployment-composition review.
 was reassessed on 2026-08-01 after remediation work; the original evidence is
 preserved below for traceability.
 **Remediation reassessment:** 2026-08-02
-**Code snapshot:** commit `37ed3c7` plus the current uncommitted Gate 1-3 worktree
+**Code snapshot:** commit `242b261` plus the current uncommitted remediation worktree
 changes. Items marked "working tree" are implemented and tested but not yet
 committed.
 
@@ -152,9 +152,10 @@ cleanly against Docker Engine 29.6.2 and Compose 5.3.1: **2 passed, 17 deselecte
 in 61.56s**. Project-scoped teardown also proved that no containment containers,
 volumes, or images remained. The same executions are owned by a separate mandatory
 `docker-containment` CI job that first requires a working daemon and Compose. A
-dependent `phase1-release-evidence` job now implements the six-case Gate 5 record;
-a green Actions execution and required-check branch-protection setting remain
-external evidence.
+dependent `phase1-release-evidence` job now implements the six-case Gate 5 record.
+Actions run `30764083414` produced the first green six-case artifact; a green run
+of the expanded 45-cell contract and the required-check branch-protection setting
+remain external evidence.
 
 The next workflow implementation batch closed two concrete composition gaps.
 The standalone SDK now has a distinct named-operator client that emits the
@@ -174,6 +175,17 @@ SDK suite is **160 passed in 14.19s**, and touched-source lint is **10.00/10**.
 The rebuilt live Docker containment proof also remains green: **2 passed, 17
 deselected in 65.35s**, followed by an empty project-scoped container, volume,
 and image inventory.
+
+The duplicate-prevention continuation closes the remaining Gate 2 operation-
+coverage gap with one exhaustive, enum-drift-guarded adversarial matrix. It
+crosses all nine guarded local mutations — filesystem write/delete/mkdir/
+rename/move, shell execute, and Git stage/commit/push — with sequential replay,
+synchronized concurrent replay, conflicting key reuse, expired-owner takeover
+plus stale-owner fencing, and post-dispatch terminal ambiguity. All **45 cells
+passed in 64.59s** with exactly one execution and connector dispatch per cell;
+UNKNOWN replay never redispatched. The retained release manifest remains a
+six-case production-workflow record and now additionally requires and hashes the
+exact 45-cell JUnit report.
 
 This does **not** close the release gate. Meaningful brokered Git mutation
 coverage, production containment, and the real disposable GitHub workflow are
@@ -227,7 +239,7 @@ Status meanings in this reassessment:
 | P1-04 — Decision retries not idempotent | **Remediated (working tree)** | `/decisions` requires `Idempotency-Key`, detects fingerprint conflicts, and replays terminal envelopes. Decision persistence and claimed-to-responded ledger finalization share one owned transaction; injected finalization failure rolls both back, releases the claim, and returns 503. |
 | P1-05 — Runtime retries can duplicate mutation | **Remediated (working tree)** | `AgentRuntime.execute()` and all filesystem, shell, and Git facade methods require a caller operation key. Mutations claim a principal/project/connector-scoped ledger before preflight, reuse the key for execution idempotency, replay terminal safe envelopes, reject conflicting fingerprints, fence expired pre-dispatch owners, and preserve `unknown` without redispatch. GitHub separately requires and durably claims its gateway key. |
 | P1-06 — Unknown outcomes/recovery | **Partial** | Runtime and GitHub ambiguity durably transition to `unknown` without redispatch. Unified and GitHub ledgers have authenticated, audited, ownership-scoped operator APIs and atomic evidence resolution; GitHub idempotency is principal/project scoped. General execution ownership is durable and fenced in governed runtime/gateway and authenticated HTTP/SDK paths, with deadline reconciliation that never reclaims dispatched work. File-backed runtime and gateway connector calls automatically renew execution plus ledger ownership. Create-PR recovery requires an empty exact-pair preflight and one exact desired-state match. Workflow dispatch requires a verified correlation contract, persists its server-owned token before mutation, and resolves a lost response only from one exact matching run. Broader per-mutation crash-window evidence remains incomplete. |
-| P1-07 — Agents can bypass the control point | **Remediated (working tree; external release record pending)** | The production Compose overlay runs an SDK-only agent with no authority mounts, Git, reusable provider/operator credentials, or provider egress. Application roles split workspace/shell, Git-only transport, and workspace-free GitHub authority. The live Docker bypass proof and complete disposable-repository workflow passed. CI now defines a dependent six-case `phase1-release-evidence` job with a hash-bound retained artifact; its green Actions record and required-check setting remain external evidence. |
+| P1-07 — Agents can bypass the control point | **Remediated (working tree; branch protection pending)** | The production Compose overlay runs an SDK-only agent with no authority mounts, Git, reusable provider/operator credentials, or provider egress. Application roles split workspace/shell, Git-only transport, and workspace-free GitHub authority. The live Docker bypass proof and complete disposable-repository workflow passed. Actions run `30764083414` produced the green dependent six-case artifact. The expanded artifact additionally binds the 45-cell mutation matrix; its green run and the required-check setting remain external evidence. |
 
 ### Additional remediation completed
 
@@ -253,7 +265,7 @@ Status meanings in this reassessment:
 | Complete policy binding | **Remediated (working tree)** | One canonical digest binds ordered effects/rules, complete conditions, reasons, defaults, and evaluator configuration; every executor revalidates the active digest immediately before dispatch. |
 | Capability-mint crash recovery | **Remediated (working tree)** | Runtime and GitHub recovery are restricted to authorized, never-dispatched executions. GitHub lease takeover selects exactly one fenced owner; the former strict xfail now passes normally. |
 | Decision atomicity | **Remediated (working tree)** | Decision persistence and `evaluated -> responded` finalization share one transaction. Injected terminal failure rolls back both, returns 503, and releases the key rather than caching the outage. |
-| Sequential/concurrent replay coverage | **Partial** | Decision and GitHub replay are covered. Filesystem proves sequential replay, conflict, concurrent duplicate calls, expired-lease fencing, and one dispatch; shell approval/resume and Git commit each prove both sequential and concurrent replay with one side effect. Shell/Git-specific takeover and stale-owner cases plus a separate case for every individual mutation remain. |
+| Sequential/concurrent replay coverage | **Remediated (working tree)** | The exhaustive guarded-mutation matrix covers every filesystem mutation, shell execute, and Git stage/commit/push across sequential and concurrent replay, conflicting reuse, expired-owner takeover/stale fencing, and post-dispatch ambiguity. Each of 45 cells asserts one execution and one connector dispatch. Mutation-enum drift fails collection. Decision and all seven GitHub mutations retain their boundary-specific ledger suites. |
 | Durable execution unknown | **Remediated (working tree)** | AgentRuntime and GitHub persist `unknown` in separate recovery transactions without redispatch; GitHub also atomically rolls back partial success reporting first. |
 | General execution ownership | **Remediated (working tree)** | Migration 025, `ExecutionService`, AgentRuntime, GitHub gateway, HTTP routes, SDK, and the reconciler implement durable claim/heartbeat/deadline state and fenced start/terminal CAS. File-backed runtime/gateway calls automatically renew execution plus outer-ledger ownership. Expired `authorized` work is replaceable; expired or fenced `executing` work becomes `unknown` and is never redispatched. |
 | GitHub recovery evidence | **Remediated (working tree)** | Safe operation-specific desired state and provider correlation are persisted. A server-owned, allowlisted, GET-only verifier resolves PR create/update/merge, branch deletion, content update, release creation, and workflow dispatch. Create PR requires a verified-empty preflight and one exact post-state candidate. Workflow dispatch requires a remotely verified correlation input/run-name contract, persists the opaque token before mutation, injects it server-side, and resolves a timeout or missing-ID response only from one exact workflow/ref/event/title match. Zero or multiple matches stay UNKNOWN without redispatch. |
@@ -264,7 +276,7 @@ Status meanings in this reassessment:
 | Git transport/config hardening | **Remediated (working tree)** | Effective push URLs, protocols, hosts, rewrites, multiple push URLs, unsafe local config, ambient `GIT_*`, and helpers are fail-closed and revalidated. Push execution uses the immutable approved source OID and validated URL, so a late source-ref or remote-config race cannot redirect it. A fixed askpass helper reads a bounded file-mounted token without putting it in Flask config, argv, or environment. Commits use a private index of the approved tree, immutable capability-bound parents, plumbing-only creation, server-owned identity, and expected-old branch-ref CAS. Late index/ref/config/attributes changes cannot alter the committed tree or overwrite a concurrent ref. |
 | Production GitHub gateway | **Remediated (working tree)** | Authenticated typed routes, server-owned credentials/repository allowlists, all seven SDK operations, approval-safe replay, deployment-egress isolation, and a real disposable public-repository push/create-PR proof have passed. |
 | OS/process/network containment | **Remediated (working tree; external release record pending)** | The route-only proxy, service roles, and containment overlay isolate the SDK agent from backend networks, authority mounts, Git, reusable credentials, and provider egress. The live Docker negative proof and real contained edit/test/stage/commit/push/PR workload passed. The release job depends on the non-skippable Docker check; a green Actions record and required-check setting remain. |
-| Production-shaped end-to-end proof | **Partial — local matrix and runner implementation complete** | Real disposable GitHub edit/test/stage/commit/push/PR, two authenticated approval/restart boundaries, terminal replay, complete linkage/audit verification, credential non-persistence, and authenticated rejection with no downstream dispatch pass. Local real-HTTP evidence also covers a post-PR terminal-report crash resolved from a server-owned GET without redispatch, a pre-dispatch GitHub 503 fenced retry, transient SQLite failure, a lost successful run-creation response after commit, two concurrent terminal callers, and two callers synchronized after both observe the same RUNNING run. CI executes the exact six-case matrix in isolated processes, rejects non-green or non-exact JUnit evidence, binds report hashes to the source/run identity, and retains the artifact for 90 days. The green external record and required-check setting remain. |
+| Production-shaped end-to-end proof | **Partial — expanded external record pending** | Real disposable GitHub edit/test/stage/commit/push/PR, two authenticated approval/restart boundaries, terminal replay, complete linkage/audit verification, credential non-persistence, and authenticated rejection with no downstream dispatch pass. Local real-HTTP evidence also covers a post-PR terminal-report crash resolved from a server-owned GET without redispatch, a pre-dispatch GitHub 503 fenced retry, transient SQLite failure, a lost successful run-creation response after commit, two concurrent terminal callers, and two callers synchronized after both observe the same RUNNING run. Actions run `30764083414` captured the original exact six-case green artifact. CI now also requires the exact hash-bound 45-cell mutation matrix; its green expanded record and the required-check setting remain. |
 
 ### Reassessment verification
 
@@ -294,10 +306,13 @@ check that depends on both ordinary build/test and non-skippable Docker containm
 It executes the six production cases in separate processes and uploads their JUnit
 reports plus a 90-day manifest artifact. The manifest validates an exact all-green
 case set, refuses skips and extras, hashes every report, and binds the evidence to
-the commit and Actions run identity. Manifest/YAML contract regressions are **8
-passed in 0.65s** and script/test lint is **10.00/10**. This is implementation
-evidence only; no green GitHub Actions run or branch-protection configuration was
-asserted from the local workspace.
+the commit and Actions run identity. The original six-case contract produced a
+green retained artifact in Actions run `30764083414`. The expanded contract keeps
+those six cases stable and additionally validates and hashes the exact 45-cell
+guarded-mutation JUnit matrix. Manifest/YAML contract regressions are **9 passed
+in 0.26s** and script/test lint is **10.00/10**. A green Actions artifact for the
+expanded contract and the required branch-protection configuration remain
+external evidence.
 
 The following focused command was run against the current working tree with an
 isolated workspace `--basetemp`:
@@ -320,10 +335,10 @@ python -m pylint src/
 10.00/10, exit 0
 ```
 
-The remediation checklist also records a clean full-suite run of **2938 passed,
-13 skipped, 3 deselected** after the current Gate 1 fixes. That full run was not
-repeated for this document update, so the focused reassessment above is the
-independently rerun evidence.
+The CI-equivalent non-performance/non-Docker suite was rerun sequentially with
+an isolated base temp after the complete matrix landed: **3237 passed, 5 skipped,
+13 deselected in 508.48s**, with **89.33%** total coverage against the 80% gate.
+The Docker boundary remains owned by its separate non-skippable CI job.
 
 ### Current exit-criteria decision
 
@@ -333,7 +348,7 @@ independently rerun evidence.
 | 2. Escalated actions pause for real approval | **Pass** | The real contained workflow paused at shell and staging across separate container runs and resumed only after named authenticated operator approvals. |
 | 3. Approval resumes or stops exactly once | **Pass in implemented production topology** | Approval/resume, completed-workflow replay, authenticated rejection with zero downstream dispatch, post-PR crash recovery, concurrent terminal replay, and synchronized in-flight whole-workflow duplicates pass. |
 | 4. Every outcome is durably stored and auditable | **Pass in implemented gateway paths** | Ambiguous outcomes are durably stored with linked safe evidence. Workflow dispatch stores correlation intent before mutation and can attribute a lost response from one exact run match; inconclusive evidence remains UNKNOWN. |
-| 5. Duplicate requests cannot duplicate execution | **Partial** | Decision, runtime/facade, and GitHub keys prevent duplicate dispatch in tested paths. Two synchronized callers that both observe the RUNNING lifecycle share one mutation pipeline, one commit, and one provider POST; terminal callers also replay without dispatch. The complete individual-mutation adversarial matrix remains broader than the demonstrated product workflow. |
+| 5. Duplicate requests cannot duplicate execution | **Pass in implemented production topology** | Whole-workflow synchronized and terminal duplicates share one mutation pipeline, one commit, and one provider POST. The exhaustive 45-cell guarded-mutation matrix separately proves every filesystem/shell/Git mutation across replay, concurrency, conflict, takeover/fencing, and post-dispatch ambiguity with one dispatch. Decision and the closed GitHub surface retain their scoped replay/fencing suites. |
 | 6. Outages have defined, implemented, tested behavior | **Partial** | SQLite, migration, ledger, reconciler, authenticated operator resolution, concrete GitHub read verification, fenced remote-worker token propagation, and automatic server-owned heartbeats exist. Production-shaped evidence covers a GitHub preflight 503, post-PR reporting crash, transient SQLite failure before persistence, and a lost HTTP response after durable run creation. Workflow-dispatch lost-response recovery is implemented and locally tested; its production-shaped release evidence remains to be captured. |
 | 7. Every meaningful mutation is routed through controls | **Pass in demonstrated workflow** | The real disposable-repository edit/test/stage/commit/push/PR ran through authenticated guarded routes, while Docker tests proved the agent lacked direct filesystem, Git, provider, credential, and egress paths. |
 
