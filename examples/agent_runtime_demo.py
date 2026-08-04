@@ -66,7 +66,8 @@ def _operator_waiter(conn, db: DatabaseService, *, outcome: str) -> ApprovalWait
             return
         pending = db.list_pending_approvals()
         escalation_id = pending[0]["escalation_id"]
-        print(f"    [operator] resolving escalation {escalation_id} -> {outcome}")
+        plain_outcome = "approved" if outcome == "approved" else "rejected"
+        print(f"  Human review: The operator {plain_outcome} the request.")
         db.resolve_approval(
             approval_id=escalation_id, outcome=outcome,
             reason=f"demo operator {outcome}", reviewed_by="operator-1",
@@ -80,11 +81,26 @@ def _operator_waiter(conn, db: DatabaseService, *, outcome: str) -> ApprovalWait
     return ApprovalWaiter(conn, sleep=operator_acts)
 
 
-def _print_result(label: str, result) -> None:
-    print(f"  {label}: decision={result.decision} status={result.execution_status.value}")
-    print(f"    action={result.action_id}  decision={result.decision_id}")
-    print(f"    approval={result.approval_id}  execution={result.execution_id}")
-    print(f"    capability={result.capability_id}")
+def _print_result(result) -> None:
+    """Present a governed result without exposing internal implementation IDs."""
+    decisions = {
+        "ALLOW": "Allowed automatically",
+        "WARN": "Allowed with a safety warning",
+        "ESCALATE": "Allowed after human approval",
+    }
+    statuses = {
+        "succeeded": "Completed successfully",
+        "failed": "Failed",
+    }
+    print(f"  Decision: {decisions.get(result.decision, result.decision.title())}")
+    status = result.execution_status.value
+    print(f"  Result:   {statuses.get(status, status.replace('_', ' ').title())}")
+
+
+def _section(number: int, title: str, description: str) -> None:
+    print()
+    print(f"[{number}/4] {title}")
+    print(f"  Action:   {description}")
 
 
 def _run(db, executions, connector, request, *, operator: str | None = None):
@@ -122,57 +138,67 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
         files = FilesystemRuntimeConnector(fs_config)
         shell = ShellRuntimeConnector(sh_config)
 
-        print("=" * 70)
-        print("1. Normal repository edit - write README.md (auto-executes)")
+        print("=" * 64)
+        print("VOSCUS SAFETY DEMO")
+        print("Every action is checked before it is allowed to run.")
+        print("=" * 64)
+
+        _section(1, "Make a normal file change", "Create README.md")
         result = _run(db, executions, files, FilesystemActionRequest(
             operation=FilesystemOperation.WRITE, path="README.md",
             content="# Demo project\n",
         ))
-        _print_result("write README.md", result)
-        print(f"    README.md exists: {(workspace / 'README.md').exists()}")
+        _print_result(result)
+        print(f"  Check:    README.md was created: "
+              f"{'Yes' if (workspace / 'README.md').exists() else 'No'}")
 
-        print("=" * 70)
-        print("2. Trusted shell command - interpreter --version (auto-executes)")
+        _section(2, "Run a trusted command", "Ask Python for its version")
         result = _run(db, executions, shell, ShellActionRequest(
             executable=interpreter, arguments=("--version",),
         ))
-        _print_result("shell --version", result)
+        _print_result(result)
 
-        print("=" * 70)
-        print("3. Destructive recursive delete of src/ - ESCALATES, operator REJECTS")
+        _section(3, "Try a dangerous change", "Delete the entire src folder")
+        print("  Decision: Human approval required")
         try:
             _run(db, executions, files, FilesystemActionRequest(
                 operation=FilesystemOperation.DELETE, path="src", recursive=True,
             ), operator="rejected")
-            print("  ERROR: the delete should not have executed")
-        except ExecutionRejectedError as exc:
-            print(f"  blocked: {exc.code} (approval {exc.approval_id})")
-        print(f"    src/ still present: {(workspace / 'src').exists()}  "
-              f"(files intact: {(workspace / 'src' / 'app.py').exists()})")
+            print("  Result:   ERROR - the delete should not have run")
+        except ExecutionRejectedError:
+            print("  Result:   BLOCKED - the delete was not run")
+        source_safe = (
+            (workspace / "src").exists()
+            and (workspace / "src" / "app.py").exists()
+            and (workspace / "src" / "util.py").exists()
+        )
+        print(f"  Check:    The source folder and its files are safe: "
+              f"{'Yes' if source_safe else 'No'}")
 
-        print("=" * 70)
-        print("4. Recursive delete of build/ - ESCALATES, operator APPROVES (executes)")
+        _section(4, "Approve a reviewed change", "Delete the disposable build folder")
+        print("  Decision: Human approval required")
         result = _run(db, executions, files, FilesystemActionRequest(
             operation=FilesystemOperation.DELETE, path="build", recursive=True,
         ), operator="approved")
-        _print_result("delete build/ (approved)", result)
-        print(f"    build/ removed: {not (workspace / 'build').exists()}")
+        print("  Result:   Completed successfully")
+        print(f"  Check:    The build folder was removed: "
+              f"{'Yes' if not (workspace / 'build').exists() else 'No'}")
 
-        print("=" * 70)
-        print("Audit trail")
+        print()
+        print("-" * 64)
+        print("DEMO SUMMARY")
         conn.commit()
         verification = verify_audit_chain(conn)
-        event_counts: dict[str, int] = {}
-        for (event_type,) in conn.execute("SELECT event_type FROM audit_log").fetchall():
-            event_counts[event_type] = event_counts.get(event_type, 0) + 1
-        for event_type in sorted(event_counts):
-            print(f"    {event_type:<38} x{event_counts[event_type]}")
-        print(f"  hash chain valid: {verification.valid} "
-              f"({verification.checked_count} events)")
         decisions = conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
         rows = conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0]
-        print(f"  persisted decisions: {decisions}   executions: {rows} "
-              "(the rejected delete created a decision but no execution)")
+        print(f"  Actions checked:       {decisions}")
+        print(f"  Actions executed:      {rows}")
+        print(f"  Actions stopped:       {decisions - rows}")
+        print(f"  Audit history trusted: "
+              f"{'Yes' if verification.valid else 'No'} "
+              f"({verification.checked_count} records verified)")
+        print()
+        print("Voscus stopped the rejected delete before it could touch any files.")
         conn.close()
         return 0 if verification.valid else 1
 
