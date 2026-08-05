@@ -16,6 +16,11 @@ services:
       # operator-provided .env file or the shell environment. Empty means
       # the corresponding feature is unavailable.
       VOSCUS_ADMIN_KEY: ${VOSCUS_ADMIN_KEY:-}
+      # Named operators (``operator_id=credential,...``). Approval commands go
+      # through the authenticated API rather than the database, so without this
+      # the only way to administer approvals against this stack is the shared
+      # legacy admin key, which carries no individual provenance.
+      VOSCUS_OPERATOR_KEYS: ${VOSCUS_OPERATOR_KEYS:-}
       VOSCUS_AGENT_KEYS: ${VOSCUS_AGENT_KEYS:-}
       VOSCUS_GITHUB_WEBHOOK_SECRET: ${VOSCUS_GITHUB_WEBHOOK_SECRET:-}
       VOSCUS_GITHUB_TOKEN: ${VOSCUS_GITHUB_TOKEN:-}

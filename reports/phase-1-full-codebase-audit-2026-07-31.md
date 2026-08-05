@@ -14,6 +14,44 @@ preserved below for traceability.
 changes. Items marked "working tree" are implemented and tested but not yet
 committed.
 
+## 2026-08-05 GitHub crash-window matrix
+
+Checklist item 3.5 required "the complete production crash-window matrix" for
+the GitHub gateway. It now exists: `tests/test_github_crash_window_matrix.py`
+holds **28 cells — seven gateway mutations × four crash windows — all green**,
+plus 29 contract regressions in `tests/test_github_crash_window_contract.py`.
+The `phase1-release-evidence` manifest gains a fail-closed 28-cell section and a
+contract hash covering the matrix module, its harness, and its child-process
+server.
+
+Two findings came out of building it, and both matter more than the tests:
+
+**1. Automatic GitHub reconciliation is unreachable for scoped work.** The
+candidate query compares a project scope string with a lifecycle project UUID,
+so it can only ever select operations that carried neither a project header nor
+a session/run. This is why the 28 cells run on the default scope — running them
+scoped would have silently proven nothing about the automatic path. Recorded as
+Open above and as a downgrade of checklist item 3.3 from DONE to PARTIAL.
+
+**2. An in-process exception cannot demonstrate a crash window.** Every
+exception that escapes `GitHubGateway.execute`, including `ApprovalPendingError`
+on the approval-pending path, is caught at `github_gateway/service.py:298`,
+which calls `idempotency.release(...)` and hands ownership back cleanly. Two
+successive designs for this matrix were rejected for claiming crash and fencing
+evidence from that path. The window is now induced by an actual `os._exit(137)`
+inside a preflight GET of the request that owns the ledger claim, and every such
+cell asserts the dead owner's lease was **not** released — so a regression to
+handled-cleanup semantics fails loudly instead of passing quietly.
+
+What this is and is not: the evidence is **locally production-shaped** — real
+Flask application, real loopback sockets, real SDK clients, a file-backed
+provider stand-in whose state survives a process death, and real database and
+transport boundaries for every fault. It is **not externally demonstrated**.
+No green Actions artifact exists for the expanded contract, branch protection
+has not been configured to require it, and nothing here ran against a real
+disposable GitHub repository. **The Gate 5 external release gate remains NOT
+MET.**
+
 ## 2026-08-01 remediation reassessment
 
 The 2026-08-02 workflow-dispatch correlation remediation is covered by the
@@ -268,6 +306,9 @@ Status meanings in this reassessment:
 | Sequential/concurrent replay coverage | **Remediated (working tree)** | The exhaustive guarded-mutation matrix covers every filesystem mutation, shell execute, and Git stage/commit/push across sequential and concurrent replay, conflicting reuse, expired-owner takeover/stale fencing, and post-dispatch ambiguity. Each of 45 cells asserts one execution and one connector dispatch. Mutation-enum drift fails collection. Decision and all seven GitHub mutations retain their boundary-specific ledger suites. |
 | Durable execution unknown | **Remediated (working tree)** | AgentRuntime and GitHub persist `unknown` in separate recovery transactions without redispatch; GitHub also atomically rolls back partial success reporting first. |
 | General execution ownership | **Remediated (working tree)** | Migration 025, `ExecutionService`, AgentRuntime, GitHub gateway, HTTP routes, SDK, and the reconciler implement durable claim/heartbeat/deadline state and fenced start/terminal CAS. File-backed runtime/gateway calls automatically renew execution plus outer-ledger ownership. Expired `authorized` work is replaceable; expired or fenced `executing` work becomes `unknown` and is never redispatched. |
+| Compose stack could not configure a named operator | **Remediated 2026-08-05** | `docker-compose.yml` interpolated `VOSCUS_ADMIN_KEY` and `VOSCUS_AGENT_KEYS` but never `VOSCUS_OPERATOR_KEYS`, so the shipped stack could only administer approvals through the shared legacy admin key — the one credential with no individual provenance. Approval commands moved behind the authenticated API (`cli.py` `_approval_api_config`), which made this visible as a container CLI failure rather than a configuration gap. `VOSCUS_OPERATOR_KEYS` is now an empty-defaulted interpolation on the `voscus` service, blanked in the containment overlay beside the other inherited secrets so an ambient shell value cannot collide with `VOSCUS_OPERATOR_KEYS_FILE`, documented in `.env.example`, and covered by `tests/test_docker_config.py` (the containerised CLI reaches the API with a named operator, and fails closed with `VOSCUS_OPERATOR_KEY is required` without one). |
+| Automatic GitHub reconciliation reachability | **Open — found 2026-08-05** | `GitHubAutomaticRecovery.due_candidates` compares `github_gateway_requests.project_id` (a project **scope string**) with `executions.project_id`/`actions.project_id` (a canonical **lifecycle project UUID**). The namespaces are never equal, so the scheduled sweep selects a GitHub UNKNOWN row only when the originating request carried no `X-Voscus-Project-ID` header **and** no session/run. In any project-scoped or lifecycle-linked deployment the automatic reconciler is unreachable and UNKNOWN work waits for an operator. Existing unit coverage passes because it seeds ledger rows directly with matching scopes rather than going through the gateway; the defect only appears over the real HTTP path. Pinned by `tests/test_github_crash_window_contract.py::test_project_scoped_unknown_is_invisible_to_automatic_reconciliation`. |
+| GitHub crash-window evidence | **Remediated locally (external record pending)** | 28 production-shaped cells — seven gateway mutations × four crash windows — are green. Real process death (`os._exit(137)`) inside a preflight GET proves a killed owner's lease is not released, that zero provider mutations occurred, and that a fenced resume after expiry yields exactly one eventual mutation. A SQLite trigger rejecting only the final `status='succeeded'` ledger write proves `complete_execution` and both success audits roll back atomically. Lost-response and lost-caller-response windows prove no redispatch and durable terminal replay. Every UNKNOWN cell is resolved through the real `Reconciler.run_once()`. Two attribution gaps remain open under Gate 3.5 (`_update_pull_request` binds no head SHA or correlation; `_update_content` never re-checks `expected_sha` and records no commit SHA). No green Actions artifact and no disposable-repository run exist for this contract. |
 | GitHub recovery evidence | **Remediated (working tree)** | Safe operation-specific desired state and provider correlation are persisted. A server-owned, allowlisted, GET-only verifier resolves PR create/update/merge, branch deletion, content update, release creation, and workflow dispatch. The separate scheduled reconciler now processes correctly linked UNKNOWN rows in bounded batches, atomically finalizes execution plus gateway ledger on conclusive evidence, and backoff-stamps inconclusive/error attempts without redispatch. Create PR requires a verified-empty preflight and one exact post-state candidate. Workflow dispatch requires a remotely verified correlation input/run-name contract and one exact workflow/ref/event/title match. Zero or multiple matches stay UNKNOWN. |
 | Operator reconciliation API | **Remediated (working tree)** | Unified-ledger and GitHub gateway list/inspect/observe-evidence/reconcile/resolve are dual-authenticated, exact-project/principal scoped, audited, and refuse shared credentials. Migration 024 prevents cross-tenant GitHub key collisions and recovery disclosure. The observation endpoint returns only a fresh bounded descriptor from the server-owned read verifier; terminal resolution reattests it, so operator assertions alone fail closed. External repository scope and canonical lifecycle project UUID linkage are validated separately. |
 | SDK and API completeness | **Remediated (working tree)** | Execution retry, persistent authenticated session/run lifecycle, atomic decision hierarchy linkage, the seven-operation GitHub gateway, and guarded filesystem/shell/Git executors all have authenticated live HTTP and standalone typed SDK workflows. |

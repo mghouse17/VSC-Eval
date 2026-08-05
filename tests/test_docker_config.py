@@ -387,7 +387,8 @@ def test_compose_does_not_enable_debug_or_env_file():
 def test_compose_does_not_hardcode_secrets():
     env = _compose()["services"]["voscus"]["environment"]
     for key in (
-        "VOSCUS_ADMIN_KEY", "VOSCUS_AGENT_KEYS", "VOSCUS_GITHUB_WEBHOOK_SECRET",
+        "VOSCUS_ADMIN_KEY", "VOSCUS_OPERATOR_KEYS", "VOSCUS_AGENT_KEYS",
+        "VOSCUS_GITHUB_WEBHOOK_SECRET",
         "VOSCUS_GITHUB_TOKEN", "VOSCUS_GITHUB_ALLOWED_REPOSITORIES",
     ):
         value = env[key]
@@ -506,6 +507,12 @@ def _docker_ready() -> bool:
 
 _DOCKER_READY = _docker_ready()
 
+# Test-only operator credential for the disposable compose stack. Never a real
+# secret and never written into docker-compose.yml, which keeps every credential
+# as an empty-defaulted interpolation.
+_TEST_OPERATOR_ID = "docker-test-operator"
+_TEST_OPERATOR_KEY = "docker-test-operator-key"  # nosec B105 - disposable fixture
+
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -531,9 +538,13 @@ def fixture_docker_ctx(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("voscus-docker-test")
     port = _free_port()
     env_file = tmp / "test.env"
+    # A named operator credential, not the shared legacy admin key: approval
+    # commands reach the authenticated API, and without an operator configured
+    # the API answers 503 admin_key_not_configured.
     env_file.write_text(
         f"VOSCUS_HTTP_PORT={port}\n"
         "VOSCUS_ADMIN_KEY=\n"
+        f"VOSCUS_OPERATOR_KEYS={_TEST_OPERATOR_ID}={_TEST_OPERATOR_KEY}\n"
         "VOSCUS_AGENT_KEYS=\n"
         "VOSCUS_GITHUB_WEBHOOK_SECRET=\n",
         encoding="utf-8",
@@ -551,10 +562,17 @@ def fixture_docker_ctx(tmp_path_factory):
 
 
 def _compose_run(ctx, args, timeout=180):
+    # Explicit UTF-8 with replacement: text=True alone decodes with the Windows
+    # ANSI codepage, and Docker's build output contains bytes cp1252 cannot map.
+    # That raised UnicodeDecodeError inside subprocess's reader thread, which
+    # surfaces only as a warning while the captured output is lost entirely --
+    # so an assertion about stdout/stderr could be judging nothing at all.
     return subprocess.run(
         ctx["base"] + args,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         check=False,
         cwd=str(_REPO_ROOT),
@@ -597,7 +615,8 @@ def _wait_for_healthy(ctx, timeout=120) -> None:
     while time.time() < deadline:
         inspect = subprocess.run(
             ["docker", "inspect", "--format", "{{.State.Health.Status}}", container],
-            capture_output=True, text=True, timeout=30, check=False, env=ctx["env"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30, check=False, env=ctx["env"],
             stdin=subprocess.DEVNULL,
         )
         status = inspect.stdout.strip()
@@ -663,14 +682,45 @@ class TestDockerIntegration:
         assert result.returncode == 0, result.stderr[-2000:]
         assert "Decision:" in result.stdout
 
-    def test_container_cli_approvals_runs_against_mounted_database(self, compose_stack):
-        _wait_for_healthy(compose_stack)  # DB must exist (CLI never creates it)
+    def test_container_cli_approvals_reaches_the_authenticated_api(self, compose_stack):
+        """`approvals list` is an API client now, not a database reader.
+
+        Approval administration moved behind the authenticated HTTP API, so the
+        containerised CLI needs a Voscus API URL and a named operator credential
+        — the mounted database alone is no longer enough, and the command fails
+        with a configuration error without them (covered below). Reaching the
+        service by its Compose DNS name also proves the published loopback port
+        is not the only route in.
+        """
+        _wait_for_healthy(compose_stack)
         result = _compose_run(
             compose_stack,
-            ["run", "--rm", "--no-deps", "voscus",
-             "python", "-m", "voscus", "approvals", "list"],
+            ["run", "--rm", "--no-deps",
+             "-e", "VOSCUS_API_URL=http://voscus:5000",
+             "-e", f"VOSCUS_OPERATOR_KEY={_TEST_OPERATOR_KEY}",
+             "voscus", "python", "-m", "voscus", "approvals", "list"],
         )
         assert result.returncode == 0, result.stderr[-2000:]
+        assert "No pending approvals." in result.stdout, result.stdout[-2000:]
+
+    def test_container_cli_approvals_fails_closed_without_an_operator_credential(
+        self, compose_stack,
+    ):
+        """No credential means no approval administration, and a clear reason.
+
+        This is the failure the mounted-database-only invocation used to hit
+        silently; pinning it keeps the requirement visible instead of it looking
+        like a broken container.
+        """
+        _wait_for_healthy(compose_stack)
+        result = _compose_run(
+            compose_stack,
+            ["run", "--rm", "--no-deps",
+             "-e", "VOSCUS_API_URL=http://voscus:5000",
+             "voscus", "python", "-m", "voscus", "approvals", "list"],
+        )
+        assert result.returncode != 0
+        assert "VOSCUS_OPERATOR_KEY is required" in result.stderr, result.stderr[-2000:]
 
     def test_container_cli_audit_runs_against_mounted_database(self, compose_stack):
         _wait_for_healthy(compose_stack)

@@ -20,6 +20,11 @@ services:
       VOSCUS_SERVICE_ROLE: workspace_executor
       VOSCUS_ADMIN_KEY: ""
       VOSCUS_AGENT_KEYS: ""
+      # Blanked for the same reason as the keys above: this service takes its
+      # operator credentials from the mounted secret file below, and an ambient
+      # VOSCUS_OPERATOR_KEYS in the deployer's shell would otherwise be
+      # interpolated by the base file and collide with the _FILE form.
+      VOSCUS_OPERATOR_KEYS: ""
       VOSCUS_GITHUB_WEBHOOK_SECRET: ""
       VOSCUS_WORKSPACE_ROOT: /workspace
       VOSCUS_FILES_POLICY_PATH: /app/policies/filesystem.yaml

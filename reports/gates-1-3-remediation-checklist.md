@@ -1,7 +1,10 @@
 # Gates 1–3 remediation checklist
 
 Live working document. Authoritative criteria:
-`reports/phase-1-full-codebase-audit-2026-07-31.md` lines 607–632.
+`reports/phase-1-full-codebase-audit-2026-07-31.md` — the
+`## Required remediation sequence` block (Gate 0 through Gate 5). The pointer
+here previously cited lines 607–632, which the 2026-08-01/08-02 reassessment
+prose pushed down; the gate list now begins at line 956.
 
 Status vocabulary: **DONE** (change landed + a test that fails without it) ·
 **PARTIAL** (some criteria met, named gaps) · **OPEN** (not started) ·
@@ -39,9 +42,9 @@ without the change.
 |---|---|---|---|---|
 | 3.1 | UNKNOWN persisted durably with reconciliation evidence | **DONE** — AgentRuntime and GitHub both use a distinct recovery transaction after ambiguous dispatch/reporting. GitHub atomically rolls back partial terminal reporting before marking both execution and gateway ledger `unknown`; neither path redispatches. | `AgentRuntime._persist_unknown`; gateway migration 022 and `GitHubGateway._persist_unknown` | runtime governance regressions plus GitHub timeout and injected terminal-ledger-failure regressions |
 | 3.2 | Leases/heartbeats cover executions and GitHub work, with fencing | **DONE** — migration 025 adds durable general-execution owners, expiries, heartbeats, absolute deadlines, and monotonic fencing tokens. AgentRuntime and GitHub dispatch claim before start and use fenced terminal CAS; expired `authorized` ownership may be replaced, while `executing` work is never reclaimed. Authenticated HTTP claim/heartbeat endpoints enforce action ownership and the SDK propagates the server-issued reference. File-backed AgentRuntime and GitHub provider calls now automatically renew both execution and outer-ledger ownership on thread-owned connections, stop renewal before terminal persistence, and quarantine forced fencing as `unknown`. | retain production monitoring for heartbeat failures; external SDK workers must call the exposed heartbeat operation while their out-of-process work is active | `tests/test_execution_leases.py`, `tests/test_execution_heartbeat.py`, `tests/test_github_gateway_heartbeat.py`, `tests/test_executions_route.py`, `tests/sdk/test_integration_executions.py` |
-| 3.3 | Reconciliation truthful and effective | **DONE (working tree)** — truthfulness and schema gating are retained: heartbeat state is owned by atomic migration 020; constructor and `--health` perform no schema writes before the schema gate. The separate scheduled reconciler now selects only correctly tenant/project/action/execution-linked GitHub UNKNOWN rows and invokes the concrete server-owned verifier's allowlisted fixed GETs in bounded batches. Conclusive evidence atomically finalizes execution plus gateway ledger; inconclusive reads and provider errors stamp a safe attempt and observe retry backoff without redispatch. Provider-read failures fail the sweep health signal. The containment role owns only provider egress and the scoped GitHub secret, with no broker network, workspace, inbound port, operator credential, or mutation gateway. | retain production monitoring and expand concrete verifiers when new remote mutation types are added | `tests/test_reconcile.py`; `tests/test_github_recovery_verifier.py`; production crash-recovery test |
+| 3.3 | Reconciliation truthful and effective | **PARTIAL — downgraded from DONE on 2026-08-05.** Everything previously claimed holds *for the unscoped configuration*: heartbeat state is owned by atomic migration 020; constructor and `--health` perform no schema writes before the schema gate; the scheduled reconciler invokes the concrete server-owned verifier's allowlisted fixed GETs in bounded batches; conclusive evidence atomically finalizes execution plus gateway ledger; inconclusive reads and provider errors stamp a safe attempt and observe retry backoff without redispatch; provider-read failures fail the sweep health signal; the containment role owns only provider egress and the scoped GitHub secret. **The new gap:** building the crash-window matrix over the real HTTP path showed the sweep can never select project-scoped or lifecycle-linked work. `GitHubAutomaticRecovery.due_candidates` compares `github_gateway_requests.project_id` — a project **scope string** — against `executions.project_id`/`actions.project_id`, which hold a canonical **lifecycle project UUID**. Those namespaces are never equal, so a candidate exists only when the request carried no `X-Voscus-Project-ID` header **and** no session/run. The prior "selects only correctly tenant/project/action/execution-linked rows" wording is literally true and materially misleading: outside the unscoped case the intersection is empty. The existing unit tests pass because they seed ledger rows directly with already-matching scopes instead of going through the gateway. | compare compatible namespaces in the candidate query so scoped and lifecycle-linked UNKNOWN rows become eligible | `tests/test_reconcile.py`; `tests/test_github_recovery_verifier.py`; the gap itself is pinned by `tests/test_github_crash_window_contract.py::test_project_scoped_unknown_is_invisible_to_automatic_reconciliation`, which asserts **current** behaviour and must be replaced when it is fixed |
 | 3.4 | Authenticated operator APIs for UNKNOWN/stuck work | **DONE for repository-owned ledgers** — unified and GitHub gateway work have list/filter, inspect, conservative no-redispatch reconcile, fresh server-owned evidence observation, and atomic evidence resolution APIs. Every call requires both a named operator credential and the owning agent credential, is exact-project scoped, and is audited; shared legacy credentials are refused. External GitHub repository scope and canonical lifecycle project UUID linkage are validated as distinct namespaces. Agent execution routes cannot self-reconcile. Terminal resolution requires attestation by the server-owned verifier; missing or rejected verification fails closed without changing state. | operation-specific remote evidence resolvers remain under 3.3/3.5, not access control | `tests/test_recovery_routes.py`, `tests/sdk/test_operator_client.py`, production crash-recovery test |
-| 3.5 | GitHub external evidence across all four crash windows | **PARTIAL** — migration 022 persists safe, operation-specific desired-state evidence and provider correlation for ambiguous outcomes. The concrete verifier uses fresh GET state and rejects stale/mismatched/operator-only evidence; raw authored values are represented by SHA-256 digests. Create PR requires a verified-empty preflight and one exact desired-state match. Workflow dispatch requires a remotely verified correlation contract and can attribute a run even when the mutation response is lost. | finish the complete production crash-window matrix | `tests/test_github_gateway_runtime.py`, `tests/test_github_recovery_verifier.py`, concrete `/resolve` no-redispatch regression in `tests/test_recovery_routes.py` |
+| 3.5 | GitHub external evidence across all four crash windows | **PARTIAL — behavioural matrix now complete; attribution outstanding.** The complete production-shaped crash-window matrix landed on 2026-08-05: **28 cells (7 gateway mutations × 4 crash windows), all green.** Each cell drives the real Flask application over a loopback socket with the real `voscus_sdk` client and a file-backed stateful provider, and each fault is a real boundary — an actual `os._exit(137)` process death inside a preflight GET (proving the killed owner's ledger lease is *not* released, that zero provider mutations occurred, and that a fenced resume after lease expiry produces exactly one eventual mutation); a provider response lost *after* the mutation landed; a SQLite trigger rejecting only the final `status='succeeded'` ledger write (proving `complete_execution` and both `github_gateway_forwarded`/`_succeeded` audits roll back atomically and both records become UNKNOWN); and a committed 2xx discarded before the caller sees it. Every UNKNOWN cell is resolved through the real scheduled `Reconciler.run_once()` on a separate caller-thread connection after the server is stopped, asserting GET-only bounded reads, `reconciliation_mode=automatic`, a `system`/`voscus-reconciler` audit actor, atomic execution+ledger finalization, `safe_result_json` still absent, and no redispatch on replay. Migration 022's safe desired-state evidence, the digest-only representation of authored values, the verified-empty create-PR preflight, and the workflow correlation contract are all exercised per operation. **Two residual attribution gaps, deliberately not closed here:** `_update_pull_request` (`recovery.py:159-179`) checks every requested field but binds no head SHA and no correlation, and `_update_content` (`:213-232`) verifies path/branch/content digest but never re-checks the persisted `expected_sha` and records no commit SHA — so a third party independently producing the same field values or byte-identical content would be attested as this operation's success. The cells arrange a differing pre-state so a change is genuinely proven, which does not fix production attribution. Related: only `_delete_branch` can ever attest `failed`; the other six resolve to `succeeded` or stay UNKNOWN, so automatic resolution is effectively automatic *success* resolution outside branch deletion. | bind head SHA/correlation in `_update_pull_request` and `expected_sha`/commit SHA in `_update_content`; then this row can go DONE | `tests/test_github_crash_window_matrix.py` (28 cells), `tests/test_github_crash_window_contract.py` (29 regressions), `tests/test_github_gateway_runtime.py`, `tests/test_github_recovery_verifier.py`, concrete `/resolve` no-redispatch regression in `tests/test_recovery_routes.py` |
 
 ---
 
@@ -77,6 +80,64 @@ calling `consume_approval_for_execution` without `active_policy_version` — a
 direct and intended consequence of making that argument mandatory. The test now
 passes the decision's real recorded policy version, because a deliberately wrong
 one would fail earlier on policy binding and prove nothing about the CAS.
+
+## GitHub crash-window matrix (2026-08-05)
+
+```
+tests/test_github_crash_window_matrix.py     28 passed  (new, 7 x 4)
+tests/test_github_crash_window_contract.py   29 passed  (new)
+tests/test_release_evidence_manifest.py      17 passed  (+8)
+```
+
+**Locally production-shaped.** All 28 cells run against the real Flask
+application served by `werkzeug.serving.make_server` on a loopback port, driven
+by the real `voscus_sdk` client, with a *file-backed* stateful GitHub stand-in
+whose state and call log survive a process death. The pre-dispatch window kills
+a real OS process (`os._exit(137)`) from inside a preflight GET, so no `except`,
+`finally`, or `atexit` handler runs. That distinction is load bearing: every
+exception that escapes `GitHubGateway.execute` — `ApprovalPendingError`
+included — is caught by the outer handler at `github_gateway/service.py:298`,
+which calls `idempotency.release(...)`. An in-process raise therefore proves
+handled cleanup, never a stranded lease, and two earlier designs for this matrix
+were rejected for exactly that reason.
+
+**Not externally demonstrated.** No green CI artifact exists for the expanded
+contract. The `phase1-release-evidence` job now runs the matrix under
+`-o xfail_strict=true` and the manifest refuses the artifact unless all 28 named
+cells are present and green, but that job has not been executed on Actions, and
+branch protection has not been configured to require it. Nothing here has been
+run against a real disposable GitHub repository. The Gate 5 external release
+gate remains **NOT MET**.
+
+**Release-evidence contract.** `scripts/release_evidence_manifest.py` gains a
+`github_crash_matrix` section (28 cells, stable operation and window
+identifiers) and a `contract` block binding the manifest to
+`TEST_CONTRACT_VERSION` plus the SHA-256 of the matrix module, its harness, and
+the child-process server — hashing only the parametrized module would advertise
+a binding it does not have, since nearly all the behaviour lives in the harness.
+The three sections now share one `_validate_case_reports` helper, which
+additionally rejects duplicate case names (the previous `set` hid them) and any
+`testcase` carrying a `skipped`/`failure`/`error` child. That hardening applies
+to the existing six-case and 45-cell contracts too; it is a deliberate
+tightening, and no green artifact becomes invalid, because a green run has no
+duplicates or skips by definition. A non-strict XPASS is indistinguishable from
+a pass in JUnit and cannot be caught by any manifest, which is why the matrix
+runs under `xfail_strict` and an AST check forbids skip/xfail marks in the
+matrix module *and* its harness.
+
+**One non-reproducible failure, reported not hidden.** Across eight full matrix
+runs, two runs failed one cell each. The second was diagnosed:
+`ChildServer.start` allowed a spawned server 60s to import the application,
+migrate, and bind a port, and on a loaded machine that was exceeded — the same
+run took 1856s wall clock against 67s for the run before it, matching the
+concurrency starvation documented below. The budget is now 300s and a startup
+failure reports itself as a startup failure rather than as a crash-window
+result. The first failure
+(`[lost_caller_response-github.update_pull_request]`) was never reproduced in
+six subsequent clean runs and its message was not captured; it is recorded here
+as unexplained rather than dismissed. The manifest correctly refused the
+artifact from that run, which is the fail-closed contract working on real
+evidence.
 
 ## Suite runtime — investigated and explained
 
