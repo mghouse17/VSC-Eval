@@ -371,6 +371,10 @@ def test_reconciler_does_not_hardcode_secrets():
     assert "VOSCUS_ADMIN_KEY" not in env, (
         "the reconciler needs no admin credential"
     )
+    assert env["VOSCUS_GITHUB_TOKEN"] == "${VOSCUS_GITHUB_TOKEN:-}"
+    assert env["VOSCUS_GITHUB_ALLOWED_REPOSITORIES"] == (
+        "${VOSCUS_GITHUB_ALLOWED_REPOSITORIES:-}"
+    )
 
 
 def test_compose_does_not_enable_debug_or_env_file():
@@ -382,7 +386,10 @@ def test_compose_does_not_enable_debug_or_env_file():
 
 def test_compose_does_not_hardcode_secrets():
     env = _compose()["services"]["voscus"]["environment"]
-    for key in ("VOSCUS_ADMIN_KEY", "VOSCUS_AGENT_KEYS", "VOSCUS_GITHUB_WEBHOOK_SECRET"):
+    for key in (
+        "VOSCUS_ADMIN_KEY", "VOSCUS_AGENT_KEYS", "VOSCUS_GITHUB_WEBHOOK_SECRET",
+        "VOSCUS_GITHUB_TOKEN", "VOSCUS_GITHUB_ALLOWED_REPOSITORIES",
+    ):
         value = env[key]
         assert value.startswith("${") and value.endswith("}"), (
             f"{key} must be an interpolation, never a literal value"

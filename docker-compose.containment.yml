@@ -186,7 +186,16 @@ services:
     read_only: true
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
-    network_mode: none
+    # No inbound/control-plane network. Provider egress is required solely for
+    # the allowlisted fixed GETs issued by automatic UNKNOWN reconciliation.
+    networks:
+      - provider_egress
+    environment:
+      VOSCUS_GITHUB_TOKEN: ""
+      VOSCUS_GITHUB_TOKEN_FILE: /run/secrets/github_token
+      VOSCUS_GITHUB_ALLOWED_REPOSITORIES: ${VOSCUS_GITHUB_ALLOWED_REPOSITORIES:?set an owner/repository allowlist}
+    secrets:
+      - github_token
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
 

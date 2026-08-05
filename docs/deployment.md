@@ -477,6 +477,17 @@ gate. Allowlisted workflow dispatches must implement the documented
 `voscus_correlation_id`/`run-name` contract; lost run-ID responses remain UNKNOWN
 until the read-only verifier finds exactly one correlated run, without redispatch.
 
+The separate `voscus-reconciler` process schedules those evidence checks
+automatically. It selects only execution-linked GitHub UNKNOWN rows whose tenant,
+project, action, and execution links agree; checks a bounded batch every loop;
+and applies a five-minute retry interval after an inconclusive read or provider
+error. A conclusive GET observation atomically finalizes both execution and
+gateway ledger. Inconclusive state remains UNKNOWN and is audited as an attempt.
+The containment overlay gives this process only `provider_egress` plus the scoped
+GitHub secret—no broker network, workspace, inbound port, operator credential, or
+mutation gateway. Persistent provider-read failures prevent the successful-sweep
+heartbeat from being refreshed.
+
 ## Limitations
 
 - **One gunicorn worker only.** Policy reloads and in-memory state are

@@ -30,7 +30,10 @@ It NEVER re-dispatches. Resolving an ``unknown`` requires operation-specific
 desired-state evidence — a PR number and head SHA, a ref SHA, a path and blob
 SHA — which is what ``external_state_evidence_json`` exists to carry. Absent a
 resolver that can re-query that evidence, the row stays ``unknown`` for an
-operator, which is the honest outcome rather than a guess.
+operator, which is the honest outcome rather than a guess. When the concrete
+GitHub verifier is configured, the loop automatically checks execution-linked
+GitHub UNKNOWN rows with fixed GETs, atomically resolves conclusive evidence,
+and backoff-stamps inconclusive evidence for a later pass.
 """
 
 from __future__ import annotations
@@ -41,7 +44,7 @@ import sqlite3
 import sys
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -56,6 +59,10 @@ from voscus.db.operation_ledger import (
     transition,
 )
 from voscus.db.store import append_audit_event, connect_db
+from voscus.github_gateway.automatic_recovery import (
+    EvidenceInspectionError,
+    GitHubAutomaticRecovery,
+)
 
 __all__ = [
     "SweepResult",
@@ -78,7 +85,7 @@ _TS_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 
 @dataclass
-class SweepResult:
+class SweepResult:  # pylint: disable=too-many-instance-attributes
     """What one sweep did. All counts, no content."""
 
     scanned: int = 0
@@ -86,6 +93,9 @@ class SweepResult:
     marked_unknown: int = 0
     left_for_resume: int = 0
     conflicts: int = 0
+    evidence_scanned: int = 0
+    evidence_resolved: int = 0
+    evidence_inconclusive: int = 0
     errors: list[str] = field(default_factory=list)
 
     @property
@@ -110,6 +120,9 @@ class SweepResult:
             "marked_unknown": self.marked_unknown,
             "left_for_resume": self.left_for_resume,
             "conflicts": self.conflicts,
+            "evidence_scanned": self.evidence_scanned,
+            "evidence_resolved": self.evidence_resolved,
+            "evidence_inconclusive": self.evidence_inconclusive,
             "errors": len(self.errors),
             "succeeded": self.succeeded,
         }
@@ -127,19 +140,32 @@ def _parse_ts(value: str) -> datetime:
     return datetime.strptime(value, _TS_FORMAT).replace(tzinfo=timezone.utc)
 
 
-class Reconciler:
+class Reconciler:  # pylint: disable=too-many-instance-attributes
     """Sweeps stranded ledger rows and records its own liveness."""
 
-    def __init__(
+    def __init__(  # pylint: disable=too-many-arguments
         self,
         conn: sqlite3.Connection,
         *,
         clock: Callable[[], datetime] = _now,
         batch_limit: int = 100,
+        evidence_verifier=None,
+        evidence_batch_limit: int = 100,
+        evidence_retry_interval_seconds: float = 300,
     ) -> None:
         self._conn = conn
         self._clock = clock
         self._batch_limit = batch_limit
+        self._evidence_batch_limit = evidence_batch_limit
+        self._evidence_retry_interval_seconds = evidence_retry_interval_seconds
+        self._evidence_failure_until: datetime | None = None
+        self._automatic_recovery = (
+            GitHubAutomaticRecovery(
+                conn, evidence_verifier,
+                retry_interval_seconds=evidence_retry_interval_seconds,
+            )
+            if evidence_verifier is not None else None
+        )
 
     # -- schema gate -------------------------------------------------------
     def require_schema(self, version: str = REQUIRED_SCHEMA_VERSION) -> None:
@@ -209,7 +235,58 @@ class Reconciler:
                            "exception_type": type(exc).__name__},
                 )
         self._sweep_executions(now, result)
+        self._sweep_unknown_evidence(now, result)
         return result
+
+    def _sweep_unknown_evidence(self, now: datetime, result: SweepResult) -> None:
+        """Automatically resolve due GitHub UNKNOWN rows using GET-only evidence."""
+        recovery = self._automatic_recovery
+        if recovery is None:
+            return
+        if (
+            self._evidence_failure_until is not None
+            and now < self._evidence_failure_until
+        ):
+            # Do not turn a known provider outage green merely because its
+            # bounded retry is not due yet. The loop stays alive, but the last
+            # successful-sweep heartbeat ages out until a read succeeds.
+            result.errors.append("EvidenceRetryBackoff")
+            return
+        self._evidence_failure_until = None
+        try:
+            rows = recovery.due_candidates(now=now, limit=self._evidence_batch_limit)
+        except sqlite3.Error as exc:
+            result.errors.append(type(exc).__name__)
+            return
+        result.scanned += len(rows)
+        result.evidence_scanned = len(rows)
+        for row in rows:
+            try:
+                disposition = recovery.reconcile(row, now=now)
+                if disposition.disposition == "resolved":
+                    result.evidence_resolved += 1
+                else:
+                    result.evidence_inconclusive += 1
+            except EvidenceInspectionError as exc:
+                result.errors.append(type(exc).__name__)
+                self._evidence_failure_until = now + timedelta(
+                    seconds=self._evidence_retry_interval_seconds
+                )
+                _log.error(
+                    "voscus.reconcile.evidence_provider_failed",
+                    extra={"operation": row.operation},
+                )
+            except (ExecutionTransitionError, RuntimeError):
+                # The candidate changed after its provider read. Its winner owns
+                # the terminal state; this worker never retries the mutation.
+                result.conflicts += 1
+            except sqlite3.Error as exc:
+                result.errors.append(type(exc).__name__)
+                _log.error(
+                    "voscus.reconcile.evidence_row_failed",
+                    extra={"operation": row.operation,
+                           "exception_type": type(exc).__name__},
+                )
 
     def _sweep_executions(self, now: datetime, result: SweepResult) -> None:
         """Quarantine expired dispatched work; cancel expired pre-dispatch work."""
@@ -346,6 +423,11 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="database path (default: $VOSCUS_DB_PATH)")
     parser.add_argument("--interval", type=float, default=30.0, metavar="SECONDS")
     parser.add_argument("--batch-limit", type=int, default=100, metavar="N")
+    parser.add_argument("--evidence-batch-limit", type=int, default=100, metavar="N")
+    parser.add_argument(
+        "--evidence-retry-interval", type=float, default=300.0, metavar="SECONDS",
+        help="minimum delay before rechecking inconclusive UNKNOWN evidence",
+    )
     parser.add_argument(
         "--max-sweep-age", type=float, default=180.0, metavar="SECONDS",
         help="--health: fail if the last successful sweep is older than this",
@@ -365,6 +447,30 @@ def _resolve_db_path(explicit: str | None) -> str:
     return os.getenv("VOSCUS_DB_PATH", str(Path("data") / "voscus.db"))
 
 
+def _build_evidence_verifier():
+    """Compose the same server-owned GitHub read boundary as the web service."""
+    from voscus.config import Config  # pylint: disable=import-outside-toplevel
+    from voscus.github_gateway.auth import GitHubCredential  # pylint: disable=import-outside-toplevel
+    from voscus.github_gateway.client import GitHubClient  # pylint: disable=import-outside-toplevel
+    from voscus.github_gateway.config import GitHubGatewayConfig  # pylint: disable=import-outside-toplevel
+    from voscus.github_gateway.recovery import GitHubEvidenceVerifier  # pylint: disable=import-outside-toplevel
+    from voscus.transport.httpx_transport import HttpxTransport  # pylint: disable=import-outside-toplevel
+
+    if not (
+        Config.VOSCUS_GITHUB_TOKEN
+        and str(Config.VOSCUS_GITHUB_ALLOWED_REPOSITORIES).strip()
+    ):
+        return None, None
+    config = GitHubGatewayConfig.from_config(Config)
+    credential = GitHubCredential.from_config(Config)
+    transport = HttpxTransport(
+        timeout_seconds=config.timeout_seconds,
+        max_response_bytes=config.max_response_bytes,
+    )
+    client = GitHubClient(credential, transport, config)
+    return GitHubEvidenceVerifier(client, config), transport
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point. Returns a process exit code."""
     args = _build_parser().parse_args(argv)
@@ -372,6 +478,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     db_path = _resolve_db_path(args.db)
 
     conn = connect_db(db_path)
+    recovery_transport = None
     try:
         reconciler = Reconciler(conn, batch_limit=args.batch_limit)
 
@@ -396,6 +503,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     return 2
                 time.sleep(1.0)
 
+        evidence_verifier, recovery_transport = _build_evidence_verifier()
+        reconciler = Reconciler(
+            conn,
+            batch_limit=args.batch_limit,
+            evidence_verifier=evidence_verifier,
+            evidence_batch_limit=args.evidence_batch_limit,
+            evidence_retry_interval_seconds=args.evidence_retry_interval,
+        )
+
         if args.once:
             result = reconciler.run_once()
             _log.info("voscus.reconcile.sweep", extra=result.as_dict())
@@ -407,6 +523,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _log.info("voscus.reconcile.sweep", extra=result.as_dict())
             time.sleep(args.interval)
     finally:
+        if recovery_transport is not None:
+            recovery_transport.close()
         conn.close()
 
 

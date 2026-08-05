@@ -62,6 +62,11 @@ class GitHubEvidenceVerifier:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._max_age = timedelta(seconds=max_descriptor_age_seconds)
 
+    @property
+    def verifier_id(self) -> str:
+        """Stable provenance identifier safe to persist in recovery evidence."""
+        return _VERIFIER_ID
+
     def __call__(self, *, evidence: dict[str, str], context: dict[str, Any]) -> str | None:
         if context.get("ledger_source") != "github":
             return None
