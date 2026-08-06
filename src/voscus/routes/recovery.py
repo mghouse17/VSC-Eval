@@ -141,6 +141,104 @@ def _serialize_github(row: github_ledger.LedgerRow) -> dict[str, Any]:
     }
 
 
+def _bridged_project(conn, principal_id: str, project_scope: str) -> str | None:
+    """The lifecycle project UUID an authenticated (agent, scope) maps to.
+
+    ``api_project_scopes`` (migration 026) is the only sanctioned crossing
+    between the two namespaces, written on the real request path by
+    ``SessionRunLifecycleService._project_id``. It is created lazily on an
+    agent's first session for a scope, so a missing row is normal.
+    """
+    row = conn.execute(
+        "SELECT project_id FROM api_project_scopes "
+        "WHERE agent_id = ? AND project_scope = ?",
+        (principal_id, project_scope),
+    ).fetchone()
+    return row[0] if row is not None else None
+
+
+def _project_link_is_compatible(conn, principal_id, project_scope, execution) -> bool:
+    """Compare scope only to scope and lifecycle UUID only to UUID.
+
+    The ledger's ``project_id`` is an authenticated project SCOPE string;
+    ``executions.project_id`` is a canonical lifecycle project UUID. Comparing
+    them directly — as this did — is never true outside the unscoped case, so
+    scoped unified work was listable but could never be inspected or resolved.
+
+    Two branches, and a row must satisfy exactly one:
+
+      A. the execution is linked to a project, and it is the project this
+         (agent, scope) maps to;
+      B. the execution has no project, session or run at all.
+
+    A row whose execution has no project but does have a session or run fails
+    both, as does one whose execution lives in a different project than the
+    caller's scope. This mirrors ``GitHubAutomaticRecovery.due_candidates``;
+    the two must be changed together.
+    """
+    _, execution_project, session_id, run_id = execution
+    if execution_project is not None:
+        bridged = _bridged_project(conn, principal_id, project_scope)
+        return bridged is not None and execution_project == bridged
+    return session_id is None and run_id is None
+
+
+def _lifecycle_rows_agree(conn, principal_id, project_scope, execution) -> bool:
+    """A referenced session and run must exist and agree with the caller.
+
+    Foreign keys prove the rows exist, not that their project, owner or scope
+    match this request. ``owner_agent_id``/``project_scope`` are compared with
+    ``!=`` so a pre-026 or non-API lifecycle row, whose columns are NULL, fails
+    closed rather than matching.
+    """
+    _, execution_project, session_id, run_id = execution
+    if session_id is not None:
+        session = conn.execute(
+            "SELECT project_id, owner_agent_id, project_scope "
+            "FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if session is None or (
+            session[0] != execution_project
+            or session[1] != principal_id
+            or session[2] != project_scope
+        ):
+            return False
+    if run_id is not None:
+        run = conn.execute(
+            "SELECT project_id, session_id, owner_agent_id, project_scope "
+            "FROM runs WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        if run is None or (
+            run[0] != execution_project
+            or run[1] != session_id
+            or run[2] != principal_id
+            or run[3] != project_scope
+        ):
+            return False
+    return True
+
+
+def _execution_link_is_valid(conn, principal_id, project_scope, row, action) -> bool:
+    """Every link between the ledger row, its action and its execution agrees."""
+    execution = conn.execute(
+        "SELECT action_id, project_id, session_id, run_id "
+        "FROM executions WHERE execution_id = ?",
+        (row.execution_id,),
+    ).fetchone()
+    if execution is None or execution[0] != row.action_id:
+        return False
+    # The action carries its own project, session and run, written independently
+    # of the execution's; nothing in the schema forces them to agree.
+    if action is None or tuple(action[1:4]) != tuple(execution[1:4]):
+        return False
+    return (
+        _project_link_is_compatible(conn, principal_id, project_scope, execution)
+        and _lifecycle_rows_agree(conn, principal_id, project_scope, execution)
+    )
+
+
 def _candidate(conn, principal_id: str, project_id: str, reference: str):
     row = find_recovery_candidate(
         conn, principal_id=principal_id, project_id=project_id,
@@ -148,22 +246,19 @@ def _candidate(conn, principal_id: str, project_id: str, reference: str):
     )
     if row is None:
         return None
+    action = None
     if row.action_id is not None:
         action = conn.execute(
-            "SELECT agent_id FROM actions WHERE action_id = ?", (row.action_id,)
+            "SELECT agent_id, project_id, session_id, run_id "
+            "FROM actions WHERE action_id = ?",
+            (row.action_id,),
         ).fetchone()
         if action is None or action[0] != principal_id:
             return None
-    if row.execution_id is not None:
-        execution = conn.execute(
-            "SELECT action_id, project_id FROM executions WHERE execution_id = ?",
-            (row.execution_id,),
-        ).fetchone()
-        if execution is None or execution[0] != row.action_id:
-            return None
-        execution_scope = execution[1] or "__default__"
-        if execution_scope != project_id:
-            return None
+    if row.execution_id is not None and not _execution_link_is_valid(
+        conn, principal_id, project_id, row, action
+    ):
+        return None
     return row
 
 

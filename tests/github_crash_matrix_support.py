@@ -786,16 +786,17 @@ class ChildServer:
 # ---------------------------------------------------------------------------
 
 
-# The matrix runs on the default project scope, and that is a deliberate,
-# documented consequence of a production defect this matrix found:
-# GitHubAutomaticRecovery.due_candidates compares github_gateway_requests.
-# project_id (a project SCOPE string) against executions/actions.project_id (a
-# canonical lifecycle project UUID). Those namespaces are never equal, so a
-# project-scoped or lifecycle-linked GitHub UNKNOWN row is never selected and
-# automatic reconciliation is unreachable outside the unscoped configuration.
-# Running the cells scoped would silently prove nothing about the automatic
-# path. The gap itself is pinned by a regression in
-# tests/test_github_crash_window_contract.py and recorded in the audit.
+# The 28 cells run unscoped and sessionless, which is now a choice rather than a
+# constraint. It originally was a constraint: GitHubAutomaticRecovery.
+# due_candidates compared github_gateway_requests.project_id (a project SCOPE
+# string) against executions/actions.project_id (a canonical lifecycle project
+# UUID), so no scoped or lifecycle-linked row could ever be selected and a scoped
+# matrix would have proved nothing about the automatic path. That defect is
+# fixed — selection now goes through the api_project_scopes bridge — and the
+# scoped path has its own end-to-end coverage in
+# tests/test_github_crash_window_contract.py. The cells stay unscoped so the
+# default configuration keeps its crash-window evidence; changing them would
+# move that coverage rather than add any.
 DEFAULT_PROJECT_SCOPE = "__default__"
 
 
@@ -828,13 +829,14 @@ class Lifecycle:
 def start_lifecycle(base_url: str, project_id: str, *, key_prefix: str) -> Lifecycle:
     """Open a session and run over the authenticated lifecycle API.
 
-    This is not decoration. ``GitHubGateway._claim`` sets the execution's
-    ``project_id`` from the resolved lifecycle project, and
-    ``GitHubAutomaticRecovery.due_candidates`` only accepts a row whose gateway
-    ledger, execution, and action all agree on that project. Without a session
-    and run, the execution's project is NULL, the scopes disagree, and automatic
-    reconciliation correctly refuses to touch the row — so a matrix that skipped
-    this would silently prove nothing about the automatic path.
+    This is what makes a request project linked end to end:
+    ``GitHubGateway._claim`` sets the execution's ``project_id`` from the
+    resolved lifecycle project, and the lifecycle service records the
+    scope-to-UUID mapping in ``api_project_scopes`` on the way. The 28 cells do
+    not use it — they are deliberately unscoped and sessionless (see
+    ``DEFAULT_PROJECT_SCOPE``). It exists for the scoped reconciliation
+    regressions in ``tests/test_github_crash_window_contract.py``, which need a
+    row whose gateway scope and lifecycle UUID genuinely differ.
     """
     with agent_client(base_url, project_id) as client:
         session = client.sessions.start(

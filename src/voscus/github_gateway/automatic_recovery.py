@@ -33,6 +33,76 @@ __all__ = [
 _ACTOR_ID = "voscus-reconciler"
 _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 
+# Selection is a compatible-namespace invariant: a project SCOPE string is only
+# ever compared to a scope, and a lifecycle project UUID only ever to a UUID.
+# ``github_gateway_requests.project_id`` holds the authenticated scope; the
+# ``executions``/``actions``/``sessions``/``runs`` ``project_id`` columns hold the
+# canonical lifecycle UUID. ``api_project_scopes`` (migration 026) is the
+# purpose-built bridge between them, keyed by (agent, scope) and written on the
+# real request path by ``SessionRunLifecycleService._project_id``.
+#
+# The project test is two explicit branches, not ``e.project_id IS p.project_id``
+# with a fallback. ``NULL IS NULL`` is true in SQLite, so a bare disjunction lets
+# an execution with a populated session but no project satisfy the first branch
+# and bypass the lifecycle guard in the second. Requiring both operands NOT NULL
+# in branch A confines every shape to exactly one branch:
+#
+#   A. linked   — execution project equals the UUID this (agent, scope) maps to.
+#   B. unlinked — execution has no project, session or run at all.
+#
+# Anything else fails closed, including a gateway row scoped to one project whose
+# execution lives in another, and a row migrated across 024 whose scope column
+# was backfilled with a UUID (there is no bridge row keyed by a UUID). Such rows
+# remain recoverable through the authenticated operator API.
+#
+# Foreign keys prove the referenced session and run exist, not that they agree,
+# so both are joined and checked against the execution's project and the caller's
+# principal and scope. ``owner_agent_id``/``project_scope`` use ``=`` rather than
+# ``IS`` so a pre-026 or non-API lifecycle row fails closed. The action carries
+# its own project, session and run, written independently of the execution's, so
+# all three are compared for agreement.
+_DUE_CANDIDATES_SQL = """
+SELECT g.principal_id, g.project_id, g.idempotency_key,
+       g.request_fingerprint, g.status, g.operation, g.repository,
+       g.action_id, g.decision_id, g.approval_id, g.execution_id,
+       g.safe_result_json, g.lease_owner, g.lease_expires_at, g.heartbeat_at,
+       g.fencing_token, g.external_correlation_id,
+       g.external_state_evidence_json
+  FROM github_gateway_requests AS g
+  JOIN executions AS e
+    ON e.execution_id = g.execution_id AND e.action_id = g.action_id
+  JOIN actions AS a
+    ON a.action_id = g.action_id AND a.agent_id = g.principal_id
+  LEFT JOIN api_project_scopes AS p
+    ON p.agent_id = g.principal_id AND p.project_scope = g.project_id
+  LEFT JOIN sessions AS s ON s.session_id = e.session_id
+  LEFT JOIN runs AS r ON r.run_id = e.run_id
+ WHERE g.status = 'unknown' AND e.status = 'unknown'
+   AND a.project_id IS e.project_id
+   AND a.session_id IS e.session_id
+   AND a.run_id IS e.run_id
+   AND ((e.project_id IS NOT NULL
+         AND p.project_id IS NOT NULL
+         AND e.project_id = p.project_id)
+        OR (e.project_id IS NULL
+            AND e.session_id IS NULL
+            AND e.run_id IS NULL))
+   AND (e.session_id IS NULL
+        OR (s.project_id IS e.project_id
+            AND s.owner_agent_id = g.principal_id
+            AND s.project_scope = g.project_id))
+   AND (e.run_id IS NULL
+        OR (r.project_id IS e.project_id
+            AND r.session_id = e.session_id
+            AND r.owner_agent_id = g.principal_id
+            AND r.project_scope = g.project_id))
+   AND (e.last_reconciliation_attempt_at IS NULL
+        OR julianday(e.last_reconciliation_attempt_at) <= julianday(?))
+ ORDER BY COALESCE(e.last_reconciliation_attempt_at, e.created_at),
+          g.updated_at, g.principal_id, g.project_id, g.idempotency_key
+ LIMIT ?
+"""
+
 
 class EvidenceInspectionError(RuntimeError):
     """The trusted read verifier could not query the provider."""
@@ -76,31 +146,16 @@ class GitHubAutomaticRecovery:
         self._retry_interval = timedelta(seconds=retry_interval_seconds)
 
     def due_candidates(self, *, now: datetime, limit: int) -> list[github_ledger.LedgerRow]:
-        """Return globally due rows only when all tenant/execution links agree."""
+        """Return globally due rows only when all tenant/execution links agree.
+
+        Eligibility is the compatible-namespace invariant documented on
+        :data:`_DUE_CANDIDATES_SQL`: scope is compared only to scope and
+        lifecycle UUID only to UUID, via the ``api_project_scopes`` bridge.
+        """
         if limit < 1:
             return []
         cutoff = (now - self._retry_interval).isoformat()
-        rows = self._conn.execute(
-            "SELECT g.principal_id, g.project_id, g.idempotency_key, "
-            "g.request_fingerprint, g.status, g.operation, g.repository, "
-            "g.action_id, g.decision_id, g.approval_id, g.execution_id, "
-            "g.safe_result_json, g.lease_owner, g.lease_expires_at, g.heartbeat_at, "
-            "g.fencing_token, g.external_correlation_id, "
-            "g.external_state_evidence_json "
-            "FROM github_gateway_requests AS g "
-            "JOIN executions AS e ON e.execution_id = g.execution_id "
-            "AND e.action_id = g.action_id "
-            "JOIN actions AS a ON a.action_id = g.action_id "
-            "AND a.agent_id = g.principal_id "
-            "WHERE g.status = 'unknown' AND e.status = 'unknown' "
-            "AND COALESCE(e.project_id, '__default__') = g.project_id "
-            "AND COALESCE(a.project_id, '__default__') = g.project_id "
-            "AND (e.last_reconciliation_attempt_at IS NULL "
-            "OR julianday(e.last_reconciliation_attempt_at) <= julianday(?)) "
-            "ORDER BY COALESCE(e.last_reconciliation_attempt_at, e.created_at), "
-            "g.updated_at, g.principal_id, g.project_id, g.idempotency_key LIMIT ?",
-            (cutoff, limit),
-        ).fetchall()
+        rows = self._conn.execute(_DUE_CANDIDATES_SQL, (cutoff, limit)).fetchall()
         return [github_ledger.LedgerRow(*row) for row in rows]
 
     def reconcile(self, row: github_ledger.LedgerRow, *, now: datetime) -> AutomaticRecoveryResult:

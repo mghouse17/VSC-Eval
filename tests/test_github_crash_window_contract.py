@@ -11,11 +11,16 @@ structural no-skip guard, and the scoped-reconciliation defect this work found.
 from __future__ import annotations
 
 import ast
+import dataclasses
+import json
+import shutil
 import sqlite3
 import threading
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -25,16 +30,22 @@ from scripts.release_evidence_manifest import (
     GITHUB_CRASH_WINDOWS,
 )
 from tests.github_crash_matrix_support import (
+    AGENT_NAME,
     CASES,
     DEFAULT_PROJECT_SCOPE,
     OWNER,
     PROTECTED_BRANCH,
     REPOSITORY,
     ROOT,
+    ProviderStore,
     agent_client,
+    assert_execution_linked,
+    assert_linkage,
     assert_provider_mutations,
+    assert_recovery_reads_are_get_only,
     build_recovery_verifier,
     evidence,
+    execution_row,
     ledger_row,
     open_db,
     operation_enum,
@@ -52,6 +63,8 @@ from tests.github_gateway_support import (
     pr_json,
 )
 from voscus.github_gateway import CreatePullRequest, GitHubCredential
+from voscus.github_gateway import idempotency as github_ledger
+from voscus.github_gateway.automatic_recovery import GitHubAutomaticRecovery
 from voscus.github_gateway.client import GitHubClient
 from voscus.github_gateway.errors import GitHubGatewayError
 from voscus.github_gateway.models import GitHubOperation
@@ -677,38 +690,63 @@ def test_matrix_sources_contain_no_skip_or_xfail(relative: str):
 
 
 # ---------------------------------------------------------------------------
-# Known gap: automatic reconciliation cannot see scoped work
+# Scoped, lifecycle-linked automatic reconciliation
 # ---------------------------------------------------------------------------
+#
+# ``due_candidates`` selects on a compatible-namespace invariant: the gateway
+# ledger's ``project_id`` is an authenticated project SCOPE string, while the
+# execution, action, session and run all carry a canonical lifecycle project
+# UUID. The two are bridged by ``api_project_scopes``. These tests build the row
+# under test through the real Flask/SDK path — never by seeding rows with
+# artificially matching project values — then prove one positive case and, for
+# each linkage predicate, exactly one negative that differs in a single column.
+
+_SCOPED_PROJECT = "scoped-recovery-project"
+_OTHER_PROJECT = "other-recovery-project"
+_SCOPED_KEY = "contract:scoped"
 
 
-def test_project_scoped_unknown_is_invisible_to_automatic_reconciliation(tmp_path):
-    """Pin a real defect found by this matrix, so it cannot change unnoticed.
+@dataclass(frozen=True)
+class _ScopedUnknown:
+    """A real scoped, lifecycle-linked GitHub UNKNOWN row, ready to copy."""
 
-    ``GitHubAutomaticRecovery.due_candidates`` compares
-    ``github_gateway_requests.project_id`` — a project SCOPE string — with
-    ``executions.project_id`` / ``actions.project_id``, which hold a canonical
-    lifecycle project UUID. Those namespaces are never equal, so any
-    project-scoped or lifecycle-linked GitHub UNKNOWN row is never selected and
-    automatic reconciliation is unreachable outside the unscoped configuration.
-    That is why the 28 cells run on the default scope.
+    root: Path
+    ledger_scope: str
+    lifecycle_project: str
+    other_project: str
+    other_session: str
+    other_run: str
+    action_id: str
+    execution_id: str
+    session_id: str
+    run_id: str
 
-    This test asserts the CURRENT behaviour, not the desired behaviour. When the
-    selection query is fixed, this test must be replaced by one asserting the
-    scoped row IS resolved. See the Gate 3 findings in
-    reports/gates-1-3-remediation-checklist.md.
+
+@pytest.fixture(scope="module")
+def scoped_unknown(tmp_path_factory) -> _ScopedUnknown:
+    """Produce the scoped UNKNOWN database once; each test mutates a copy.
+
+    Module scoped purely for cost: every case below needs the same real row, and
+    driving a live server, a lifecycle and a failed dispatch per case would pay
+    for it a dozen times over. Nothing mutates this copy — :func:`_working_copy`
+    hands each test its own.
     """
+    root = tmp_path_factory.mktemp("scoped-unknown")
     case = CASES[_CREATE_PR]
-    project = "scoped-recovery-project"
-    server = start_in_thread(tmp_path)
+    server = start_in_thread(root)
     server.store.seed(seed_state(_CREATE_PR))
-    key = "contract:scoped"
     try:
-        life = start_lifecycle(server.base_url, project, key_prefix=key)
+        life = start_lifecycle(
+            server.base_url, _SCOPED_PROJECT, key_prefix=_SCOPED_KEY,
+        )
+        other = start_lifecycle(
+            server.base_url, _OTHER_PROJECT, key_prefix=f"{_SCOPED_KEY}-other",
+        )
         server.store.update(lose_response=True)
         with pytest.raises(VoscusError):
-            with agent_client(server.base_url, project) as client:
+            with agent_client(server.base_url, _SCOPED_PROJECT) as client:
                 client.github.execute(
-                    case.build(), idempotency_key=key,
+                    case.build(), idempotency_key=_SCOPED_KEY,
                     session_id=life.session_id, run_id=life.run_id,
                 )
         server.store.update(lose_response=False)
@@ -717,22 +755,354 @@ def test_project_scoped_unknown_is_invisible_to_automatic_reconciliation(tmp_pat
 
     connection = open_db(server.db_path)
     try:
-        row = ledger_row(connection, key)
-        assert row["status"] == "unknown", dict(row)
-        execution = connection.execute(
-            "SELECT project_id FROM executions WHERE execution_id = ?",
-            (row["execution_id"],),
-        ).fetchone()
-        # The two namespaces, side by side.
-        assert row["project_id"] == project
-        assert execution["project_id"] != project
-        assert execution["project_id"] != DEFAULT_PROJECT_SCOPE
-
-        result = _reconciler(connection, server.provider_root).run_once()
-        assert result.evidence_scanned == 0, (
-            "scoped automatic reconciliation started working — update this test "
-            "and the Gate 3 findings"
+        row = ledger_row(connection, _SCOPED_KEY)
+        assert row is not None and row["status"] == "unknown", dict(row or {})
+        execution = execution_row(connection, row["execution_id"])
+        other_project = connection.execute(
+            "SELECT project_id FROM api_project_scopes WHERE project_scope = ?",
+            (_OTHER_PROJECT,),
+        ).fetchone()["project_id"]
+        return _ScopedUnknown(
+            root=root,
+            ledger_scope=row["project_id"],
+            lifecycle_project=execution["project_id"],
+            other_project=other_project,
+            other_session=other.session_id,
+            other_run=other.run_id,
+            action_id=row["action_id"],
+            execution_id=row["execution_id"],
+            session_id=execution["session_id"],
+            run_id=execution["run_id"],
         )
-        assert ledger_row(connection, key)["status"] == "unknown"
+    finally:
+        connection.close()
+
+
+def _working_copy(fixture: _ScopedUnknown, tmp_path: Path) -> tuple[Path, Path]:
+    """A private copy of the prepared database and provider state."""
+    destination = tmp_path / "scoped"
+    shutil.copytree(fixture.root, destination)
+    return destination / "crash-matrix.db", destination / "provider"
+
+
+def test_the_two_project_namespaces_are_genuinely_distinct(scoped_unknown, tmp_path):
+    """Guard the premise: a 'fix' that normalised one namespace into the other
+    would make every test below pass while destroying the distinction they exist
+    to protect. The gateway ledger holds the scope string; the execution, action,
+    session and run hold the lifecycle UUID; ``api_project_scopes`` bridges them.
+    """
+    assert scoped_unknown.ledger_scope == _SCOPED_PROJECT
+    assert scoped_unknown.lifecycle_project != _SCOPED_PROJECT
+    assert scoped_unknown.lifecycle_project != DEFAULT_PROJECT_SCOPE
+    assert scoped_unknown.other_project != scoped_unknown.lifecycle_project
+
+    db_path, _ = _working_copy(scoped_unknown, tmp_path)
+    connection = open_db(db_path)
+    try:
+        bridge = connection.execute(
+            "SELECT project_id FROM api_project_scopes "
+            "WHERE agent_id = ? AND project_scope = ?",
+            (AGENT_NAME, _SCOPED_PROJECT),
+        ).fetchone()
+        assert bridge["project_id"] == scoped_unknown.lifecycle_project
+        for table in ("actions", "sessions", "runs"):
+            linked = connection.execute(
+                f"SELECT project_id FROM {table} WHERE project_id = ?",
+                (scoped_unknown.lifecycle_project,),
+            ).fetchall()
+            assert linked, table
+    finally:
+        connection.close()
+
+
+def test_project_scoped_unknown_is_automatically_reconciled(scoped_unknown, tmp_path):
+    """The Gate 3.3 regression: scoped, lifecycle-linked UNKNOWN work is now
+    selected by the scheduled sweep and resolved from read-only evidence.
+
+    This replaces a test that pinned the opposite behaviour. The row is created
+    by a real authenticated SDK call through the real gateway with a real session
+    and run, so the scope and the lifecycle UUID genuinely differ — the exact
+    configuration the sweep could never see.
+    """
+    db_path, provider_root = _working_copy(scoped_unknown, tmp_path)
+    store = ProviderStore(provider_root)
+    reads_from = len(store.calls())
+    connection = open_db(db_path)
+    try:
+        result = _reconciler(connection, provider_root).run_once()
+        assert result.evidence_scanned == 1, result
+        assert result.evidence_resolved == 1, result
+        assert not result.errors, result.errors
+
+        row = ledger_row(connection, _SCOPED_KEY)
+        assert row["status"] == "succeeded", dict(row)
+        assert row["project_id"] == _SCOPED_PROJECT, dict(row)
+        resolved = evidence(row)
+        assert resolved["reconciliation_mode"] == "automatic", resolved
+        assert resolved["source"] == "github_api", resolved
+        # Recovery attests the outcome; it never fabricates the lost response.
+        assert row["safe_result_json"] is None, dict(row)
+
+        execution = execution_row(connection, row["execution_id"])
+        assert execution["status"] == "succeeded", dict(execution)
+        assert execution["project_id"] == scoped_unknown.lifecycle_project
+        assert_execution_linked(connection, row, CASES[_CREATE_PR])
+        assert_linkage(
+            row, CASES[_CREATE_PR], project_id=_SCOPED_PROJECT,
+            expect_correlation=False,
+        )
+
+        audit = connection.execute(
+            "SELECT actor_type, actor_id, metadata_json FROM audit_log "
+            "WHERE event_type = 'operation_ledger_responded'",
+        ).fetchall()
+        assert len(audit) == 1, audit
+        assert (audit[0]["actor_type"], audit[0]["actor_id"]) == (
+            "system", "voscus-reconciler",
+        )
+        metadata = json.loads(audit[0]["metadata_json"])
+        assert metadata["reconciliation_mode"] == "automatic", metadata
+        assert metadata["project_scope"] == _SCOPED_PROJECT, metadata
+    finally:
+        connection.close()
+
+    # Read-only and bounded, and the mutation was never repeated.
+    assert_recovery_reads_are_get_only(store, since=reads_from)
+    assert_provider_mutations(store, CASES[_CREATE_PR], 1)
+
+
+def test_scoped_selection_returns_exactly_one_row(scoped_unknown, tmp_path):
+    """Three ``LEFT JOIN``s could fan out and the batch ``LIMIT`` would then
+    silently truncate real work, so the one-row property is asserted, not assumed.
+    """
+    db_path, provider_root = _working_copy(scoped_unknown, tmp_path)
+    connection = open_db(db_path)
+    try:
+        recovery = GitHubAutomaticRecovery(
+            connection, build_recovery_verifier(provider_root),
+            retry_interval_seconds=0,
+        )
+        rows = recovery.due_candidates(now=datetime.now(UTC), limit=100)
+        assert len(rows) == 1, rows
+        assert rows[0].idempotency_key == _SCOPED_KEY
+    finally:
+        connection.close()
+
+
+def test_selected_row_matches_the_stored_ledger_row_field_for_field(
+    scoped_unknown, tmp_path,
+):
+    """``due_candidates`` builds ``LedgerRow(*row)`` positionally, so its SELECT
+    column order is load-bearing. Compare against the canonical loader.
+    """
+    db_path, provider_root = _working_copy(scoped_unknown, tmp_path)
+    connection = open_db(db_path)
+    try:
+        recovery = GitHubAutomaticRecovery(
+            connection, build_recovery_verifier(provider_root),
+            retry_interval_seconds=0,
+        )
+        selected = recovery.due_candidates(now=datetime.now(UTC), limit=10)[0]
+        stored = github_ledger.load(
+            connection,
+            github_ledger.LedgerIdentity(
+                selected.principal_id, selected.project_id, selected.idempotency_key,
+            ),
+        )
+        assert stored is not None
+        assert dataclasses.asdict(selected) == dataclasses.asdict(stored)
+    finally:
+        connection.close()
+
+
+def _decoy_action(connection: sqlite3.Connection, agent_id: str) -> str:
+    """An unrelated action row, so a mislink can point somewhere valid."""
+    action_id = str(uuid4())
+    connection.execute(
+        "INSERT INTO actions (action_id, timestamp, agent_id, action_type, "
+        "target_system, target_resource, payload_json) "
+        "VALUES (?, CURRENT_TIMESTAMP, ?, 'github', 'github', 'decoy', '{}')",
+        (action_id, agent_id),
+    )
+    return action_id
+
+
+def _mutate_ledger_scope_is_a_uuid(conn, fixture):
+    """The migration-024 legacy shape: a lifecycle UUID in the SCOPE column.
+
+    ``024_github_gateway_scope.sql`` backfilled the new scope column from the
+    UUID namespace, so a migrated database can hold rows like this. They matched
+    the old predicate by coincidence and are deliberately excluded now — no
+    bridge row is ever keyed by a UUID. The lifecycle references are cleared to
+    match the pre-026 shape, so the only reason for exclusion is the bridge.
+    """
+    conn.execute(
+        "UPDATE github_gateway_requests SET project_id = ? WHERE idempotency_key = ?",
+        (fixture.lifecycle_project, _SCOPED_KEY),
+    )
+    for table in ("executions", "actions"):
+        conn.execute(
+            f"UPDATE {table} SET session_id = NULL, run_id = NULL "
+            f"WHERE {'execution_id' if table == 'executions' else 'action_id'} = ?",
+            (fixture.execution_id if table == "executions" else fixture.action_id,),
+        )
+
+
+def _mutate_cross_project(conn, fixture):
+    """Every lifecycle row consistently in another project than the scope maps to."""
+    conn.execute(
+        "UPDATE executions SET project_id = ? WHERE execution_id = ?",
+        (fixture.other_project, fixture.execution_id),
+    )
+    conn.execute(
+        "UPDATE actions SET project_id = ? WHERE action_id = ?",
+        (fixture.other_project, fixture.action_id),
+    )
+    conn.execute(
+        "UPDATE sessions SET project_id = ? WHERE session_id = ?",
+        (fixture.other_project, fixture.session_id),
+    )
+    conn.execute(
+        "UPDATE runs SET project_id = ? WHERE run_id = ?",
+        (fixture.other_project, fixture.run_id),
+    )
+
+
+def _mutate_execution_project_null_with_lifecycle(conn, fixture):
+    """The case a bare ``e.project_id IS p.project_id`` would wrongly admit.
+
+    With both project columns NULL, ``NULL IS NULL`` is true, so a single
+    disjunction would select this row despite its populated session and run.
+    """
+    conn.execute(
+        "UPDATE executions SET project_id = NULL WHERE execution_id = ?",
+        (fixture.execution_id,),
+    )
+    conn.execute(
+        "UPDATE actions SET project_id = NULL WHERE action_id = ?",
+        (fixture.action_id,),
+    )
+
+
+_NEGATIVES = {
+    "ledger scope is an unbridged uuid": _mutate_ledger_scope_is_a_uuid,
+    "lifecycle rows are in another project": _mutate_cross_project,
+    "execution project is null but lifecycle is set":
+        _mutate_execution_project_null_with_lifecycle,
+    "action project differs from execution": lambda conn, f: conn.execute(
+        "UPDATE actions SET project_id = ? WHERE action_id = ?",
+        (f.other_project, f.action_id),
+    ),
+    "action session differs from execution": lambda conn, f: conn.execute(
+        "UPDATE actions SET session_id = ? WHERE action_id = ?",
+        (f.other_session, f.action_id),
+    ),
+    "action run differs from execution": lambda conn, f: conn.execute(
+        "UPDATE actions SET run_id = ? WHERE action_id = ?",
+        (f.other_run, f.action_id),
+    ),
+    "action has no session but execution does": lambda conn, f: conn.execute(
+        "UPDATE actions SET session_id = NULL WHERE action_id = ?", (f.action_id,),
+    ),
+    "execution has no session but action does": lambda conn, f: conn.execute(
+        "UPDATE executions SET session_id = NULL WHERE execution_id = ?",
+        (f.execution_id,),
+    ),
+    "action has no run but execution does": lambda conn, f: conn.execute(
+        "UPDATE actions SET run_id = NULL WHERE action_id = ?", (f.action_id,),
+    ),
+    "action belongs to another principal": lambda conn, f: conn.execute(
+        "UPDATE actions SET agent_id = 'someone-else' WHERE action_id = ?",
+        (f.action_id,),
+    ),
+    "execution points at another action": lambda conn, f: conn.execute(
+        "UPDATE executions SET action_id = ? WHERE execution_id = ?",
+        (_decoy_action(conn, AGENT_NAME), f.execution_id),
+    ),
+    "session project differs from execution": lambda conn, f: conn.execute(
+        "UPDATE sessions SET project_id = ? WHERE session_id = ?",
+        (f.other_project, f.session_id),
+    ),
+    "session is owned by another principal": lambda conn, f: conn.execute(
+        "UPDATE sessions SET owner_agent_id = 'someone-else' WHERE session_id = ?",
+        (f.session_id,),
+    ),
+    "session was opened under another scope": lambda conn, f: conn.execute(
+        "UPDATE sessions SET project_scope = 'unrelated-scope' WHERE session_id = ?",
+        (f.session_id,),
+    ),
+    "run belongs to another session": lambda conn, f: conn.execute(
+        "UPDATE runs SET session_id = ? WHERE run_id = ?",
+        (f.other_session, f.run_id),
+    ),
+    "run is owned by another principal": lambda conn, f: conn.execute(
+        "UPDATE runs SET owner_agent_id = 'someone-else' WHERE run_id = ?",
+        (f.run_id,),
+    ),
+    "run was opened under another scope": lambda conn, f: conn.execute(
+        "UPDATE runs SET project_scope = 'unrelated-scope' WHERE run_id = ?",
+        (f.run_id,),
+    ),
+    "execution is no longer unknown": lambda conn, f: conn.execute(
+        "UPDATE executions SET status = 'succeeded' WHERE execution_id = ?",
+        (f.execution_id,),
+    ),
+}
+
+
+@pytest.mark.parametrize("description", sorted(_NEGATIVES))
+def test_one_broken_link_makes_the_scoped_row_ineligible(
+    scoped_unknown, tmp_path, description,
+):
+    """Each case starts from the real scoped row and changes exactly one thing.
+
+    Mutating a single column of a genuine row — rather than assembling a
+    synthetic one — keeps the reason for exclusion unambiguous: the row was
+    eligible a moment ago, and this is the only difference.
+    """
+    db_path, provider_root = _working_copy(scoped_unknown, tmp_path)
+    store = ProviderStore(provider_root)
+    calls_before = len(store.calls())
+    connection = open_db(db_path)
+    try:
+        with connection:
+            _NEGATIVES[description](connection, scoped_unknown)
+
+        result = _reconciler(connection, provider_root).run_once()
+        assert result.evidence_scanned == 0, (description, result)
+        assert ledger_row(connection, _SCOPED_KEY)["status"] == "unknown"
+    finally:
+        connection.close()
+    assert len(store.calls()) == calls_before, description
+
+
+def test_a_scoped_row_inside_its_retry_interval_is_not_yet_due(
+    scoped_unknown, tmp_path,
+):
+    """Backoff still applies to scoped rows: eligibility is not the same as due."""
+    db_path, provider_root = _working_copy(scoped_unknown, tmp_path)
+    connection = open_db(db_path)
+    try:
+        with connection:
+            connection.execute(
+                "UPDATE executions SET last_reconciliation_attempt_at = ? "
+                "WHERE execution_id = ?",
+                (
+                    datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"),
+                    scoped_unknown.execution_id,
+                ),
+            )
+        held = Reconciler(
+            connection,
+            evidence_verifier=build_recovery_verifier(provider_root),
+            evidence_retry_interval_seconds=3600,
+        ).run_once()
+        assert held.evidence_scanned == 0, held
+        assert ledger_row(connection, _SCOPED_KEY)["status"] == "unknown"
+
+        # The same row, once the interval has elapsed.
+        due = _reconciler(connection, provider_root).run_once()
+        assert due.evidence_scanned == 1, due
+        assert ledger_row(connection, _SCOPED_KEY)["status"] == "succeeded"
     finally:
         connection.close()
