@@ -73,7 +73,8 @@ Session creation accepts `agent_name` and optional `metadata`. Run creation acce
 model and passes the credential-material gate before persistence. Caller-supplied
 ids, ownership, timestamps, and lifecycle state are not accepted.
 
-Sessions transition only from `active` to `ended` or `expired`. Runs begin in
+Sessions transition only from `active` to `completed`, `failed`, `cancelled`, or
+`expired` (`failed` requires a `summary`, stored as `failure_summary`). Runs begin in
 `running` and may transition once to `succeeded`, `failed`, `cancelled`, or
 `timed_out`. Repeating the same intent/key replays the server record without
 changing terminal timestamps; contradictory terminal transitions return 409.

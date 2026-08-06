@@ -121,10 +121,10 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
         if run.status is RunStatus.SUCCEEDED:
             if session.status is SessionStatus.ACTIVE:
                 session = client.complete_session(
-                    session, status=SessionStatus.ENDED,
+                    session, status=SessionStatus.COMPLETED,
                     idempotency_key=f"{prefix}:session-complete",
                 )
-            if session.status is not SessionStatus.ENDED:
+            if session.status is not SessionStatus.COMPLETED:
                 raise RuntimeError("succeeded workflow run has an invalid session status")
             _checkpoint(
                 "completed_replay", session_id=session.session_id, run_id=run.run_id,
@@ -200,7 +200,7 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
                 idempotency_key=f"{prefix}:run-cancel",
             )
             completed_session = client.complete_session(
-                session, status=SessionStatus.ENDED,
+                session, status=SessionStatus.COMPLETED,
                 idempotency_key=f"{prefix}:session-complete",
             )
             outcome = type(exc).__name__.removeprefix("VoscusApproval").removesuffix(
@@ -217,7 +217,7 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
             idempotency_key=f"{prefix}:run-complete",
         )
         completed_session = client.complete_session(
-            session, status=SessionStatus.ENDED,
+            session, status=SessionStatus.COMPLETED,
             idempotency_key=f"{prefix}:session-complete",
         )
         _checkpoint(

@@ -24,9 +24,11 @@
       }
     },
     "source": { "type": "string", "minLength": 1 },
-    "status": { "type": "string", "enum": ["active", "ended", "expired"] },
+    "status": { "type": "string", "enum": ["pending", "active", "completed", "failed", "cancelled", "expired"] },
     "started_at": { "type": "string", "format": "date-time" },
     "ended_at": { "type": ["string", "null"], "format": "date-time" },
+    "failure_code": { "type": ["string", "null"] },
+    "failure_summary": { "type": ["string", "null"] },
     "metadata": { "type": "object", "description": "Capped at 16384 bytes JSON-encoded." },
     "created_at": { "type": "string", "format": "date-time" }
   }

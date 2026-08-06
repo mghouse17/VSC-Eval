@@ -131,7 +131,7 @@ vocabulary; new enums are defined here.
 | `DecisionOutcome` | `ALLOW`, `WARN`, `ESCALATE`, `BLOCK` | re-exported as `FinalDecision` from `voscus.engine.types` — see §10 |
 | `ActorType` | `agent`, `human`, `system`, `admin` | new; identical vocabulary to `audit_log.actor_type` |
 | `ProjectStatus` | `active`, `archived` | new |
-| `SessionStatus` | `active`, `ended`, `expired` | new |
+| `SessionStatus` | `pending`, `active`, `completed`, `failed`, `cancelled`, `expired` | new; widened from the original `active`/`ended`/`expired` by migration 027 |
 | `RunStatus` | `pending`, `running`, `succeeded`, `failed`, `cancelled`, `timed_out` | new |
 | `ApprovalStatus` | `pending`, `approved`, `rejected`, `expired`, `cancelled` | new; extends Phase 0's `escalations.status` (+`expired`) |
 | `ExecutionStatus` | `pending`, `authorized`, `executing`, `succeeded`, `failed`, `cancelled`, `timed_out`, `unknown` | new; the execution state machine — see docs/execution-state-machine.md |
@@ -427,13 +427,14 @@ agent conversation, one IDE session, one automation session.
 
 ### Session vs. Run
 
-A **Session** groups related **Runs**; it has no success/failure outcome of
-its own — only `active` / `ended` / `expired`. A **Run** is one bounded
+A **Session** groups related **Runs**; it has a lighter-weight outcome of its
+own — `pending` / `active` / `completed` / `failed` / `cancelled` / `expired`
+(see migration 027_session_status_vocabulary.sql). A **Run** is one bounded
 attempt with an outcome (`succeeded`/`failed`/…). One Session may contain
 **many** Runs (e.g. a long IDE session with several distinct agent tasks).
-Sessions may not be reopened once `ended`/`expired` in this schema (no
-`active` transition out of a terminal status — see §11.2); a new Session
-should be created instead. External provider session IDs are stored in
+Sessions may not be reopened once terminal in this schema (no `active`
+transition out of `completed`/`failed`/`cancelled`/`expired` — see §11.2); a
+new Session should be created instead. External provider session IDs are stored in
 `external_session_id` (e.g. an IDE's own session token), kept distinct from
 Voscus's own `session_id`.
 
@@ -449,7 +450,9 @@ Voscus's own `session_id`.
 | `source` | string | yes | — | Ingress identifier (e.g. `"vscode"`, `"cli"`). | no | low |
 | `status` | SessionStatus | yes | `active` | §11.3. | yes (status transition) | low |
 | `started_at` | datetime | yes | now | | no | low |
-| `ended_at` | datetime\|null | no | `null` | Required when status is `ended`/`expired`. | yes (set once) | low |
+| `ended_at` | datetime\|null | no | `null` | Required when status is terminal (`completed`/`failed`/`cancelled`/`expired`). | yes (set once) | low |
+| `failure_code` | string\|null | no | `null` | Required (with/without `failure_summary`) when status is `failed`; forbidden otherwise. | yes (set once) | low |
+| `failure_summary` | string\|null | no | `null` | Required (with/without `failure_code`) when status is `failed`; forbidden otherwise. | yes (set once) | low |
 | `metadata` | object | no | `{}` | Capped 16 KiB. | yes | medium |
 | `created_at` | datetime | yes | now | | no | low |
 
@@ -889,13 +892,19 @@ ever needed, is a Phase 1.x product decision, not a data-model one).
 ### 15.2 Session (no reopen)
 
 ```
-active ──(end)────▶ ended
-active ──(timeout)▶ expired
+active ──(complete)──▶ completed
+active ──(fail)───────▶ failed
+active ──(cancel)─────▶ cancelled
+active ──(timeout)────▶ expired
 ```
 
-`ended_at` is required exactly when status is `ended` or `expired`; `status`
-must stay `active` while `ended_at` is unset. There is no transition back to
-`active` — a new Session is created instead (see §9 "Session vs. Run").
+`ended_at` is required exactly when status is terminal (`completed`/`failed`/
+`cancelled`/`expired`); `status` must stay `pending`/`active` while `ended_at`
+is unset. `failure_code`/`failure_summary` are required exactly when status
+is `failed`, forbidden otherwise. There is no transition back to `active` —
+a new Session is created instead (see §9 "Session vs. Run"). `pending` is
+reserved for a future created-but-not-yet-active flow and is not produced by
+any code path today.
 
 ### 15.3 Run
 

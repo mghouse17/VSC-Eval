@@ -207,6 +207,15 @@ AUDIT_LINKAGE: Final[dict[str, LinkageRule]] = {
     "github_gateway_forwarded": _GOVERNED_STAGE,
     "github_gateway_succeeded": _GOVERNED_STAGE,
     "github_gateway_failed": _GOVERNED_STAGE,
+
+    # --- session/run lifecycle --------------------------------------------
+    # Sessions and Runs are not Actions: they never have an action/decision/
+    # escalation/execution id of their own. session_id/run_id/project_id are
+    # carried in metadata_json instead (see migration 028).
+    "session_started": _rule(),
+    "session_completed": _rule(),
+    "run_started": _rule(),
+    "run_completed": _rule(),
 }
 
 

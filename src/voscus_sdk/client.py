@@ -116,12 +116,13 @@ class VoscusClient:  # pylint: disable=too-many-instance-attributes
         )
 
     def complete_session(
-        self, session: Session, *, status: SessionStatus = SessionStatus.ENDED,
+        self, session: Session, *, status: SessionStatus = SessionStatus.COMPLETED,
+        summary: str | None = None,
         idempotency_key: str | None = None, project_id: str | None = None,
     ) -> Session:
         """Delegate to :meth:`sessions.complete`."""
         return self.sessions.complete(
-            session, status=status, idempotency_key=idempotency_key,
+            session, status=status, summary=summary, idempotency_key=idempotency_key,
             project_id=project_id,
         )
 

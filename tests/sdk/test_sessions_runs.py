@@ -48,7 +48,7 @@ def test_live_session_run_workflow_uses_authenticated_scoped_idempotent_routes()
                 "succeeded", "2026-08-02T12:02:00+00:00", "done",
             ))
         return httpx.Response(200, json=_session_body(
-            "ended", "2026-08-02T12:03:00+00:00",
+            "completed", "2026-08-02T12:03:00+00:00",
         ))
 
     with make_client(handler, default_project_id="project-1") as client:
@@ -65,14 +65,14 @@ def test_live_session_run_workflow_uses_authenticated_scoped_idempotent_routes()
             idempotency_key="run-complete",
         )
         ended = client.complete_session(
-            session, status=SessionStatus.ENDED,
+            session, status=SessionStatus.COMPLETED,
             idempotency_key="session-complete",
         )
 
     assert session.status is SessionStatus.ACTIVE
     assert run.status is RunStatus.RUNNING and run.session_id == session.session_id
     assert done.status is RunStatus.SUCCEEDED and done.summary == "done"
-    assert ended.status is SessionStatus.ENDED and ended.is_terminal
+    assert ended.status is SessionStatus.COMPLETED and ended.is_terminal
     assert [item[1] for item in captured] == [
         "/sessions", f"/sessions/{session.session_id}/runs",
         f"/runs/{run.run_id}", f"/sessions/{session.session_id}",

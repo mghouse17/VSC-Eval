@@ -120,6 +120,15 @@ _VALID_EVENT_TYPE: frozenset[str] = frozenset({
     "execution_reconciliation_resolved",
     "payload_rejected_unsafe",
     "legacy_ledger_migrated",
+    # Session/Run lifecycle events (migration 028). Kept in sync with the
+    # audit_log event_type CHECK constraint AND with
+    # audit_linkage.AUDIT_LINKAGE. Sessions/Runs are not Actions, so these
+    # carry no action_id/decision_id/escalation_id/execution_id — session_id/
+    # run_id/project_id go in metadata_json instead.
+    "session_started",
+    "session_completed",
+    "run_started",
+    "run_completed",
 })
 
 

@@ -15,13 +15,17 @@ __all__ = ["SessionStatus", "Session", "TERMINAL_SESSION_STATUSES"]
 
 class SessionStatus(str, Enum):
     """Persisted Session lifecycle states."""
+    PENDING = "pending"
     ACTIVE = "active"
-    ENDED = "ended"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
     EXPIRED = "expired"
 
 
 TERMINAL_SESSION_STATUSES: frozenset[SessionStatus] = frozenset(
-    {SessionStatus.ENDED, SessionStatus.EXPIRED}
+    {SessionStatus.COMPLETED, SessionStatus.FAILED, SessionStatus.CANCELLED,
+     SessionStatus.EXPIRED}
 )
 
 
@@ -34,6 +38,9 @@ class Session:
     status: SessionStatus
     started_at: datetime
     completed_at: datetime | None = None
+    failure_code: str | None = None
+    failure_summary: str | None = None
+    summary: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
     meta: ResponseMeta | None = None
 
@@ -56,6 +63,9 @@ class Session:
             status=parse_enum(SessionStatus, data.get("status"), field="status"),
             started_at=started,
             completed_at=parse_datetime(data.get("completed_at"), field="completed_at"),
+            failure_code=data.get("failure_code"),
+            failure_summary=data.get("failure_summary"),
+            summary=data.get("summary"),
             metadata=dict(metadata), meta=meta,
         )
 

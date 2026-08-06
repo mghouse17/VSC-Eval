@@ -347,7 +347,7 @@ def test_rejected_production_workflow_stops_before_shell_git_or_github(
     assert run is not None and run["status"] == "cancelled"
     assert conn.execute(
         "SELECT status FROM sessions WHERE session_id = ?", (run["session_id"],),
-    ).fetchone()[0] == "ended"
+    ).fetchone()[0] == "completed"
     approval = conn.execute(
         "SELECT status, reviewer, identity_source FROM escalations "
         "WHERE escalation_id = ?", (pending.value.approval_id,),

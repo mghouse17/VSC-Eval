@@ -28,18 +28,26 @@ def test_project_active_to_archived_permitted():
     assert archived.status.value == "archived"
 
 
-# --- 15.2 Session: active -> ended | expired; no reopen ----------------------
+# --- 15.2 Session: active -> completed | failed | cancelled | expired; no reopen -
 
 
-@pytest.mark.parametrize("terminal_status", ["ended", "expired"])
+@pytest.mark.parametrize("terminal_status", ["completed", "cancelled", "expired"])
 def test_session_active_to_terminal_permitted(terminal_status):
     s = make_session(status=terminal_status, ended_at="2026-07-22T13:00:00+00:00")
     assert s.status.value == terminal_status
 
 
+def test_session_active_to_failed_requires_failure_reason():
+    s = make_session(
+        status="failed", ended_at="2026-07-22T13:00:00+00:00",
+        failure_summary="agent crashed",
+    )
+    assert s.status.value == "failed"
+
+
 def test_session_terminal_without_ended_at_forbidden():
     with pytest.raises(SessionValidationError):
-        make_session(status="ended", ended_at=None)
+        make_session(status="completed", ended_at=None)
 
 
 def test_session_active_with_ended_at_forbidden():

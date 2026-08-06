@@ -35,7 +35,9 @@ def test_project_status_vocabulary():
 
 
 def test_session_status_vocabulary():
-    assert {m.value for m in dm_enums.SessionStatus} == {"active", "ended", "expired"}
+    assert {m.value for m in dm_enums.SessionStatus} == {
+        "pending", "active", "completed", "failed", "cancelled", "expired",
+    }
 
 
 def test_run_status_vocabulary():
@@ -85,9 +87,12 @@ def test_terminal_status_sets_are_subsets_of_their_full_enum():
     assert dm_enums.TERMINAL_RUN_STATUSES <= set(dm_enums.RunStatus)
     assert dm_enums.TERMINAL_APPROVAL_STATUSES <= set(dm_enums.ApprovalStatus)
     assert dm_enums.TERMINAL_EXECUTION_STATUSES <= set(dm_enums.ExecutionStatus)
+    assert dm_enums.TERMINAL_SESSION_STATUSES <= set(dm_enums.SessionStatus)
 
 
 def test_pending_is_never_terminal():
     assert dm_enums.RunStatus.PENDING not in dm_enums.TERMINAL_RUN_STATUSES
     assert dm_enums.ApprovalStatus.PENDING not in dm_enums.TERMINAL_APPROVAL_STATUSES
     assert dm_enums.ExecutionStatus.PENDING not in dm_enums.TERMINAL_EXECUTION_STATUSES
+    assert dm_enums.SessionStatus.PENDING not in dm_enums.TERMINAL_SESSION_STATUSES
+    assert dm_enums.SessionStatus.ACTIVE not in dm_enums.TERMINAL_SESSION_STATUSES

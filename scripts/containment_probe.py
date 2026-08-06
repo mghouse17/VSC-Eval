@@ -135,10 +135,10 @@ def _assert_authenticated_sdk_workload() -> None:
             raise RuntimeError("authenticated SDK session read did not round-trip")
         ended = client.complete_session(
             fetched,
-            status=SessionStatus.ENDED,
+            status=SessionStatus.COMPLETED,
             idempotency_key="containment-session-complete-v1",
         )
-        if ended.status is not SessionStatus.ENDED:
+        if ended.status is not SessionStatus.COMPLETED:
             raise RuntimeError("authenticated SDK session did not complete")
 
 

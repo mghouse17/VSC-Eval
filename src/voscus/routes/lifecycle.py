@@ -103,13 +103,16 @@ def _metadata(data: dict[str, Any]) -> dict[str, Any]:
     return dict(value)
 
 
-def _session_body(session, request_id: str) -> dict[str, Any]:
+def _session_body(session, summary: str | None, request_id: str) -> dict[str, Any]:
     return {
         "session_id": session.session_id,
         "agent_name": session.actor.agent_name or session.actor.actor_id,
         "status": session.status.value,
         "started_at": session.started_at.isoformat(),
         "completed_at": session.ended_at.isoformat() if session.ended_at else None,
+        "failure_code": session.failure_code,
+        "failure_summary": session.failure_summary,
+        "summary": summary,
         "metadata": dict(session.metadata),
         "request_id": request_id,
     }
@@ -175,7 +178,7 @@ def start_session():
     except (LifecycleConflictError, LifecycleTransitionError, DomainModelError,
             _BadRequest, ValueError, sqlite3.Error) as exc:
         return _error(exc, request_id)
-    response = jsonify(_session_body(session, request_id))
+    response = jsonify(_session_body(session, None, request_id))
     response.status_code = 201 if created else 200
     response.headers["Location"] = f"/sessions/{session.session_id}"
     return response
@@ -188,12 +191,12 @@ def get_session(session_id: str):
         return context_error
     assert request_id is not None and agent_id is not None
     try:
-        session = current_app.config["VOSCUS_LIFECYCLE_SERVICE"].get_session(
+        session, summary = current_app.config["VOSCUS_LIFECYCLE_SERVICE"].get_session(
             session_id, agent_id=agent_id, project_scope=scope,
         )
     except (LifecycleNotFoundError, DomainModelError, sqlite3.Error) as exc:
         return _error(exc, request_id)
-    return jsonify(_session_body(session, request_id)), 200
+    return jsonify(_session_body(session, summary, request_id)), 200
 
 
 @lifecycle_blueprint.patch("/sessions/<session_id>")
@@ -205,20 +208,29 @@ def complete_session(session_id: str):
     key, key_error = _operation_key(request_id)
     if key_error is not None:
         return key_error
-    data, data_error = _load(request_id, required=("status",), allowed={"status"})
+    data, data_error = _load(
+        request_id, required=("status",), allowed={"status", "summary"},
+    )
     if data_error is not None:
         return data_error
     assert data is not None and key is not None
     try:
         status = SessionStatus(_required_string(data, "status"))
-        session = current_app.config["VOSCUS_LIFECYCLE_SERVICE"].complete_session(
+        summary = data.get("summary")
+        if summary is not None and not isinstance(summary, str):
+            raise _BadRequest("summary must be a string or null")
+        if isinstance(summary, str) and len(summary) > 4096:
+            raise _BadRequest("summary must not exceed 4096 characters")
+        session, stored_summary = current_app.config[
+            "VOSCUS_LIFECYCLE_SERVICE"
+        ].complete_session(
             session_id, agent_id=agent_id, project_scope=scope,
-            status=status, operation_key=key,
+            status=status, summary=summary, operation_key=key,
         )
     except (LifecycleConflictError, LifecycleNotFoundError, LifecycleTransitionError,
             DomainModelError, _BadRequest, ValueError, sqlite3.Error) as exc:
         return _error(exc, request_id)
-    return jsonify(_session_body(session, request_id)), 200
+    return jsonify(_session_body(session, stored_summary, request_id)), 200
 
 
 @lifecycle_blueprint.post("/sessions/<session_id>/runs")
