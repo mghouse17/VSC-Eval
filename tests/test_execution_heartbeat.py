@@ -12,6 +12,7 @@ from voscus.db.errors import ExecutionLeaseFencedError
 from voscus.db.execution_service import ExecutionService
 from voscus.db.service import DatabaseService
 from voscus.guarded_files.models import FilesystemActionRequest, FilesystemOperation
+from voscus.retry_policy import retry_policy_from_config
 
 
 class _SlowConnector:
@@ -63,6 +64,7 @@ def test_file_backed_runtime_renews_execution_and_outer_ledger_while_connector_r
     runtime = AgentRuntime(
         db, ExecutionService(conn), waiter=resolving_waiter(conn, db, outcome="approved"),
         heartbeat_interval_seconds=0.15, heartbeat_lease_seconds=1,
+        retry_policy=retry_policy_from_config(),
     )
 
     result = runtime.execute(
@@ -84,6 +86,7 @@ def test_lost_fencing_during_dispatch_quarantines_outcome_instead_of_finalizing(
     runtime = AgentRuntime(
         db, ExecutionService(conn), waiter=resolving_waiter(conn, db, outcome="approved"),
         heartbeat_interval_seconds=0.15, heartbeat_lease_seconds=1,
+        retry_policy=retry_policy_from_config(),
     )
 
     with pytest.raises(ExecutionLeaseFencedError):

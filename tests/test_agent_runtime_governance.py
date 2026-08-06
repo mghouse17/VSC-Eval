@@ -29,6 +29,8 @@ from tests.agent_runtime_support import (
     sh_connector,
 )
 from tests.guarded_shell_support import PYEXE
+from voscus.retry_policy import retry_policy_from_config
+from voscus.retry_safe import claims
 
 
 def _read(path: str = "a.txt") -> FilesystemActionRequest:
@@ -144,7 +146,7 @@ def test_op_failure_dominates_reporting_failure(tmp_path: Path):
     conn = new_conn()
     db = DatabaseService(conn)
     executions = _FailingExecutionService(conn, fail_method="fail_execution")
-    runtime = AgentRuntime(db, executions)
+    runtime = AgentRuntime(db, executions, retry_policy=retry_policy_from_config())
     connector = _RaisingExecuteConnector(fs_connector(tmp_path))
 
     with pytest.raises(_RaisingExecuteConnector._OpError):
@@ -163,7 +165,7 @@ def test_success_then_reporting_failure_is_reconcilable(tmp_path: Path):
     conn = new_conn()
     db = DatabaseService(conn)
     executions = _FailingExecutionService(conn, fail_method="complete_execution")
-    runtime = AgentRuntime(db, executions)
+    runtime = AgentRuntime(db, executions, retry_policy=retry_policy_from_config())
     connector = _DelegatingConnector(fs_connector(tmp_path))
 
     result = runtime.execute(connector, _read(), CONTEXT,
@@ -203,13 +205,30 @@ def test_persist_failure_runs_nothing(tmp_path: Path, monkeypatch):
     assert "execution_recorded" not in event_types(conn)
 
 
-def test_execution_service_failure_before_execute_runs_nothing(tmp_path: Path):
+def test_execution_service_failure_before_execute_runs_nothing(
+    tmp_path: Path, monkeypatch
+):
+    """An authorization failure during the claim must run nothing.
+
+    The failure is injected at the retry-safe boundary's own ExecutionService
+    rather than through AgentRuntime's constructor. That boundary deliberately
+    builds its service from the connection it proved, so no caller-supplied
+    object can influence a claim that may be retried — which is the point of the
+    boundary, and means an injected service is no longer a way to reach it.
+    """
     (tmp_path / "a.txt").write_text("hello")
     conn = new_conn()
     db = DatabaseService(conn)
-    executions = _FailingExecutionService(conn, fail_method="authorize_execution")
-    runtime = AgentRuntime(db, executions)
+    runtime = AgentRuntime(
+        db, ExecutionService(conn), retry_policy=retry_policy_from_config()
+    )
     connector = _DelegatingConnector(fs_connector(tmp_path))
+    monkeypatch.setattr(
+        claims, "ExecutionService",
+        lambda connection: _FailingExecutionService(
+            connection, fail_method="authorize_execution"
+        ),
+    )
 
     with pytest.raises(RuntimeError, match="authorize failed"):
         runtime.execute(connector, _read(), CONTEXT, operation_key="authorize-failure")

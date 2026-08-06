@@ -38,6 +38,7 @@ from voscus.engine.provenance import CONNECTOR_OBSERVED  # noqa: E402
 from voscus.guarded_git import GitRuntimeConnector, GuardedGitConfig  # noqa: E402
 from voscus.guarded_git import normalizer as git_normalizer  # noqa: E402
 from voscus.guarded_git.models import GitCommitRequest  # noqa: E402
+from voscus.retry_policy import retry_policy_from_config
 # pylint: enable=wrong-import-position
 
 _GIT_POLICY_PATH = _REPO_ROOT / "policies" / "git.yaml"
@@ -88,7 +89,7 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
         conn = connect_db(str(Path(tmp) / "voscus.db"))
         initialize_db(conn)
         db, executions = DatabaseService(conn), ExecutionService(conn)
-        runtime = AgentRuntime(db, executions, executor_id="observer-demo")
+        runtime = AgentRuntime(db, executions, executor_id="observer-demo", retry_policy=retry_policy_from_config())
 
         print("=" * 72)
         print("1. Agent stages a commit containing a planted AWS credential")

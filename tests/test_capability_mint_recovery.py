@@ -35,6 +35,7 @@ from voscus.approvals.authorization import (
 from voscus.db.execution_service import ExecutionService
 from voscus.db.store import connect_db, create_escalation, initialize_db
 from voscus.db.txn import owned_transaction
+from voscus.retry_policy import retry_policy_from_config
 
 _POLICY = "2026.06.09"
 _CAP_ID = "cap_crash_window"
@@ -409,7 +410,7 @@ def test_runtime_recovers_a_lost_mint_and_audits_it_as_a_reissue(tmp_path):
     runner = ScriptedGitRunner(toplevel=str(tmp_path), tracked=True)
     _r, db, executions = make_runtime(conn)
     runtime = AgentRuntime(db, executions,
-                           waiter=resolving_waiter(conn, db, outcome="approved"))
+                           waiter=resolving_waiter(conn, db, outcome="approved"), retry_policy=retry_policy_from_config())
     connector = _CrashOnFirstMint(fs_connector(tmp_path, runner=runner))
     request = FilesystemActionRequest(
         operation=FilesystemOperation.WRITE, path="a.txt", content="v2",

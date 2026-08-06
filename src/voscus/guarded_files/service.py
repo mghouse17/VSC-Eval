@@ -44,6 +44,7 @@ from typing import Any, Callable
 
 from voscus.db.execution_service import ExecutionService
 from voscus.db.service import DatabaseService
+from voscus.retry_policy import retry_policy_from_config
 from voscus.db.store import append_audit_event
 from voscus.policy_provider import PolicyProvider
 from voscus.guarded_files.authorization import CapabilityRegistry
@@ -203,7 +204,8 @@ class GuardedFilesystem:
                 registry=self._registry, git_inspector=self._git, clock=self._clock,
             )
             runtime = AgentRuntime(
-                DatabaseService(self._conn), ExecutionService(self._conn)
+                DatabaseService(self._conn), ExecutionService(self._conn),
+                retry_policy=retry_policy_from_config(),
             )
             self._driver = (runtime, connector)
         return self._driver

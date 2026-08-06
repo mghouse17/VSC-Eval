@@ -24,6 +24,7 @@ from tests.agent_runtime_support import (
     sh_connector,
 )
 from tests.guarded_shell_support import PYEXE
+from voscus.retry_policy import retry_policy_from_config
 
 
 def _version() -> ShellActionRequest:
@@ -55,7 +56,7 @@ def test_allow_command_executes_and_succeeds(tmp_path: Path):
 def test_escalate_network_approved_executes(tmp_path: Path):
     conn = new_conn()
     _runtime, db, executions = make_runtime(conn)
-    runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="approved"))
+    runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="approved"), retry_policy=retry_policy_from_config())
 
     result = runtime.execute(sh_connector(tmp_path), _version_network(), CONTEXT,
                              operation_key="approved-network")
@@ -70,7 +71,7 @@ def test_escalate_network_approved_executes(tmp_path: Path):
 def test_escalate_network_rejected_never_spawns(tmp_path: Path):
     conn = new_conn()
     _runtime, db, executions = make_runtime(conn)
-    runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="rejected"))
+    runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="rejected"), retry_policy=retry_policy_from_config())
 
     with pytest.raises(ExecutionRejectedError):
         runtime.execute(sh_connector(tmp_path), _version_network(), CONTEXT,

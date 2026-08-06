@@ -46,6 +46,7 @@ from voscus.db.service import DatabaseService  # noqa: E402
 from voscus.db.store import connect_db  # noqa: E402
 from voscus.guarded_files.config import GuardedFilesystemConfig  # noqa: E402
 from voscus.guarded_files.models import FilesystemActionRequest, FilesystemOperation  # noqa: E402
+from voscus.retry_policy import retry_policy_from_config
 # pylint: enable=wrong-import-position
 
 _FS_POLICY = str(_REPO_ROOT / "policies" / "filesystem.yaml")
@@ -83,6 +84,7 @@ def _run_agent(db_path: str, fs_config, request, holder: dict) -> threading.Thre
             runtime = AgentRuntime(
                 DatabaseService(conn), ExecutionService(conn),
                 executor_id="approval-demo", approval_timeout=20, approval_poll_interval=0.2,
+                retry_policy=retry_policy_from_config(),
             )
             holder["result"] = runtime.execute(FilesystemRuntimeConnector(fs_config),
                                                 request, CONTEXT,

@@ -34,7 +34,7 @@ without the change.
 | 2.3 | Sequential + concurrent replay for **every** governed mutation | **DONE** — the exhaustive matrix covers filesystem write/delete/mkdir/rename/move, shell execute, and Git stage/commit/push against sequential replay, synchronized two-connection replay, conflicting key reuse, expired-owner takeover with stale-owner fencing, and post-dispatch terminal ambiguity. Every cell proves one execution and one connector dispatch; UNKNOWN replay never redispatches. Enum-drift guards make a newly added filesystem or Git mutation fail collection until it has a row. GitHub's closed seven-operation surface retains its gateway-specific replay, conflict, lease, fencing, and UNKNOWN tests. | landed in the complete guarded-mutation matrix and retained release-evidence contract | `tests/test_mutation_adversarial_matrix.py` (45 cells), `tests/test_outer_operation_idempotency.py`, `tests/test_github_gateway_runtime.py`, `tests/test_github_gateway_leases.py` |
 | 2.4 | Policy digests complete and deterministic | **DONE** — all four connectors import one canonical digest over ordered effects/rules, exact/regex/specialized conditions, reasons, defaults, and evaluator configuration. Executors compare the active digest after capability claim and before provider dispatch. | `src/voscus/policy_binding.py`; executor dispatch checks | `tests/test_policy_digest_binding.py` and the pre-dispatch GitHub regression prove same-id/version behavior changes alter the digest and stale policy makes zero transport calls |
 | 2.5 | Transaction ownership tracked per connection | **DONE this pass** — was a single boolean `ContextVar`, so `owned_transaction(conn_a)` made `unit_of_work(conn_b)` skip its commit and **silently drop conn_b's write** | ownership is a frozenset of connections; `transaction_is_owned(conn)` takes the connection | `tests/test_txn_ownership.py` (9 tests, incl. the two-connection commit case and the thread-isolation case) |
-| 2.6 | Busy-retry safety beyond shallow AST | **PARTIAL** — `tests/test_sqlite_substrate.py::test_retry_is_never_applied_to_a_closure_that_dispatches` resolves the retried callable and rejects dispatch calls, but only inspects that function body — a helper it calls could still dispatch | transitive call-graph walk, or design-level separation with a marker type | partial |
+| 2.6 | Busy-retry safety beyond shallow AST | **DONE — the guarantee is both structural and transitive-static.** *Structural:* the arbitrary-callback API is gone. `voscus/db/busy_retry.py` is deleted and `run_db_only_with_retry(operation: Callable[[], T])` with it; retry is now reachable only through the closed, named operation set in `src/voscus/retry_safe/`. The loop is operation specific — its single forward edge is a canonical module-level function, so no callable parameter exists anywhere in the retry path. The loop **owns the transaction** (`try/except/else`), so a busy error during commit is retried while a *confirmed* commit is structurally outside the catching region and can never be replayed; the attempt is statically forbidden from managing a transaction or creating a connection. Requests are `frozen=True, slots=True` with `__post_init__` checking every field by `type(v) is …` (not `isinstance`, so `bool`-as-`int` and subclasses both fail), rejecting callables and unbounded strings, and the operation enforces `type(request) is …` so a subclass cannot substitute behaviour. The `sqlite3.Connection` is the single trusted behaviour-bearing input, checked exactly at the boundary. Retry now **refuses to run inside a transaction it does not own** — previously, nesting silently removed the rollback between attempts (`txn.py:67-69`), an unenforced precondition. `RetryPolicy` is built at the composition boundary and injected with no default, which also removed a real defect: the old loop did a function-local `from voscus.config import Config` *inside* the retried function, so a cold first attempt executed `_secret_from_env` and could read a secret file. *Transitive-static:* `scripts/retry_call_graph.py` discovers loops by reverse graph (busy markers, `except sqlite3.OperationalError`, and broad handlers nested in a loop are all confined to the canonical module, so a hand-written loop elsewhere fails) and walks **two** graphs — the full operation graph rooted at the loop, because `_is_busy_error`, `_backoff_delay_seconds` and `_sleep` run on every retry, and the strict attempt graph rooted at the transaction body. It fails closed on unknown or dynamic calls, rejects every `Import`/`ImportFrom` reachable from a root, binds sinks to canonical `(module, qualname)` pairs so renaming cannot evade them, resolves receivers by **proven origin** rather than by spelling (an annotation never establishes the connection; reassignment and `typing.cast` both invalidate it), and reports the deterministic root→sink path. Audited leaves are exactly two: `_sleep → time.sleep`, and `unit_of_work` **on the proven connection only** — a second connection is rejected, because there `unit_of_work` opens and commits an independent transaction the loop cannot roll back. | — | `tests/test_retry_call_graph.py` (**31 passed**): the repository assertion plus 22 adversarial graphs — 7 accepted, 15 rejected each for its own stated reason, including wrapper→HTTP, alias→Git executor, method→filesystem, callback parameter, `getattr` dispatch, recursion reaching a sink (with the full path), an unlisted module, a function-local import, a look-alike local named `conn`, a reassigned connection, `typing.cast`, attempt-managed transactions, `conn.commit()`, `unit_of_work` on a second connection, and a **loop-support helper** reaching a sink. `tests/test_retry_runtime_semantics.py` (**8 passed**) proves the runtime contract against a real competing writer with a deliberately short `busy_timeout`: busy-before-commit retries and commits exactly once (one execution, one consumption), exhaustion commits nothing and preserves `__cause__`, a committed claim is never replayed, a non-busy `OperationalError` is not retried, retry inside an owned transaction is refused, and the request/connection type guards hold. |
 
 ## Gate 3 — Unknown outcomes and recovery
 
@@ -80,6 +80,42 @@ calling `consume_approval_for_execution` without `active_policy_version` — a
 direct and intended consequence of making that argument mandatory. The test now
 passes the decision's real recorded policy version, because a deliberately wrong
 one would fail earlier on policy binding and prove nothing about the CAS.
+
+## Busy-retry safety — Gate 2.6 (2026-08-05)
+
+```
+tests/test_retry_call_graph.py           31 passed  (new)
+tests/test_retry_runtime_semantics.py     8 passed  (new)
+tests/test_sqlite_substrate.py            9 passed  (3 guards retired)
+```
+
+**Retry root inventory.** There is exactly one, and there was exactly one
+before: the atomic approval-consuming execution claim. It is idempotent because
+it is all-or-nothing — create execution → authorize → consume approval → audit,
+in one transaction the loop owns — so a contended attempt rolls back completely
+and the single-use consumption CAS means a second attempt either claims cleanly
+or fails loudly. Nothing else in `src/` or `scripts/` may drive the loop, and the
+verifier proves it.
+
+**Enforced retry-safe boundary.** Traversal is limited to an explicit per-module
+allowlist (`voscus.retry_safe.*`, `voscus.approvals.authorization`, and the
+database-only members of `voscus.db` and `voscus.domain_model`). Deliberately
+*not* the `voscus.db` package: `lease_heartbeat` spawns a thread and
+`migration_runner` mutates the filesystem, so a package-level rule would be
+false. Sinks are checked at function granularity, which is why
+`voscus.db.store.append_audit_event` is reachable while
+`voscus.db.store.initialize_db` is not.
+
+**Two residual limitations, named rather than hidden.**
+
+1. The guarantee is **call**-reachability, not import-reachability, outside the
+   retried region. Every `Import`/`ImportFrom` *inside* the region is rejected
+   (the rule that closes the `voscus.config` credential edge for good), but a
+   module-scope import of an already-allowlisted module is trusted.
+2. **Transaction scopes outside retry roots are unverified.** The same engine
+   could check that no external effect is held inside any of the 67
+   `owned_transaction`/`unit_of_work` bodies across 10 modules; that was scoped
+   out of this gate deliberately, and remains open.
 
 ## GitHub crash-window matrix (2026-08-05)
 

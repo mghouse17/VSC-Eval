@@ -44,6 +44,7 @@ from voscus.guarded_files.config import GuardedFilesystemConfig  # noqa: E402
 from voscus.guarded_files.models import FilesystemActionRequest, FilesystemOperation  # noqa: E402
 from voscus.guarded_shell.config import GuardedShellConfig  # noqa: E402
 from voscus.guarded_shell.models import ShellActionRequest  # noqa: E402
+from voscus.retry_policy import retry_policy_from_config
 # pylint: enable=wrong-import-position
 
 _FS_POLICY = str(_REPO_ROOT / "policies" / "filesystem.yaml")
@@ -106,7 +107,7 @@ def _section(number: int, title: str, description: str) -> None:
 def _run(db, executions, connector, request, *, operator: str | None = None):
     """Execute one governed operation, optionally with an operator resolving the escalation."""
     waiter = _operator_waiter(executions.connection, db, outcome=operator) if operator else None
-    runtime = AgentRuntime(db, executions, waiter=waiter, executor_id="demo-runtime")
+    runtime = AgentRuntime(db, executions, waiter=waiter, executor_id="demo-runtime", retry_policy=retry_policy_from_config())
     return runtime.execute(
         connector, request, CONTEXT, operation_key=f"demo-{uuid4()}"
     )

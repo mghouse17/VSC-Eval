@@ -44,6 +44,7 @@ from voscus.guarded_git.models import (  # noqa: E402
     GitPushRequest,
     GitPushUpdate,
 )
+from voscus.retry_policy import retry_policy_from_config
 # pylint: enable=wrong-import-position
 
 _GIT_POLICY = str(_REPO_ROOT / "policies" / "git.yaml")
@@ -113,7 +114,7 @@ def _make_repo(root: Path) -> tuple[Path, Path]:
 
 def _run(db, executions, connector, request, *, operator: str | None = None):
     waiter = _operator_waiter(executions.connection, db, outcome=operator) if operator else None
-    runtime = AgentRuntime(db, executions, waiter=waiter, executor_id="git-demo")
+    runtime = AgentRuntime(db, executions, waiter=waiter, executor_id="git-demo", retry_policy=retry_policy_from_config())
     return runtime.execute(
         connector, request, CONTEXT, operation_key=f"git-demo-{uuid4()}"
     )

@@ -23,6 +23,7 @@ from tests.guarded_git_support import (
     resolving_waiter,
     stage,
 )
+from voscus.retry_policy import retry_policy_from_config
 
 pytestmark = pytest.mark.skipif(not GIT_AVAILABLE, reason="git not available")
 
@@ -66,7 +67,7 @@ def test_force_push_protected_rejected_never_executes(tmp_path: Path):
     work, bare = make_repo(tmp_path)
     conn = new_conn(tmp_path)
     _runtime, db, executions = make_runtime(conn)
-    runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="rejected"))
+    runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="rejected"), retry_policy=retry_policy_from_config())
     before = remote_oid(bare, "refs/heads/main")
 
     with pytest.raises(ExecutionRejectedError):
@@ -86,7 +87,7 @@ def test_force_push_protected_approved_executes(tmp_path: Path):
     work, bare = make_repo(tmp_path)
     conn = new_conn(tmp_path)
     _runtime, db, executions = make_runtime(conn)
-    runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="approved"))
+    runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="approved"), retry_policy=retry_policy_from_config())
     git(work, "commit", "-q", "--allow-empty", "-m", "advance")  # fast-forward content
 
     result = runtime.execute(make_connector(work), _main_push(), CONTEXT,
