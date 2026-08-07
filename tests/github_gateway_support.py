@@ -126,7 +126,14 @@ def event_types(conn) -> list[str]:
 
 # --- canned GitHub objects ---------------------------------------------------
 
-def pr_json(number=7, *, state="open", mergeable=True, draft=False, head="abc", base="main"):
+# A well-formed Git object id. The gateway now refuses to update a pull
+# request whose head it cannot read as one, so a fixture head has to look
+# like a real commit rather than a placeholder.
+HEAD_SHA = "a1b2c3d4" * 5
+
+
+def pr_json(number=7, *, state="open", mergeable=True, draft=False,
+            head=HEAD_SHA, base="main"):
     return {"number": number, "state": state, "mergeable": mergeable, "draft": draft,
             "html_url": f"https://github.test/pull/{number}",
             "head": {"sha": head}, "base": {"ref": base}}

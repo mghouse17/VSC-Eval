@@ -21,6 +21,7 @@ from voscus.github_gateway.errors import (
     ContentTooLargeError,
     ExpectedShaRequiredError,
     GitHubConflictError,
+    InvalidRequestError,
     GitHubValidationError,
     PreflightStaleError,
     UnsupportedOperationError,
@@ -171,11 +172,42 @@ def test_content_overwrite_requires_expected_sha():
 
 def test_content_stale_sha_never_forwards():
     transport = (FakeTransport()
-                 .route("GET", "/contents/docs/x.md", 200, {"sha": "current"})
+                 .route("GET", "/contents/docs/x.md", 200, {"sha": "c" * 40})
                  .route("PUT", "/contents/docs/x.md", 200, {"commit": {"sha": "c"}}))
     with pytest.raises(PreflightStaleError):
         _run(UpdateRepositoryContent(owner=_O, repository=_R, path="docs/x.md", branch="dev",
-                                     message="m", content=b"hi", expected_sha="old"), transport)
+                                     message="m", content=b"hi", expected_sha="0" * 40),
+             transport)
+    assert not transport.called("PUT", "/contents/docs/x.md")
+
+
+def test_content_expected_sha_must_be_a_git_object_id():
+    """A precondition the recovery verifier will later re-check must be real.
+
+    ``expected_sha`` is compared against a blob SHA read back from the provider
+    during recovery, so a value that could never be one is a malformed request,
+    not a stale one.
+    """
+    transport = (FakeTransport()
+                 .route("GET", "/contents/docs/x.md", 200, {"sha": "c" * 40})
+                 .route("PUT", "/contents/docs/x.md", 200, {"commit": {"sha": "c"}}))
+    with pytest.raises(InvalidRequestError):
+        _run(UpdateRepositoryContent(owner=_O, repository=_R, path="docs/x.md", branch="dev",
+                                     message="m", content=b"hi", expected_sha="old"),
+             transport)
+    assert not transport.called("PUT", "/contents/docs/x.md")
+
+
+def test_content_message_may_not_carry_the_reserved_trailer():
+    """The correlation trailer is server-owned, like the workflow input."""
+    transport = (FakeTransport()
+                 .route("GET", "/contents/docs/x.md", 404, {"message": "Not Found"})
+                 .route("PUT", "/contents/docs/x.md", 200, {"commit": {"sha": "c"}}))
+    with pytest.raises(InvalidRequestError):
+        _run(UpdateRepositoryContent(
+            owner=_O, repository=_R, path="docs/x.md", branch="dev",
+            message="subject\n\nvoscus-operation-id: forged", content=b"hi",
+        ), transport)
     assert not transport.called("PUT", "/contents/docs/x.md")
 
 

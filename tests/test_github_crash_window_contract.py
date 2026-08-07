@@ -37,7 +37,10 @@ from tests.github_crash_matrix_support import (
     PROTECTED_BRANCH,
     REPOSITORY,
     ROOT,
+    CONTENT_PATH,
+    FileBackedGitHubProvider,
     ProviderStore,
+    WORKING_BRANCH,
     agent_client,
     assert_execution_linked,
     assert_linkage,
@@ -68,7 +71,11 @@ from voscus.github_gateway.automatic_recovery import GitHubAutomaticRecovery
 from voscus.github_gateway.client import GitHubClient
 from voscus.github_gateway.errors import GitHubGatewayError
 from voscus.github_gateway.models import GitHubOperation
-from voscus.github_gateway.recovery import GitHubEvidenceVerifier
+from voscus.github_gateway.recovery import (
+    ATTRIBUTION_CLASSES,
+    ATTRIBUTION_CORRELATED,
+    GitHubEvidenceVerifier,
+)
 from voscus.reconcile import Reconciler
 from voscus_sdk.exceptions import VoscusError
 from voscus_sdk.models.github import DeleteBranch
@@ -76,6 +83,10 @@ from voscus_sdk.models.github import DeleteBranch
 pytestmark = pytest.mark.integration
 
 _CREATE_PR = "github.create_pull_request"
+# Automatic resolution requires attribution, which only a server-owned
+# correlation supplies. Content update is the correlated operation these
+# tests use whenever the point is that the sweep DOES resolve something.
+_CONTENT = "github.update_repository_content"
 
 
 def _induce_unknown(server, case, key: str, *, applied: bool) -> None:
@@ -324,9 +335,9 @@ def test_concurrent_replay_of_one_key_dispatches_once(tmp_path):
 
 def test_concurrent_reconcilers_have_one_winner_and_one_resolution(tmp_path):
     """Two sweeps over the same UNKNOWN row resolve it exactly once."""
-    case = CASES[_CREATE_PR]
+    case = CASES[_CONTENT]
     server = start_in_thread(tmp_path)
-    server.store.seed(seed_state(_CREATE_PR))
+    server.store.seed(seed_state(_CONTENT))
     key = "contract:reconciler-race"
     try:
         _induce_unknown(server, case, key, applied=True)
@@ -373,16 +384,16 @@ def test_concurrent_reconcilers_have_one_winner_and_one_resolution(tmp_path):
 
 def test_operator_cannot_overwrite_an_automatically_resolved_result(tmp_path):
     """Once recovery is terminal, an operator resolution cannot change it."""
-    case = CASES[_CREATE_PR]
+    case = CASES[_CONTENT]
     server = start_in_thread(tmp_path)
-    server.store.seed(seed_state(_CREATE_PR))
+    server.store.seed(seed_state(_CONTENT))
     key = "contract:operator-race"
     try:
         _induce_unknown(server, case, key, applied=True)
         with operator_client(server.base_url) as operator:
             pending = [
                 item for item in operator.recovery.list(status="unknown")
-                if item.operation == "github.create_pull_request"
+                if item.operation == _CONTENT
             ]
             assert len(pending) == 1, pending
             operation_ref = pending[0].operation_ref
@@ -561,6 +572,80 @@ def test_matrix_enumerates_the_whole_gateway_mutation_surface():
     assert len(GITHUB_CRASH_WINDOWS) == 4
 
 
+def test_the_provider_separates_list_and_detail_commit_shapes(tmp_path):
+    """The fake must not answer more generously than GitHub does.
+
+    A list-commits response carries the sha, the commit metadata and the parents;
+    only the per-commit detail endpoint carries ``files``. When this harness
+    served the detail object from both endpoints, a verifier that read
+    changed-file evidence out of a list item looked correct here and would have
+    failed against real GitHub every time — attributing nothing and leaving every
+    lost-response content update UNKNOWN forever.
+    """
+    store = ProviderStore(tmp_path / "provider")
+    store.seed(seed_state(_CONTENT))
+    client = GitHubClient(
+        GitHubCredential.for_test(), FileBackedGitHubProvider(store), make_config(),
+    )
+
+    listed = client.list_commits(
+        OWNER, REPOSITORY, sha=WORKING_BRANCH, path=CONTENT_PATH, per_page=20,
+    ).json
+    assert isinstance(listed, list) and listed, listed
+    candidate = listed[0]
+    assert "files" not in candidate, candidate
+    assert "stats" not in candidate, candidate
+    assert candidate["sha"] and candidate["commit"]["message"] is not None
+
+    detail = client.get_commit(OWNER, REPOSITORY, candidate["sha"]).json
+    assert detail["sha"] == candidate["sha"]
+    assert [item["filename"] for item in detail["files"]], detail
+
+
+def test_only_correlated_operations_may_resolve_automatically():
+    """The gate is a property of the evidence, not a list of operations.
+
+    Automatic resolution is permitted exactly when a server-owned correlation
+    ties the observed state to this operation. Anything else describes state a
+    third party could equally have produced. Adding an operation, or upgrading
+    one, must move both facts together or this fails.
+    """
+    for operation, case in CASES.items():
+        assert case.attribution in ATTRIBUTION_CLASSES, operation
+        assert case.resolves_automatically is (
+            case.attribution == ATTRIBUTION_CORRELATED
+        ), operation
+    correlated = {
+        operation for operation, case in CASES.items()
+        if case.resolves_automatically
+    }
+    assert correlated == {_CONTENT, "github.trigger_workflow"}, correlated
+
+
+def test_the_safe_descriptor_contract_agrees_across_all_four_encodings():
+    """One shape, four places that must change together.
+
+    The descriptor is produced by the verifier, validated by the automatic
+    consumer, re-validated at the operator route, and parsed again by the SDK.
+    Drift between any two of them breaks recovery on one path while leaving the
+    others working, which is the hardest kind of failure to notice.
+    """
+    expected = {"source", "reference", "observed_at", "digest", "attribution"}
+    verifier_source = (ROOT / "src/voscus/github_gateway/recovery.py").read_text(
+        encoding="utf-8",
+    )
+    for relative in (
+        "src/voscus/github_gateway/automatic_recovery.py",
+        "src/voscus/routes/recovery.py",
+        "src/voscus_sdk/models/recovery.py",
+    ):
+        text = (ROOT / relative).read_text(encoding="utf-8")
+        for field in expected:
+            assert f'"{field}"' in text, (relative, field)
+    for field in expected - {"source"}:
+        assert field in verifier_source, field
+
+
 @pytest.mark.parametrize("operation", GITHUB_CRASH_OPERATIONS)
 def test_every_operation_has_a_recovery_handler(operation: str):
     """Behavioural drift guard for the verifier's private handler table.
@@ -604,23 +689,30 @@ def test_every_operation_has_a_recovery_handler(operation: str):
 
 
 _WORKFLOW_CORRELATION = "vc_" + "0" * 64
+_CONTENT_CORRELATION = "vc_" + "1" * 64
 
 
 def _minimal_desired_state(enum: GitHubOperation) -> tuple[dict, str | None]:
     """The smallest desired state that reaches each handler's provider read.
 
-    Workflow dispatch needs its server-owned correlation before it will read
-    anything at all — that refusal is the contract, not an accident.
+    The two correlated operations need their server-owned token before they will
+    read anything at all — that refusal is the contract, not an accident. Update
+    pull request likewise refuses without the head it observed, rather than
+    falling back to comparing fields alone.
     """
-    correlation = (
-        f"workflow-correlation:{_WORKFLOW_CORRELATION}"
-        if enum is GitHubOperation.TRIGGER_WORKFLOW else None
-    )
+    correlation = {
+        GitHubOperation.TRIGGER_WORKFLOW:
+            f"workflow-correlation:{_WORKFLOW_CORRELATION}",
+        GitHubOperation.UPDATE_REPOSITORY_CONTENT:
+            f"content-correlation:{_CONTENT_CORRELATION}",
+    }.get(enum)
     return {
         GitHubOperation.CREATE_PULL_REQUEST: {
             "head": "feature", "base": "dev", "preflight_open_match_count": 0,
         },
-        GitHubOperation.UPDATE_PULL_REQUEST: {"pull_number": 1, "state": "open"},
+        GitHubOperation.UPDATE_PULL_REQUEST: {
+            "pull_number": 1, "state": "open", "expected_head_sha": "a" * 40,
+        },
         GitHubOperation.MERGE_PULL_REQUEST: {
             "pull_number": 1, "expected_head_sha": "a" * 40,
         },
@@ -629,6 +721,8 @@ def _minimal_desired_state(enum: GitHubOperation) -> tuple[dict, str | None]:
         },
         GitHubOperation.UPDATE_REPOSITORY_CONTENT: {
             "path": "docs/notes.md", "branch": "dev", "content_sha256": "b" * 64,
+            "message_sha256": "c" * 64,
+            "content_correlation_id": _CONTENT_CORRELATION,
         },
         GitHubOperation.CREATE_RELEASE: {
             "tag_name": "rel-1", "target_commitish": "main",
@@ -732,9 +826,11 @@ def scoped_unknown(tmp_path_factory) -> _ScopedUnknown:
     hands each test its own.
     """
     root = tmp_path_factory.mktemp("scoped-unknown")
-    case = CASES[_CREATE_PR]
+    # A correlated operation, so the positive case can prove the sweep resolves
+    # a scoped row rather than merely selecting it.
+    case = CASES[_CONTENT]
     server = start_in_thread(root)
-    server.store.seed(seed_state(_CREATE_PR))
+    server.store.seed(seed_state(_CONTENT))
     try:
         life = start_lifecycle(
             server.base_url, _SCOPED_PROJECT, key_prefix=_SCOPED_KEY,
@@ -846,10 +942,10 @@ def test_project_scoped_unknown_is_automatically_reconciled(scoped_unknown, tmp_
         execution = execution_row(connection, row["execution_id"])
         assert execution["status"] == "succeeded", dict(execution)
         assert execution["project_id"] == scoped_unknown.lifecycle_project
-        assert_execution_linked(connection, row, CASES[_CREATE_PR])
+        assert_execution_linked(connection, row, CASES[_CONTENT])
         assert_linkage(
-            row, CASES[_CREATE_PR], project_id=_SCOPED_PROJECT,
-            expect_correlation=False,
+            row, CASES[_CONTENT], project_id=_SCOPED_PROJECT,
+            expect_correlation=True,
         )
 
         audit = connection.execute(
@@ -868,7 +964,7 @@ def test_project_scoped_unknown_is_automatically_reconciled(scoped_unknown, tmp_
 
     # Read-only and bounded, and the mutation was never repeated.
     assert_recovery_reads_are_get_only(store, since=reads_from)
-    assert_provider_mutations(store, CASES[_CREATE_PR], 1)
+    assert_provider_mutations(store, CASES[_CONTENT], 1)
 
 
 def test_scoped_selection_returns_exactly_one_row(scoped_unknown, tmp_path):

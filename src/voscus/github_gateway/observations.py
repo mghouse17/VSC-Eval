@@ -31,10 +31,14 @@ from voscus.github_gateway.models import (
     UpdateRepositoryContent,
     WORKFLOW_CORRELATION_INPUT,
     WORKFLOW_RUN_NAME_PREFIX,
+    canonical_commit_message,
 )
 from voscus.guarded_files.sensitivity import classify
 
-__all__ = ["GitHubObservation", "observe", "content_digest", "stale_reason"]
+__all__ = [
+    "GitHubObservation", "observe", "content_digest", "message_digest",
+    "stale_reason",
+]
 
 _SENSITIVE_CONFIG_PREFIXES = (".github/workflows/", ".github/", ".voscus/")
 # ``classify`` only reads ``.protected_paths``; a minimal stand-in avoids
@@ -72,6 +76,19 @@ def content_digest(content: bytes) -> dict[str, Any]:
         "content_size": len(content),
         "content_type": "binary" if b"\x00" in content else "text",
     }
+
+
+def message_digest(message: str) -> str:
+    """Digest the CANONICAL commit message (never the raw text, never the bytes).
+
+    Canonical, not raw, because recovery re-derives this digest from the message
+    the provider stored after the correlation trailer has been stripped back off.
+    Hashing the raw form would make that comparison fail for any caller whose
+    message ended in a newline.
+    """
+    return hashlib.sha256(
+        canonical_commit_message(message).encode("utf-8")
+    ).hexdigest()
 
 
 def _input_digests(inputs: Mapping[str, str]) -> dict[str, str]:
@@ -162,6 +179,8 @@ def _observe_update_pr(
         request.owner, request.repository, request.pull_number
     ))
     pr = data if isinstance(data, dict) else {}
+    head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+    observed_head_sha = head.get("sha") if exists else None
     changing_base = request.base is not None
     closing = request.state == "closed"
     reopening = request.state == "open" and pr.get("state") == "closed"
@@ -173,6 +192,11 @@ def _observe_update_pr(
         "protected_base": config.is_protected_branch(request.base) if changing_base else False,
         "status_unknown": unknown or not exists,
     }
+    # The head goes into expected_remote, which the assessment fingerprint binds
+    # and the executor re-derives immediately before dispatch. A head that moved
+    # after observation therefore fails closed as stale — the same protection
+    # create and merge already have — even though a head SHA can never attribute
+    # a metadata change to the operation that made it.
     return GitHubObservation(
         operation=request.operation, repository=_repo(request),
         resource=f"pull/{request.pull_number}", signals=signals,
@@ -180,7 +204,8 @@ def _observe_update_pr(
             k for k in ("title", "body", "state", "base")
             if getattr(request, k) is not None
         )},
-        expected_remote={"pull_number": request.pull_number},
+        expected_remote={"pull_number": request.pull_number,
+                         "observed_head_sha": observed_head_sha},
     )
 
 

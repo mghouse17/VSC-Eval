@@ -71,7 +71,11 @@ REQUIRED_GITHUB_CRASH_CASES = frozenset(
 
 # Bumped whenever the meaning of a cell changes, so an old manifest can never be
 # read as evidence for a newer contract.
-TEST_CONTRACT_VERSION = "2026.08-github-crash-window-matrix-1"
+# -2: the cells' meaning changed. Automatic recovery now resolves only
+# operation-correlated evidence, so ten of the twenty-eight cells assert that the
+# sweep correctly REFUSED to attribute an outcome rather than that it resolved
+# one. An older manifest must not be readable as evidence for this contract.
+TEST_CONTRACT_VERSION = "2026.08-github-crash-window-matrix-2"
 
 # The contract hash must cover the harness as well as the matrix module: almost
 # all of the behaviour under test lives in the support module, so hashing only

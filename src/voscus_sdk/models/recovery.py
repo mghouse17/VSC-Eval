@@ -32,8 +32,12 @@ class RecoveryEvidenceObservation:
             raise VoscusValidationError("operation_ref must be a non-empty string")
         if outcome not in {"succeeded", "failed"}:
             raise VoscusValidationError("outcome must be succeeded or failed")
+        # ``attribution`` says how strongly the observation ties the remote state
+        # to the operation. An operator needs it to judge what they are being
+        # asked to accept, so it is part of the bounded descriptor rather than
+        # something the server keeps to itself.
         if not isinstance(evidence, Mapping) or set(evidence) != {
-            "source", "reference", "observed_at", "digest",
+            "source", "reference", "observed_at", "digest", "attribution",
         }:
             raise VoscusValidationError("evidence must be a bounded descriptor")
         if not all(isinstance(value, str) and value for value in evidence.values()):

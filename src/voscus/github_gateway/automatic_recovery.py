@@ -22,7 +22,11 @@ from voscus.db.store import append_audit_event
 from voscus.db.txn import owned_transaction
 from voscus.domain_model.enums import ExecutionStatus
 from voscus.github_gateway import idempotency as github_ledger
-from voscus.github_gateway.recovery import GitHubStateEvidence
+from voscus.github_gateway.recovery import (
+    ATTRIBUTION_CLASSES,
+    ATTRIBUTION_CORRELATED,
+    GitHubStateEvidence,
+)
 
 __all__ = [
     "AutomaticRecoveryResult",
@@ -181,6 +185,17 @@ class GitHubAutomaticRecovery:
             self._record_unresolved(row, now=now, request_id=request_id,
                                     verification="inconclusive")
             return AutomaticRecoveryResult("inconclusive")
+        # Automatic resolution requires attribution, not agreement. Anything
+        # weaker than a server-owned correlation describes state that someone
+        # else could equally have produced, so this path records what it saw and
+        # leaves the decision to a named operator.
+        if observation.attribution != ATTRIBUTION_CORRELATED:
+            self._record_unresolved(
+                row, now=now, request_id=request_id,
+                verification="insufficient_attribution",
+                attribution=observation.attribution,
+            )
+            return AutomaticRecoveryResult("inconclusive")
 
         descriptor = self._safe_descriptor(observation)
         if descriptor is None:
@@ -247,9 +262,12 @@ class GitHubAutomaticRecovery:
     @staticmethod
     def _safe_descriptor(observation: GitHubStateEvidence) -> dict[str, str] | None:
         descriptor = observation.descriptor()
-        if set(descriptor) != {"source", "reference", "observed_at", "digest"}:
+        if set(descriptor) != {
+            "source", "reference", "observed_at", "digest", "attribution",
+        }:
             return None
-        limits = {"source": 80, "reference": 500, "observed_at": 80, "digest": 64}
+        limits = {"source": 80, "reference": 500, "observed_at": 80, "digest": 64,
+                  "attribution": 32}
         for key, limit in limits.items():
             value = descriptor.get(key)
             if not isinstance(value, str) or not value or len(value) > limit:
@@ -258,21 +276,34 @@ class GitHubAutomaticRecovery:
             descriptor["digest"]
         ) is None:
             return None
+        if descriptor["attribution"] not in ATTRIBUTION_CLASSES:
+            return None
         return descriptor
 
-    def _record_unresolved(
+    def _record_unresolved(  # pylint: disable=too-many-arguments
         self, row: github_ledger.LedgerRow, *, now: datetime,
-        request_id: str, verification: str,
+        request_id: str, verification: str, attribution: str | None = None,
     ) -> None:
-        """Persist one safe attempt marker while leaving both states UNKNOWN."""
+        """Persist one safe attempt marker while leaving both states UNKNOWN.
+
+        The classification is carried, not discarded: "the provider told us
+        nothing" and "we saw the state and cannot attribute it" are different
+        operational situations, and monitoring that cannot tell them apart will
+        read a permanent, correct refusal as an outage.
+        """
+        evidence = {
+            "source": "github_api",
+            "verification": verification,
+            "verified_by": self._verifier.verifier_id,
+        }
+        if attribution is not None:
+            if attribution not in ATTRIBUTION_CLASSES:
+                raise AssertionError("unknown attribution class")
+            evidence["attribution"] = attribution
         ExecutionService(self._conn).reconcile_execution(
             row.execution_id,
             observed_outcome=ExecutionStatus.UNKNOWN,
-            evidence={
-                "source": "github_api",
-                "verification": verification,
-                "verified_by": self._verifier.verifier_id,
-            },
+            evidence=evidence,
             actor=_ACTOR_ID,
             request_id=request_id,
             now=now,

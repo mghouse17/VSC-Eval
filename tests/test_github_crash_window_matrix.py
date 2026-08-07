@@ -30,6 +30,7 @@ treats the matrix as mandatory, and
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -115,6 +116,67 @@ def _reconcile(server_db: Path, provider_root: Path):
             evidence_retry_interval_seconds=0,
         )
         return reconciler.run_once()
+    finally:
+        connection.close()
+
+
+def _assert_recovery(
+    server_db: Path, provider_root: Path, key: str, case: OperationCase,
+    store: ProviderStore, *, reads_from: int, expect_correlation: bool,
+) -> None:
+    """Resolve the UNKNOWN row, or prove the sweep correctly refused to.
+
+    Automatic resolution requires attribution, not agreement. Only a server-owned
+    correlation supplies it, so five of the seven operations must end this window
+    still UNKNOWN with their reason recorded -- and that refusal is as much a
+    guarantee as a resolution is.
+    """
+    result = _reconcile(server_db, provider_root)
+    assert result.errors == [], result.as_dict()
+    if case.resolves_automatically:
+        assert result.evidence_resolved == 1, result.as_dict()
+        _assert_automatically_resolved(
+            server_db, key, case, store, reads_from=reads_from,
+            expect_correlation=expect_correlation,
+        )
+    else:
+        assert result.evidence_scanned == 1, result.as_dict()
+        assert result.evidence_resolved == 0, result.as_dict()
+        assert result.evidence_inconclusive == 1, result.as_dict()
+        _assert_attribution_refused(
+            server_db, key, case, store, reads_from=reads_from,
+        )
+
+
+def _assert_attribution_refused(
+    db_path: Path, key: str, case: OperationCase, store: ProviderStore, *,
+    reads_from: int,
+) -> None:
+    """Both records stay UNKNOWN, and the audit says why in its own words."""
+    assert_recovery_reads_are_get_only(store, since=reads_from)
+    connection = open_db(db_path)
+    try:
+        row = ledger_row(connection, key)
+        assert row["status"] == "unknown", dict(row)
+        assert row["safe_result_json"] is None, dict(row)
+        execution = execution_row(connection, row["execution_id"])
+        assert execution["status"] == "unknown", dict(execution)
+        # The backoff stamp is what stops the sweep from re-reading the provider
+        # on every pass for something it will never resolve.
+        assert execution["last_reconciliation_attempt_at"], dict(execution)
+        attempt = connection.execute(
+            "SELECT metadata_json FROM audit_log "
+            "WHERE event_type = 'execution_reconciliation_attempted' "
+            "ORDER BY rowid DESC LIMIT 1",
+        ).fetchone()
+        assert attempt is not None, "the refused attempt must be audited"
+        recorded = json.loads(attempt["metadata_json"])["reconciliation_evidence"]
+        # Why it was refused, in the audit's own words: "we read the state and
+        # cannot attribute it" is a different situation from "the provider did
+        # not answer", and monitoring must be able to tell them apart.
+        assert recorded["verification"] == "insufficient_attribution", recorded
+        assert recorded["attribution"] == case.attribution, recorded
+        assert recorded["verified_by"] == "github-read-verifier-v1", recorded
     finally:
         connection.close()
 
@@ -295,11 +357,9 @@ def _run_ambiguous_dispatch(tmp_path: Path, case: OperationCase, key: str) -> No
     finally:
         server.shutdown()
 
-    result = _reconcile(server.db_path, server.provider_root)
-    assert result.evidence_resolved == 1, result.as_dict()
-    assert result.errors == [], result.as_dict()
-    _assert_automatically_resolved(
-        server.db_path, key, case, store, reads_from=reads_from,
+    _assert_recovery(
+        server.db_path, server.provider_root, key, case, store,
+        reads_from=reads_from,
         expect_correlation=case.correlation_after_ambiguous,
     )
     assert_provider_mutations(store, case, 1)
@@ -307,7 +367,9 @@ def _run_ambiguous_dispatch(tmp_path: Path, case: OperationCase, key: str) -> No
     connection = open_db(server.db_path)
     try:
         assert_no_sensitive_material(connection, key)
-        assert_key_recorded_only_as_digest(connection, key)
+        assert_key_recorded_only_as_digest(
+            connection, key, resolved=case.resolves_automatically,
+        )
     finally:
         connection.close()
 
@@ -349,19 +411,18 @@ def _run_terminal_ledger_failure(tmp_path: Path, case: OperationCase, key: str) 
     # The injected database fault must be gone before recovery runs, or a
     # "still UNKNOWN" result would prove nothing about the evidence path.
     assert not terminal_ledger_trigger_installed(server.db_path)
-    result = _reconcile(server.db_path, server.provider_root)
-    assert result.evidence_resolved == 1, result.as_dict()
-    assert result.errors == [], result.as_dict()
-    _assert_automatically_resolved(
-        server.db_path, key, case, store, reads_from=reads_from,
-        expect_correlation=True,
+    _assert_recovery(
+        server.db_path, server.provider_root, key, case, store,
+        reads_from=reads_from, expect_correlation=True,
     )
     assert_provider_mutations(store, case, 1)
     case.assert_effect(store.load())
     connection = open_db(server.db_path)
     try:
         assert_no_sensitive_material(connection, key)
-        assert_key_recorded_only_as_digest(connection, key)
+        assert_key_recorded_only_as_digest(
+            connection, key, resolved=case.resolves_automatically,
+        )
     finally:
         connection.close()
 

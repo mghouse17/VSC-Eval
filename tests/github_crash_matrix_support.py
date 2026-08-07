@@ -78,7 +78,12 @@ WORKFLOW_ID = "ci.yml"
 
 FEATURE_SHA = "f" * 40
 MAIN_SHA = "a" * 40
+WORKING_SHA = "d" * 40
 STALE_SHA = "5" * 40
+
+# The content cell overwrites a seeded file rather than creating one, so the
+# expected-blob precondition is a real check with something to check against.
+SEED_CONTENT = b"seed notes for the crash matrix\n"
 
 # The one credential-shaped literal the containment sweep hunts for. It matches
 # GitHubCredential.for_test so the sweep is checking the token the gateway
@@ -148,6 +153,69 @@ def _blob(content: bytes) -> dict[str, Any]:
     }
 
 
+SEED_CONTENT_SHA = _blob(SEED_CONTENT)["sha"]
+
+
+# ---------------------------------------------------------------------------
+# Commits
+# ---------------------------------------------------------------------------
+#
+# The provider models real commits because attribution needs them. A content
+# update is only attributable to this operation if recovery can find the exact
+# commit it produced, read that commit's message trailer, and check the state
+# its parent was in. A provider that stored blobs in a flat ref::path map and
+# discarded the commit SHA it invented could not express any of that, so a
+# verifier tested against it would be tested against nothing.
+#
+# Shape follows the GitHub API: a commit carries `commit.message`, `parents`
+# and `files`. The path->blob snapshot each commit produced is kept in a
+# separate `trees` map rather than inside the commit object, so nothing that is
+# not part of GitHub's response shape is ever returned to the client.
+
+
+def _commit_sha(parent: str | None, path: str, message: str, content: bytes) -> str:
+    """A deterministic 40-hex commit id, so tests can predict nothing by luck."""
+    material = f"{parent or ''}|{path}|{message}|{hashlib.sha256(content).hexdigest()}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:40]
+
+
+def _commit_json(
+    sha: str, *, message: str, parents: list[str], files: list[str],
+) -> dict[str, Any]:
+    """The DETAIL shape, as ``GET /commits/{sha}`` returns it."""
+    return {
+        "sha": sha,
+        "commit": {"message": message},
+        "parents": [{"sha": parent} for parent in parents],
+        "files": [{"filename": name} for name in files],
+        "url": f"{API_BASE}/repos/{REPOSITORY_FULL}/commits/{sha}",
+        "html_url": f"https://github.test/{REPOSITORY_FULL}/commit/{sha}",
+    }
+
+
+def _abbreviated_commit(commit: dict[str, Any]) -> dict[str, Any]:
+    """The LIST shape, as ``GET /commits`` returns it — deliberately poorer.
+
+    GitHub's list-commits response carries the sha, the commit metadata, the
+    parents and some URLs. It does **not** carry ``files``; only the per-commit
+    detail endpoint does. Serving the detail object from the list endpoint would
+    let a verifier read changed-file evidence that production would never
+    receive, turning a real defect into a green test — which is exactly what
+    happened before this projection existed.
+    """
+    return {
+        key: value for key, value in commit.items() if key != "files"
+    }
+
+
+def _resolve_ref(ref: str, state: dict[str, Any]) -> str | None:
+    """A ref is a branch name or a commit SHA; both resolve to a commit."""
+    tip = state["branches"].get(ref)
+    if tip is not None:
+        return tip
+    return ref if ref in state["commits"] else None
+
+
 class ProviderStore:
     """File-backed provider state and call log, durable across process death."""
 
@@ -205,17 +273,27 @@ def seed_state(operation: str) -> dict[str, Any]:
     never satisfy another's evidence query — the create-pull-request listing in
     particular must be provably empty before dispatch.
     """
+    working_tree = {
+        f".github/workflows/{WORKFLOW_ID}": _blob(CORRELATED_WORKFLOW),
+        CONTENT_PATH: _blob(SEED_CONTENT),
+    }
     state: dict[str, Any] = {
         "default_branch": PROTECTED_BRANCH,
         "branches": {PROTECTED_BRANCH: MAIN_SHA, FEATURE_BRANCH: FEATURE_SHA,
-                     WORKING_BRANCH: "d" * 40},
+                     WORKING_BRANCH: WORKING_SHA},
         "pulls": {},
         "next_pull": 101,
-        "contents": {
-            f"{WORKING_BRANCH}::.github/workflows/{WORKFLOW_ID}": _blob(
-                CORRELATED_WORKFLOW
-            ),
+        # Every branch tip is a real commit, so a ref can be resolved uniformly
+        # whether it names a branch or a commit.
+        "commits": {
+            sha: _commit_json(
+                sha, message="seed", parents=[], files=sorted(tree),
+            )
+            for sha, tree in (
+                (MAIN_SHA, {}), (FEATURE_SHA, {}), (WORKING_SHA, working_tree),
+            )
         },
+        "trees": {MAIN_SHA: {}, FEATURE_SHA: {}, WORKING_SHA: working_tree},
         "releases": {},
         "next_release": 9001,
         "workflow_runs": [],
@@ -331,8 +409,16 @@ class FileBackedGitHubProvider:
             return (200, {"commit": {"sha": sha}}) if sha else (404, {"message": "Not Found"})
         if rest.startswith("contents/"):
             ref = (query.get("ref") or [state["default_branch"]])[0]
-            blob = state["contents"].get(f"{ref}::{rest.split('/', 1)[1]}")
+            commit = _resolve_ref(ref, state)
+            if commit is None:
+                return 404, {"message": "Not Found"}
+            blob = state["trees"].get(commit, {}).get(rest.split("/", 1)[1])
             return (200, blob) if blob is not None else (404, {"message": "Not Found"})
+        if rest == "commits":
+            return 200, self._list_commits(query, state)
+        if rest.startswith("commits/"):
+            commit = state["commits"].get(rest.split("/", 1)[1])
+            return (200, commit) if commit is not None else (404, {"message": "Not Found"})
         if rest.startswith("releases/tags/"):
             release = state["releases"].get(rest.split("/", 2)[2])
             return (200, release) if release is not None else (404, {"message": "Not Found"})
@@ -361,6 +447,37 @@ class FileBackedGitHubProvider:
             and (not head or pull["head"]["label"] == head)
             and (not base or pull["base"]["ref"] == base)
         ]
+
+    @staticmethod
+    def _list_commits(
+        query: dict[str, list[str]], state: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """First-parent history from a ref, newest first, filtered by path.
+
+        The path filter is applied by the provider exactly as GitHub applies it —
+        a caller that asked for one path must never be handed a commit that
+        touched another. The filter reads the stored commit's ``files``, which is
+        internal state; what leaves this method is the abbreviated shape, so a
+        candidate can be *located* here but never *proven* here.
+        """
+        ref = (query.get("sha") or [state["default_branch"]])[0]
+        path = (query.get("path") or [""])[0]
+        try:
+            per_page = int((query.get("per_page") or ["30"])[0])
+        except ValueError:
+            per_page = 30
+        commits: list[dict[str, Any]] = []
+        current = _resolve_ref(ref, state)
+        while current is not None and len(commits) < per_page:
+            commit = state["commits"].get(current)
+            if commit is None:
+                break
+            touched = [item["filename"] for item in commit.get("files", [])]
+            if not path or path in touched:
+                commits.append(_abbreviated_commit(commit))
+            parents = commit.get("parents") or []
+            current = parents[0]["sha"] if parents else None
+        return commits
 
     @staticmethod
     def _list_runs(
@@ -442,12 +559,37 @@ class FileBackedGitHubProvider:
     def _put_content(
         path: str, body: dict[str, Any], state: dict[str, Any],
     ) -> tuple[int, Any]:
+        """Create a real commit, honouring the optimistic-concurrency `sha`.
+
+        The precondition is modelled because the recovery verifier checks it: a
+        provider that accepted any `sha` would let a test claim the parent state
+        was verified when nothing verified it.
+        """
         raw = base64.b64decode(str(body.get("content", "")), validate=True)
         branch = str(body.get("branch", state["default_branch"]))
+        message = str(body.get("message", ""))
+        tip = state["branches"].get(branch)
+        if tip is None:
+            return 404, {"message": "Not Found"}
+        parent_tree = dict(state["trees"].get(tip, {}))
+        existing = parent_tree.get(path)
+        supplied = body.get("sha")
+        if existing is None and supplied is not None:
+            return 422, {"message": "sha given for a path that does not exist"}
+        if existing is not None and supplied is None:
+            return 422, {"message": "path already exists"}
+        if existing is not None and supplied != existing["sha"]:
+            return 409, {"message": "sha does not match the current blob"}
+
         blob = _blob(raw)
-        state["contents"][f"{branch}::{path}"] = blob
+        sha = _commit_sha(tip, path, message, raw)
+        state["commits"][sha] = _commit_json(
+            sha, message=message, parents=[tip], files=[path],
+        )
+        state["trees"][sha] = {**parent_tree, path: blob}
+        state["branches"][branch] = sha
         return 200, {
-            "commit": {"sha": hashlib.sha256(raw).hexdigest()[:40]},
+            "commit": {"sha": sha},
             "content": {"sha": blob["sha"], "path": path},
         }
 
@@ -984,6 +1126,13 @@ class OperationCase:
     reference_suffix: Callable[[dict[str, Any]], str]
     assert_effect: Callable[[dict[str, Any]], None]
     correlation_after_ambiguous: bool
+    # How strongly this operation's recovery evidence ties the observed state to
+    # the operation, and therefore whether the scheduled sweep may resolve it.
+    # Only a server-owned correlation can: everything else describes state that
+    # someone else could equally have produced, so it is recorded for a named
+    # operator while the row stays UNKNOWN.
+    attribution: str
+    resolves_automatically: bool
 
 
 def _pull_number(state: dict[str, Any], *, exclude: set[str] = frozenset()) -> int:
@@ -1029,9 +1178,16 @@ def _effect_delete_branch(state: dict[str, Any]) -> None:
 
 
 def _effect_update_content(state: dict[str, Any]) -> None:
-    blob = state["contents"][f"{WORKING_BRANCH}::{CONTENT_PATH}"]
+    tip = state["branches"][WORKING_BRANCH]
+    blob = state["trees"][tip][CONTENT_PATH]
     decoded = base64.b64decode(blob["content"], validate=True)
     assert hashlib.sha256(decoded).hexdigest() == CONTENT_SHA256, blob
+    # One commit, on top of the seeded state, touching exactly this path.
+    commit = state["commits"][tip]
+    assert [item["filename"] for item in commit["files"]] == [CONTENT_PATH], commit
+    parents = [item["sha"] for item in commit["parents"]]
+    assert parents == [WORKING_SHA], commit
+    assert state["trees"][WORKING_SHA][CONTENT_PATH]["sha"] == SEED_CONTENT_SHA
 
 
 def _effect_create_release(state: dict[str, Any]) -> None:
@@ -1068,6 +1224,11 @@ CASES: dict[str, OperationCase] = {
         reference_suffix=lambda state: f"pull/{_pull_number(state)}",
         assert_effect=_effect_create_pull,
         correlation_after_ambiguous=False,
+        # A verified-empty preflight then exactly one match is a
+        # transition across this operation's window -- not proof of who
+        # opened the pull request.
+        attribution="preflight_transition",
+        resolves_automatically=False,
     ),
     "github.update_pull_request": OperationCase(
         operation="github.update_pull_request",
@@ -1080,6 +1241,11 @@ CASES: dict[str, OperationCase] = {
         reference_suffix=lambda _state: "pull/101",
         assert_effect=_effect_update_pull,
         correlation_after_ambiguous=False,
+        # PATCH /pulls/{n} has no carrier for a server-owned token except
+        # the caller's own title and body, so the requested fields on the
+        # observed head are the only evidence that exists.
+        attribution="final_state_only",
+        resolves_automatically=False,
     ),
     "github.merge_pull_request": OperationCase(
         operation="github.merge_pull_request",
@@ -1092,6 +1258,8 @@ CASES: dict[str, OperationCase] = {
         reference_suffix=lambda _state: "pull/102",
         assert_effect=_effect_merge_pull,
         correlation_after_ambiguous=False,
+        attribution="preflight_transition",
+        resolves_automatically=False,
     ),
     "github.delete_branch": OperationCase(
         operation="github.delete_branch",
@@ -1104,6 +1272,8 @@ CASES: dict[str, OperationCase] = {
         reference_suffix=lambda _state: f"branch/{DELETE_TARGET}",
         assert_effect=_effect_delete_branch,
         correlation_after_ambiguous=False,
+        attribution="preflight_transition",
+        resolves_automatically=False,
     ),
     "github.update_repository_content": OperationCase(
         operation="github.update_repository_content",
@@ -1111,12 +1281,20 @@ CASES: dict[str, OperationCase] = {
         build=lambda: UpdateRepositoryContent(
             owner=OWNER, repository=REPOSITORY, path=CONTENT_PATH,
             branch=WORKING_BRANCH, message="crash matrix content update",
-            content=CONTENT_BYTES,
+            content=CONTENT_BYTES, expected_sha=SEED_CONTENT_SHA,
         ),
         mutation=("PUT", f"/contents/{CONTENT_PATH}"),
-        reference_suffix=lambda _state: f"contents/{CONTENT_PATH}@{WORKING_BRANCH}",
+        # The reference names the verified COMMIT, not the branch: the safe
+        # descriptor has no other field that can carry it into the audit.
+        reference_suffix=lambda state: (
+            f"contents/{CONTENT_PATH}@{state['branches'][WORKING_BRANCH]}"
+        ),
         assert_effect=_effect_update_content,
-        correlation_after_ambiguous=False,
+        correlation_after_ambiguous=True,
+        # The correlation is minted before dispatch, so it survives a
+        # lost response -- which is what makes this one attributable.
+        attribution="operation_correlated",
+        resolves_automatically=True,
     ),
     "github.create_release": OperationCase(
         operation="github.create_release",
@@ -1129,6 +1307,11 @@ CASES: dict[str, OperationCase] = {
         reference_suffix=lambda _state: f"release/{RELEASE_TAG}",
         assert_effect=_effect_create_release,
         correlation_after_ambiguous=False,
+        # The preflight refuses only a KNOWN duplicate tag, so absence was
+        # never proven and an identical pre-existing release is
+        # indistinguishable from this one.
+        attribution="final_state_only",
+        resolves_automatically=False,
     ),
     "github.trigger_workflow": OperationCase(
         operation="github.trigger_workflow",
@@ -1143,6 +1326,8 @@ CASES: dict[str, OperationCase] = {
         # Workflow dispatch is the one operation whose correlation is server
         # minted BEFORE dispatch, so it survives a lost response.
         correlation_after_ambiguous=True,
+        attribution="operation_correlated",
+        resolves_automatically=True,
     ),
 }
 
@@ -1271,22 +1456,24 @@ def assert_no_sensitive_material(
 
 
 def assert_key_recorded_only_as_digest(
-    connection: sqlite3.Connection, operation_key: str,
+    connection: sqlite3.Connection, operation_key: str, *, resolved: bool,
 ) -> None:
-    """Where recovery does record the operation key, it records only its digest.
+    """The raw operation key never appears; where recorded, only as a digest.
 
-    Only the reconciliation and operator-recovery paths write the key into audit
-    metadata at all, and both write ``operation_key_sha256``. Asserting this
-    unconditionally would fail in the windows where no recovery ran, which would
-    be a false signal rather than a stronger one.
+    The two halves are deliberately not one assertion. The raw key must be absent
+    from every audit row unconditionally. The DIGEST is written only by a path
+    that actually resolves an operation, so requiring it when the sweep correctly
+    refused to attribute one would assert the opposite of the behaviour under
+    test.
     """
     metadata = "\n".join(
         str(value[0]) for value in connection.execute(
             "SELECT metadata_json FROM audit_log").fetchall()
         if value[0] is not None
     )
-    assert hashlib.sha256(operation_key.encode()).hexdigest() in metadata
     assert operation_key not in metadata
+    if resolved:
+        assert hashlib.sha256(operation_key.encode()).hexdigest() in metadata
 
 
 def evidence(row: Mapping[str, Any]) -> dict[str, Any]:

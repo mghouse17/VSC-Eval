@@ -35,6 +35,9 @@ from voscus.github_gateway.models import (
     UpdatePullRequest,
     UpdateRepositoryContent,
     WORKFLOW_CORRELATION_INPUT,
+    apply_correlation_trailer,
+    canonical_commit_message,
+    is_correlation_token,
 )
 from voscus.github_gateway.observations import stale_reason
 from voscus.github_gateway.preflight import GitHubAssessment
@@ -68,7 +71,7 @@ class GitHubExecutor:
         *,
         actor_id: str,
         client: GitHubClient,
-        workflow_correlation_id: str | None = None,
+        correlation_id: str | None = None,
     ) -> ForwardResult:
         """Claim, revalidate, forward, normalize — consuming the capability always."""
         self._registry.claim(capability)
@@ -80,10 +83,7 @@ class GitHubExecutor:
             self._registry.consume(capability)  # invalidated (R3)
             raise
         try:
-            response = _forward(
-                request, client,
-                workflow_correlation_id=workflow_correlation_id,
-            )
+            response = _forward(request, client, correlation_id=correlation_id)
             responses.raise_for_status(response)
         except Exception:
             self._registry.consume(capability)  # failed (R3)
@@ -129,9 +129,23 @@ class GitHubExecutor:
         return fresh
 
 
+def _require_correlation(correlation_id: object) -> str:
+    """A dispatch that cannot carry its server-owned token must not happen.
+
+    Refusing here rather than proceeding without the token is what keeps the
+    correlated operations correlated: a mutation dispatched without one would
+    be indistinguishable from anyone else's afterwards.
+    """
+    if not is_correlation_token(correlation_id):
+        raise AuthorizationMismatchError(
+            detail="server-owned operation correlation is missing"
+        )
+    return str(correlation_id)
+
+
 def _forward(  # pylint: disable=too-many-branches,too-many-return-statements
     request: GitHubRequest, client: GitHubClient, *,
-    workflow_correlation_id: str | None = None,
+    correlation_id: str | None = None,
 ) -> GitHubApiResponse:
     if isinstance(request, CreatePullRequest):
         body = {"title": request.title, "head": request.head, "base": request.base,
@@ -156,24 +170,23 @@ def _forward(  # pylint: disable=too-many-branches,too-many-return-statements
     if isinstance(request, DeleteBranch):
         return client.delete_ref(request.owner, request.repository, f"heads/{request.branch}")
     if isinstance(request, UpdateRepositoryContent):
-        body = {"message": request.message, "branch": request.branch,
+        # The governed transformation: the caller's canonical message is kept
+        # as an exact prefix and the server-owned correlation is appended as a
+        # trailer, so a commit produced here can be recognised later from a
+        # read alone.
+        message = apply_correlation_trailer(
+            canonical_commit_message(request.message),
+            _require_correlation(correlation_id),
+        )
+        body = {"message": message, "branch": request.branch,
                 "content": GitHubClient.encode_content(request.content)}
         if request.expected_sha is not None:
             body["sha"] = request.expected_sha
         return client.put_content(request.owner, request.repository, request.path, body)
     if isinstance(request, TriggerWorkflow):
-        if (
-            not isinstance(workflow_correlation_id, str)
-            or not workflow_correlation_id.isascii()
-            or not workflow_correlation_id.isprintable()
-            or not 1 <= len(workflow_correlation_id) <= 128
-        ):
-            raise AuthorizationMismatchError(
-                detail="server-owned workflow correlation is missing"
-            )
         inputs = {
             **dict(request.inputs),
-            WORKFLOW_CORRELATION_INPUT: workflow_correlation_id,
+            WORKFLOW_CORRELATION_INPUT: _require_correlation(correlation_id),
         }
         body = {"ref": request.ref, "inputs": inputs}
         return client.dispatch_workflow(request.owner, request.repository,

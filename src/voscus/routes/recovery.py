@@ -37,6 +37,7 @@ from voscus.db.store import append_audit_event
 from voscus.db.txn import owned_transaction
 from voscus.domain_model.enums import ExecutionStatus
 from voscus.github_gateway import idempotency as github_ledger
+from voscus.github_gateway.recovery import ATTRIBUTION_CLASSES
 from voscus.routes.support import (
     authorize_admin,
     check_agent_api_key,
@@ -369,11 +370,20 @@ def _list_audit(  # pylint: disable=too-many-arguments
 
 
 def _parse_evidence(data: Any) -> dict[str, str] | None:
+    """The five-key safe descriptor, validated identically on every path.
+
+    This shape is encoded in three places — ``GitHubStateEvidence.descriptor``,
+    ``GitHubAutomaticRecovery._safe_descriptor`` and here — and they must change
+    together. ``attribution`` says how strongly the observation ties the state to
+    the operation; the verifier compares it again on reattestation, so a
+    relabelled descriptor cannot resolve anything.
+    """
     if not isinstance(data, dict) or set(data) != {
-        "source", "reference", "observed_at", "digest",
+        "source", "reference", "observed_at", "digest", "attribution",
     }:
         return None
-    limits = {"source": 80, "reference": 500, "observed_at": 80, "digest": 64}
+    limits = {"source": 80, "reference": 500, "observed_at": 80, "digest": 64,
+              "attribution": 32}
     result: dict[str, str] = {}
     for key, limit in limits.items():
         value = data.get(key)
@@ -381,6 +391,8 @@ def _parse_evidence(data: Any) -> dict[str, str] | None:
             return None
         result[key] = value.strip()
     if _HEX_64.fullmatch(result["digest"]) is None:
+        return None
+    if result["attribution"] not in ATTRIBUTION_CLASSES:
         return None
     return result
 

@@ -79,8 +79,9 @@ def _reload(conn, key="k1"):
     )
 
 
-def _seed_github_unknown(
+def _seed_github_unknown(  # pylint: disable=too-many-arguments
     conn, *, key="github-unknown", operation="delete_branch", desired_state=None,
+    correlation_id=None,
 ):
     """Create one fully linked UNKNOWN execution + GitHub ledger row."""
     db = DatabaseService(conn)
@@ -105,6 +106,9 @@ def _seed_github_unknown(
         operation=operation, repository="octocat/hello-world",
         lease_owner="dead-gateway", lease_seconds=-1,
     )
+    fields = {}
+    if correlation_id is not None:
+        fields["external_correlation_id"] = correlation_id
     github_ledger.update(
         conn, identity, expected_fencing_token=claimed.row.fencing_token,
         status="unknown", action_id=action_id, decision_id=decision_id,
@@ -113,10 +117,41 @@ def _seed_github_unknown(
             desired_state or {"branch": "feature", "expected_sha": "abc"},
             sort_keys=True, separators=(",", ":"),
         ),
+        **fields,
     )
     row = github_ledger.load(conn, identity)
     assert row is not None
     return row
+
+
+# Automatic resolution now requires attribution, and only a server-owned
+# correlation supplies it. Workflow dispatch is the cheapest correlated operation
+# to seed, so it stands in for "an operation the sweep may actually resolve".
+WORKFLOW_CORRELATION = "vc_" + "7c" * 32
+
+
+def _seed_correlated_unknown(conn, *, key="github-unknown"):
+    """A linked UNKNOWN row the sweep is permitted to resolve."""
+    return _seed_github_unknown(
+        conn, key=key, operation="trigger_workflow",
+        desired_state={
+            "workflow_id": "ci.yml", "ref": "main", "input_names": [],
+            "workflow_correlation_id": WORKFLOW_CORRELATION,
+        },
+        correlation_id=f"workflow-correlation:{WORKFLOW_CORRELATION}",
+    )
+
+
+def _correlated_run_transport(correlation=WORKFLOW_CORRELATION):
+    """One dispatch run carrying the token the server minted for this operation."""
+    return FakeTransport().route(
+        "GET", "/actions/workflows/ci.yml/runs", 200,
+        {"workflow_runs": [{
+            "id": 5001, "event": "workflow_dispatch", "head_branch": "main",
+            "path": ".github/workflows/ci.yml",
+            "display_title": f"voscus:{correlation}", "workflow_id": 42,
+        }]},
+    )
 
 
 def _github_verifier(transport):
@@ -318,8 +353,8 @@ def test_unknown_rows_are_not_swept_again(conn):
 
 
 def test_github_unknown_is_automatically_resolved_by_read_only_evidence(conn):
-    row = _seed_github_unknown(conn)
-    transport = FakeTransport()  # default branch GET is 404: deletion succeeded
+    row = _seed_correlated_unknown(conn)
+    transport = _correlated_run_transport()
     result = Reconciler(
         conn, clock=_Clock(NOW), evidence_verifier=_github_verifier(transport),
     ).run_once()
@@ -340,7 +375,15 @@ def test_github_unknown_is_automatically_resolved_by_read_only_evidence(conn):
     assert json.loads(audit[2])["reconciliation_mode"] == "automatic"
 
 
-def test_github_unknown_can_be_automatically_resolved_as_failed(conn):
+def test_a_branch_still_at_its_pre_dispatch_sha_is_not_resolved_as_failed(conn):
+    """A deletion that appears not to have happened is still not proven.
+
+    The branch sitting at exactly the SHA we observed before dispatch is only
+    the current net state: the DELETE could have succeeded and a third party
+    recreated the branch there. Under the same adversarial model applied
+    everywhere else, "nothing happened" is an observation, not a conclusion, so
+    the sweep records it and leaves the row for a named operator.
+    """
     row = _seed_github_unknown(conn)
     transport = FakeTransport().route(
         "GET", "/branches/feature", 200, {"commit": {"sha": "abc"}},
@@ -349,14 +392,34 @@ def test_github_unknown_can_be_automatically_resolved_as_failed(conn):
         conn, clock=_Clock(NOW), evidence_verifier=_github_verifier(transport),
     ).run_once()
 
-    assert result.evidence_resolved == 1
-    assert github_ledger.load(conn, row.identity).status == "failed"
-    execution = conn.execute(
-        "SELECT status, failure_code FROM executions WHERE execution_id = ?",
-        (row.execution_id,),
-    ).fetchone()
-    assert tuple(execution) == ("failed", "provider_evidence_resolution")
+    assert result.evidence_scanned == 1
+    assert result.evidence_resolved == 0
+    assert result.evidence_inconclusive == 1
+    assert github_ledger.load(conn, row.identity).status == "unknown"
+    assert conn.execute(
+        "SELECT status FROM executions WHERE execution_id = ?", (row.execution_id,)
+    ).fetchone()[0] == "unknown"
     assert {method for method, _ in transport.calls} == {"GET"}
+    attempt = conn.execute(
+        "SELECT metadata_json FROM audit_log "
+        "WHERE event_type = 'execution_reconciliation_attempted' "
+        "ORDER BY rowid DESC LIMIT 1"
+    ).fetchone()
+    recorded = json.loads(attempt[0])["reconciliation_evidence"]
+    assert recorded["verification"] == "insufficient_attribution", recorded
+    assert recorded["attribution"] == "effect_absent", recorded
+
+
+def test_an_uncorrelated_run_never_resolves_a_dispatch(conn):
+    """The confounder for the correlated class: same workflow, other token."""
+    row = _seed_correlated_unknown(conn)
+    transport = _correlated_run_transport(correlation="vc_" + "1d" * 32)
+    result = Reconciler(
+        conn, clock=_Clock(NOW), evidence_verifier=_github_verifier(transport),
+    ).run_once()
+
+    assert result.evidence_resolved == 0
+    assert github_ledger.load(conn, row.identity).status == "unknown"
 
 
 def test_inconclusive_evidence_stays_unknown_and_observes_retry_backoff(conn):
@@ -454,7 +517,7 @@ def test_malformed_trusted_observation_is_not_persisted_or_resolved(conn):
 def test_automatic_resolution_is_atomic_when_gateway_finalization_conflicts(
     conn, monkeypatch,
 ):
-    row = _seed_github_unknown(conn)
+    row = _seed_correlated_unknown(conn)
     original_update = github_ledger.update
 
     def fail_terminal(connection, identity, *, expected_fencing_token, **fields):
@@ -468,7 +531,7 @@ def test_automatic_resolution_is_atomic_when_gateway_finalization_conflicts(
     monkeypatch.setattr(github_ledger, "update", fail_terminal)
     result = Reconciler(
         conn, clock=_Clock(NOW),
-        evidence_verifier=_github_verifier(FakeTransport()),
+        evidence_verifier=_github_verifier(_correlated_run_transport()),
     ).run_once()
 
     assert result.conflicts == 1

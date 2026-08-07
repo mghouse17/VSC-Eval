@@ -439,6 +439,7 @@ def _resolve_payload():
             "reference": "request/verified",
             "observed_at": datetime.now(timezone.utc).isoformat(),
             "digest": hashlib.sha256(b"scoped-state").hexdigest(),
+            "attribution": "final_state_only",
         },
     }
 
@@ -741,6 +742,7 @@ def test_resolve_linked_github_unknown_updates_execution_and_gateway_atomically(
                 "source": "github-read-api", "reference": "request/123",
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "digest": hashlib.sha256(b"github-state").hexdigest(),
+                "attribution": "final_state_only",
             },
         },
         headers=_headers(),
@@ -788,6 +790,7 @@ def test_github_resolution_rolls_back_execution_if_gateway_finalization_fails(
                 "source": "github-read-api", "reference": "request/rollback",
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "digest": hashlib.sha256(b"github-state").hexdigest(),
+                "attribution": "final_state_only",
             },
         },
         headers=_headers(),
@@ -990,6 +993,7 @@ def test_resolve_updates_execution_and_ledger_atomically_with_bounded_evidence()
         "reference": "provider/request/123",
         "observed_at": datetime.now(timezone.utc).isoformat(),
         "digest": hashlib.sha256(b"provider-result").hexdigest(),
+        "attribution": "final_state_only",
     }
     response = app.test_client().post(
         f"/recovery/operations/{recovery_reference(row)}/resolve",
@@ -1042,6 +1046,7 @@ def test_resolve_fails_closed_without_trusted_evidence_verifier():
                 "source": "provider-read-api", "reference": "request/123",
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "digest": hashlib.sha256(b"provider-result").hexdigest(),
+                "attribution": "final_state_only",
             },
         }, headers=_headers(),
     )
@@ -1065,6 +1070,7 @@ def test_resolve_rejects_unverified_evidence_without_changing_state():
                 "source": "provider-read-api", "reference": "request/123",
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "digest": hashlib.sha256(b"provider-result").hexdigest(),
+                "attribution": "final_state_only",
             },
         }, headers=_headers(),
     )
@@ -1093,6 +1099,7 @@ def test_trusted_verifier_receives_only_bounded_safe_context():
                 "source": "provider-read-api", "reference": "request/123",
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "digest": hashlib.sha256(b"provider-result").hexdigest(),
+                "attribution": "final_state_only",
             },
         }, headers=_headers(),
     )
@@ -1122,6 +1129,7 @@ def test_resolve_rolls_back_execution_if_ledger_finalization_fails(monkeypatch):
                 "reference": "provider/request/123",
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "digest": hashlib.sha256(b"provider-result").hexdigest(),
+                "attribution": "final_state_only",
             },
         },
         headers=_headers(),

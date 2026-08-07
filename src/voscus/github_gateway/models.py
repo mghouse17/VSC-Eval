@@ -12,6 +12,7 @@ non-forwarded (BLOCK) outcomes (R3).
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Mapping
@@ -21,6 +22,13 @@ from voscus.domain_model.enums import ExecutionStatus
 __all__ = [
     "WORKFLOW_CORRELATION_INPUT",
     "WORKFLOW_RUN_NAME_PREFIX",
+    "CONTENT_CORRELATION_TRAILER",
+    "MAX_COMMIT_MESSAGE_BYTES",
+    "CorrelationTrailerError",
+    "canonical_commit_message",
+    "apply_correlation_trailer",
+    "strip_correlation_trailer",
+    "is_correlation_token",
     "GitHubOperation",
     "CreatePullRequest",
     "UpdatePullRequest",
@@ -35,6 +43,134 @@ __all__ = [
 
 WORKFLOW_CORRELATION_INPUT = "voscus_correlation_id"
 WORKFLOW_RUN_NAME_PREFIX = "voscus:"
+
+# ---------------------------------------------------------------------------
+# The content-update correlation trailer
+# ---------------------------------------------------------------------------
+#
+# A content update is only attributable to the operation that caused it if the
+# commit itself carries a server-owned, unguessable token minted before dispatch.
+# GitHub offers no other carrier that survives a lost response, so the token is
+# appended to the commit message as a standard Git trailer.
+#
+# This is a GOVERNED TRANSFORMATION, not a no-op: the caller's message is
+# preserved as an exact prefix, but the message GitHub stores is not byte-for-byte
+# what the caller sent. Insertion and verification share the functions below so
+# the two can never drift.
+#
+# Invertibility is the subtle part. "Preserve the caller's message as an exact
+# prefix" and "exactly one blank line before the trailer" cannot both hold when
+# the caller's message ends in newlines: stripping "\n\n<trailer>" during
+# verification could remove bytes that were the caller's, silently invalidating
+# the persisted message digest. The message is therefore canonicalized ONCE, up
+# front, and that canonical form — never the raw one — is what feeds the
+# fingerprints, the persisted digest, the dispatched message, and recovery's
+# prefix check.
+
+CONTENT_CORRELATION_TRAILER = "Voscus-Operation-Id"
+MAX_COMMIT_MESSAGE_BYTES = 8192
+
+_CORRELATION_TOKEN = re.compile(r"^vc_[0-9a-f]{64}$")
+# Matches the reserved key at the start of any line, in any casing, so a caller
+# cannot smuggle in a line that would later read as a second trailer.
+_RESERVED_TRAILER = re.compile(
+    rf"^[ \t]*{re.escape(CONTENT_CORRELATION_TRAILER)}[ \t]*:",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+class CorrelationTrailerError(ValueError):
+    """The commit message or correlation violates the trailer contract."""
+
+
+def is_correlation_token(value: object) -> bool:
+    """A server-minted correlation: ``vc_`` plus exactly 64 lowercase hex."""
+    return isinstance(value, str) and _CORRELATION_TOKEN.fullmatch(value) is not None
+
+
+def _strip_trailing_blank_lines(text: str) -> str:
+    """Drop trailing lines whose entire content is whitespace — and nothing else.
+
+    Deliberately not ``rstrip()``. Stripping characters would also eat spaces and
+    tabs from the final *nonblank* line, which are part of the caller's message:
+    ``"fix"`` and ``"fix "`` would collapse to one identity, so reusing an
+    idempotency key across them would replay instead of conflicting, and a
+    recovered message digest could not tell them apart. Whole blank lines carry
+    no such meaning, so those are removed.
+
+    Shared by canonicalization and by the inverse check, so the two cannot drift.
+    """
+    lines = text.split("\n")
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
+
+
+def canonical_commit_message(message: object) -> str:
+    """The one representation every consumer of the message must use.
+
+    Normalizes line endings and removes trailing whitespace-only lines, so the
+    canonical form never ends in a newline and appending the trailer is exactly
+    reversible. Every character of the final retained line survives, trailing
+    spaces and tabs included. Two callers differing only in line endings share
+    one identity, which is the correct reading of their intent; two differing in
+    the last line's trailing whitespace do not.
+    """
+    if not isinstance(message, str):
+        raise CorrelationTrailerError("commit message must be a string")
+    normalized = _strip_trailing_blank_lines(
+        message.replace("\r\n", "\n").replace("\r", "\n")
+    )
+    if not normalized:
+        raise CorrelationTrailerError("commit message is empty")
+    if _RESERVED_TRAILER.search(normalized):
+        raise CorrelationTrailerError(
+            f"commit message must not contain the reserved "
+            f"{CONTENT_CORRELATION_TRAILER} trailer"
+        )
+    return normalized
+
+
+def apply_correlation_trailer(canonical: str, correlation: str) -> str:
+    """Append exactly one canonical trailer as the message's final line."""
+    if not is_correlation_token(correlation):
+        raise CorrelationTrailerError("server-owned correlation is malformed")
+    if _RESERVED_TRAILER.search(canonical):
+        raise CorrelationTrailerError("commit message already carries the trailer")
+    transformed = f"{canonical}\n\n{CONTENT_CORRELATION_TRAILER}: {correlation}"
+    if len(transformed.encode("utf-8")) > MAX_COMMIT_MESSAGE_BYTES:
+        raise CorrelationTrailerError("commit message is too long for the trailer")
+    return transformed
+
+
+def strip_correlation_trailer(message: object) -> tuple[str, str] | None:
+    """Reverse :func:`apply_correlation_trailer`, or ``None`` if it does not hold.
+
+    Returns ``(canonical_prefix, correlation)``. Deliberately strict: the trailer
+    must be the final line, preceded by exactly one blank line, and must be the
+    only occurrence — anything else is not a message this gateway produced.
+
+    The prefix must already be canonical. That test is
+    :func:`_strip_trailing_blank_lines`, not ``rstrip()``: a canonical message
+    may legitimately end in spaces or tabs, and rejecting those here would break
+    invertibility for exactly the messages the line-based rule exists to support.
+    """
+    if not isinstance(message, str):
+        return None
+    normalized = message.replace("\r\n", "\n").replace("\r", "\n")
+    suffix = f"\n\n{CONTENT_CORRELATION_TRAILER}: "
+    marker = normalized.rfind(suffix)
+    if marker < 0:
+        return None
+    prefix = normalized[:marker]
+    correlation = normalized[marker + len(suffix):]
+    if not is_correlation_token(correlation):
+        return None
+    if len(_RESERVED_TRAILER.findall(normalized)) != 1:
+        return None
+    if not prefix or prefix != _strip_trailing_blank_lines(prefix):
+        return None
+    return prefix, correlation
 
 
 class GitHubOperation(str, Enum):
