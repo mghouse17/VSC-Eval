@@ -105,7 +105,7 @@ class VoscusClient:  # pylint: disable=too-many-instance-attributes
     # no validation, dispatch, polling, or state logic lives here.
     # ------------------------------------------------------------------
 
-    def start_session(  # pylint: disable=too-many-arguments
+    def start_session(
         self, *, agent_name: str, metadata: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None, project_id: str | None = None,
     ) -> Session:
@@ -115,9 +115,8 @@ class VoscusClient:  # pylint: disable=too-many-instance-attributes
             idempotency_key=idempotency_key, project_id=project_id,
         )
 
-    def complete_session(
-        self, session: Session, *, status: SessionStatus = SessionStatus.COMPLETED,
-        summary: str | None = None,
+    def complete_session(  # pylint: disable=too-many-arguments
+        self, session: Session, *, status: SessionStatus = SessionStatus.ENDED,
         idempotency_key: str | None = None, project_id: str | None = None,
     ) -> Session:
         """Delegate to :meth:`sessions.complete`."""
