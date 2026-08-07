@@ -40,6 +40,7 @@ __all__ = [
     "RunStatus",
     "ApprovalStatus",
     "ExecutionStatus",
+    "TERMINAL_SESSION_STATUSES",
     "TERMINAL_RUN_STATUSES",
     "TERMINAL_APPROVAL_STATUSES",
     "TERMINAL_EXECUTION_STATUSES",
@@ -93,11 +94,27 @@ class ProjectStatus(str, Enum):
 
 
 class SessionStatus(str, Enum):
-    """Lifecycle status of a Session."""
+    """Lifecycle status of a Session.
 
+    Extends Phase 1's original active/ended/expired vocabulary — see migration
+    027_session_status_vocabulary.sql. ``ended`` is retired in favor of
+    ``COMPLETED`` (existing rows are rewritten by the migration); ``PENDING``
+    is reserved for a future created-but-not-yet-active flow and is not
+    produced by any code path today.
+    """
+
+    PENDING = "pending"
     ACTIVE = "active"
-    ENDED = "ended"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
     EXPIRED = "expired"
+
+
+TERMINAL_SESSION_STATUSES: frozenset[SessionStatus] = frozenset(
+    {SessionStatus.COMPLETED, SessionStatus.FAILED, SessionStatus.CANCELLED,
+     SessionStatus.EXPIRED}
+)
 
 
 class RunStatus(str, Enum):

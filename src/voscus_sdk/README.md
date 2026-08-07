@@ -138,7 +138,7 @@ with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as 
 
     if decision.decision is DecisionOutcome.BLOCK:
         client.complete_run(run, status=RunStatus.CANCELLED, summary="blocked by policy")
-        client.complete_session(session, status=SessionStatus.ENDED)
+        client.complete_session(session, status=SessionStatus.COMPLETED)
         return
 
     if decision.requires_approval:  # derived: decision is ESCALATE
@@ -149,7 +149,7 @@ with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as 
         except (VoscusApprovalRejectedError, VoscusApprovalExpiredError,
                 VoscusApprovalCancelledError, VoscusApprovalWaitTimeoutError) as exc:
             client.complete_run(run, status=RunStatus.CANCELLED, summary=str(exc))
-            client.complete_session(session, status=SessionStatus.ENDED)
+            client.complete_session(session, status=SessionStatus.COMPLETED)
             return
 
     # Report execution start (live) — server-confirmed EXECUTING:
@@ -167,7 +167,7 @@ with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as 
     )
 
     client.complete_run(run, status=RunStatus.SUCCEEDED, summary="done")
-    client.complete_session(session, status=SessionStatus.ENDED)
+    client.complete_session(session, status=SessionStatus.COMPLETED)
 ```
 
 `wait_for_approval` returns the `Approval` **only** when APPROVED; every other

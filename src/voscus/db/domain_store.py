@@ -84,12 +84,14 @@ def insert_session(conn: sqlite3.Connection, session: Session) -> str:
         """
         INSERT INTO sessions
             (session_id, schema_version, project_id, external_session_id,
-             actor_json, source, status, started_at, ended_at, metadata_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             actor_json, source, status, started_at, ended_at,
+             failure_code, failure_summary, metadata_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             d["session_id"], d["schema_version"], d["project_id"], d["external_session_id"],
             dumps_json(d["actor"]), d["source"], d["status"], d["started_at"], d["ended_at"],
+            d["failure_code"], d["failure_summary"],
             dumps_json(d["metadata"]), d["created_at"],
         ),
     )
@@ -304,6 +306,7 @@ def load_session(conn: sqlite3.Connection, session_id: str) -> Session | None:
             "project_id": d["project_id"], "external_session_id": d["external_session_id"],
             "actor": json.loads(d["actor_json"]), "source": d["source"], "status": d["status"],
             "started_at": d["started_at"], "ended_at": d["ended_at"],
+            "failure_code": d["failure_code"], "failure_summary": d["failure_summary"],
             "metadata": json.loads(d["metadata_json"]), "created_at": d["created_at"],
         }
     )

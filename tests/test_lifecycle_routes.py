@@ -67,10 +67,10 @@ def test_session_and_run_lifecycle_is_persisted_and_replay_safe():
     assert completed_replay.get_json()["completed_at"] == completed.get_json()["completed_at"]
 
     ended = client.patch(
-        f"/sessions/{session['session_id']}", json={"status": "ended"},
+        f"/sessions/{session['session_id']}", json={"status": "completed"},
         headers=_headers(operation_key="session-complete"),
     )
-    assert ended.status_code == 200 and ended.get_json()["status"] == "ended"
+    assert ended.status_code == 200 and ended.get_json()["status"] == "completed"
     fetched = client.get(
         f"/sessions/{session['session_id']}",
         headers={"X-Voscus-API-Key": "key-1", "X-Voscus-Project-ID": "project-1"},
@@ -92,7 +92,7 @@ def test_outer_keys_conflict_and_terminal_state_is_immutable():
     assert conflict.get_json()["error"]["code"] == "idempotency_conflict"
     session_id = first.get_json()["session_id"]
     assert client.patch(
-        f"/sessions/{session_id}", json={"status": "ended"},
+        f"/sessions/{session_id}", json={"status": "completed"},
         headers=_headers(operation_key="finish-key"),
     ).status_code == 200
     contradiction = client.patch(
@@ -159,7 +159,7 @@ def test_existing_run_replays_after_parent_session_ends_but_new_run_is_refused()
     first = client.post(path, json=body, headers=_headers(operation_key="existing-run"))
     assert first.status_code == 201
     client.patch(
-        f"/sessions/{session['session_id']}", json={"status": "ended"},
+        f"/sessions/{session['session_id']}", json={"status": "completed"},
         headers=_headers(operation_key="end-session"),
     )
     replay = client.post(path, json=body, headers=_headers(operation_key="existing-run"))

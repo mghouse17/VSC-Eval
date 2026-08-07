@@ -35,16 +35,20 @@ class SessionsResource(Resource):
         )
         return Session.from_response(response.body, meta=self._meta(response))
 
-    def complete(
-        self, session: Session, *, status: SessionStatus = SessionStatus.ENDED,
+    def complete(  # pylint: disable=too-many-arguments
+        self, session: Session, *, status: SessionStatus = SessionStatus.COMPLETED,
+        summary: str | None = None,
         idempotency_key: str | None = None, project_id: str | None = None,
     ) -> Session:
         if not isinstance(session, Session):
             raise VoscusValidationError("complete() requires a Session model, not a raw id")
         if status not in TERMINAL_SESSION_STATUSES:
             raise VoscusValidationError("session completion status must be terminal")
+        body: dict[str, Any] = {"status": status.value}
+        if summary is not None:
+            body["summary"] = summary
         response = self._transport.request(
-            "PATCH", f"/sessions/{session.session_id}", json={"status": status.value},
+            "PATCH", f"/sessions/{session.session_id}", json=body,
             idempotency_key=idempotency_key or generate_idempotency_key(),
             project_id=self._scope(project_id),
         )

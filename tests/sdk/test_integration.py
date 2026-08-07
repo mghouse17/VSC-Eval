@@ -115,7 +115,7 @@ def test_session_run_lifecycle_end_to_end_over_real_http(live_base_url):
             idempotency_key="e2e-run-complete", project_id="e2e-project",
         )
         ended = client.complete_session(
-            session, status=SessionStatus.ENDED,
+            session, status=SessionStatus.COMPLETED,
             idempotency_key="e2e-session-complete", project_id="e2e-project",
         )
         fetched_run = client.runs.get(run.run_id, project_id="e2e-project")
@@ -123,7 +123,7 @@ def test_session_run_lifecycle_end_to_end_over_real_http(live_base_url):
     assert replay.session_id == session.session_id
     assert decision.request_id
     assert done.status is RunStatus.SUCCEEDED and fetched_run.summary == "done"
-    assert ended.status is SessionStatus.ENDED
+    assert ended.status is SessionStatus.COMPLETED
 
 
 def test_evaluate_bearer_auth_end_to_end(live_base_url):

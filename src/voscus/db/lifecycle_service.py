@@ -11,6 +11,7 @@ from typing import Any, Mapping
 from voscus.db import domain_store
 from voscus.db.operation_ledger import normalize_project_scope
 from voscus.db.serialization import dumps_json
+from voscus.db.store import append_audit_event
 from voscus.db.txn import owned_transaction, transaction_is_owned
 from voscus.domain_model.action import ActorRef
 from voscus.domain_model.enums import (
@@ -18,6 +19,7 @@ from voscus.domain_model.enums import (
     RunStatus,
     SessionStatus,
     TERMINAL_RUN_STATUSES,
+    TERMINAL_SESSION_STATUSES,
 )
 from voscus.domain_model.project import Project
 from voscus.domain_model.run import Run
@@ -107,32 +109,42 @@ class SessionRunLifecycleService:
                    WHERE session_id = ?""",
                 (agent_id, scope, operation_key, fingerprint, session.session_id),
             )
+            append_audit_event(
+                self._conn, event_type="session_started",
+                actor_type="agent", actor_id=agent_id,
+                metadata={
+                    "session_id": session.session_id, "project_id": project_id,
+                    "project_scope": scope, "agent_name": agent_name,
+                },
+            )
             return session, True
 
     def get_session(
         self, session_id: str, *, agent_id: str, project_scope: str | None,
-    ) -> Session:
+    ) -> tuple[Session, str | None]:
         scope = normalize_project_scope(project_scope)
-        row = self._conn.execute(
-            """SELECT session_id FROM sessions
-               WHERE session_id = ? AND owner_agent_id = ? AND project_scope = ?""",
-            (session_id, agent_id, scope),
-        ).fetchone()
-        if row is None:
-            raise LifecycleNotFoundError("session not found")
+        row = self._owned_session_row(session_id, agent_id, scope)
         session = domain_store.load_session(self._conn, session_id)
         assert session is not None
-        return session
+        return session, row["summary"]
 
-    def complete_session(  # pylint: disable=too-many-arguments
+    def complete_session(  # pylint: disable=too-many-arguments,too-many-locals
         self, session_id: str, *, agent_id: str, project_scope: str | None,
-        status: SessionStatus, operation_key: str,
-    ) -> Session:
-        if status not in (SessionStatus.ENDED, SessionStatus.EXPIRED):
+        status: SessionStatus, summary: str | None, operation_key: str,
+    ) -> tuple[Session, str | None]:
+        """Terminally transition a session. Returns (Session, summary).
+
+        ``summary`` is a raw SQL column (not part of the ``Session`` domain
+        model), matching how ``runs.summary``/``objective`` are already
+        handled — see ``complete_run`` below.
+        """
+        if status not in TERMINAL_SESSION_STATUSES:
             raise LifecycleTransitionError("session completion status is not terminal")
         scope = normalize_project_scope(project_scope)
         fingerprint = _fingerprint(
-            "complete_session", {"session_id": session_id, "status": status.value},
+            "complete_session", {
+                "session_id": session_id, "status": status.value, "summary": summary,
+            },
         )
         with _immediate_transaction(self._conn):
             row = self._owned_session_row(session_id, agent_id, scope)
@@ -144,21 +156,35 @@ class SessionRunLifecycleService:
             if current is status:
                 session = domain_store.load_session(self._conn, session_id)
                 assert session is not None
-                return session
+                return session, row["summary"]
             if current is not SessionStatus.ACTIVE:
                 raise LifecycleTransitionError("session is already terminal")
             ended_at = _now().isoformat()
+            failure_code = "reported_failed" if status is SessionStatus.FAILED else None
+            failure_summary = summary if status is SessionStatus.FAILED else None
             updated = self._conn.execute(
                 """UPDATE sessions SET status = ?, ended_at = ?,
+                       failure_code = ?, failure_summary = ?, summary = ?,
                        completion_idempotency_key = ?, completion_fingerprint = ?
                    WHERE session_id = ? AND status = 'active'""",
-                (status.value, ended_at, operation_key, fingerprint, session_id),
+                (
+                    status.value, ended_at, failure_code, failure_summary, summary,
+                    operation_key, fingerprint, session_id,
+                ),
             )
             if updated.rowcount != 1:
                 raise LifecycleTransitionError("session state changed")
+            append_audit_event(
+                self._conn, event_type="session_completed",
+                actor_type="agent", actor_id=agent_id,
+                metadata={
+                    "session_id": session_id, "project_id": row["project_id"],
+                    "status": status.value, "summary": summary,
+                },
+            )
             session = domain_store.load_session(self._conn, session_id)
             assert session is not None
-            return session
+            return session, summary
 
     def start_run(  # pylint: disable=too-many-arguments
         self, session_id: str, *, agent_id: str, project_scope: str | None,
@@ -199,6 +225,14 @@ class SessionRunLifecycleService:
                        create_idempotency_key = ?, create_fingerprint = ?
                    WHERE run_id = ?""",
                 (agent_id, scope, objective, operation_key, fingerprint, run.run_id),
+            )
+            append_audit_event(
+                self._conn, event_type="run_started",
+                actor_type="agent", actor_id=agent_id,
+                metadata={
+                    "run_id": run.run_id, "session_id": session_id,
+                    "project_id": session_row["project_id"], "objective": objective,
+                },
             )
             return run, True
 
@@ -273,6 +307,15 @@ class SessionRunLifecycleService:
             )
             if updated.rowcount != 1:
                 raise LifecycleTransitionError("run state changed")
+            append_audit_event(
+                self._conn, event_type="run_completed",
+                actor_type="agent", actor_id=agent_id,
+                metadata={
+                    "run_id": run_id, "session_id": row["session_id"],
+                    "project_id": row["project_id"], "status": status.value,
+                    "summary": summary,
+                },
+            )
             run = domain_store.load_run(self._conn, run_id)
             assert run is not None
             return run, row["objective"], summary

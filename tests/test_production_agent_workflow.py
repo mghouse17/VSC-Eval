@@ -93,7 +93,7 @@ class FakeWorkflowClient:
 
     def complete_session(self, session, *, idempotency_key, **_kwargs):
         self._record("session-complete", idempotency_key)
-        return SimpleNamespace(session_id=session.session_id, status=SessionStatus.ENDED)
+        return SimpleNamespace(session_id=session.session_id, status=SessionStatus.COMPLETED)
 
 
 @pytest.fixture(autouse=True)
@@ -149,7 +149,7 @@ def test_workflow_never_reads_operator_or_provider_credentials():
 
 def test_completed_workflow_replays_without_resubmitting_operations(capsys):
     FakeWorkflowClient.run_status = RunStatus.SUCCEEDED
-    FakeWorkflowClient.session_status = SessionStatus.ENDED
+    FakeWorkflowClient.session_status = SessionStatus.COMPLETED
 
     assert workflow.main() == 0
 

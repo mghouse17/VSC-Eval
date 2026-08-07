@@ -67,8 +67,8 @@ def main() -> int:  # pylint: disable=too-many-branches,too-many-locals
         "SELECT status, ended_at FROM sessions WHERE session_id = ?",
         (args.session_id,),
     )
-    if session["status"] != "ended" or session["ended_at"] is None:
-        raise RuntimeError("workflow session is not ended")
+    if session["status"] != "completed" or session["ended_at"] is None:
+        raise RuntimeError("workflow session is not completed")
     run = _row(
         connection,
         "SELECT session_id, status, completed_at FROM runs WHERE run_id = ?",
@@ -153,7 +153,7 @@ def main() -> int:  # pylint: disable=too-many-branches,too-many-locals
         "foreign_keys": "valid",
         "operations_verified": len(args.operation_id),
         "run_status": "succeeded",
-        "session_status": "ended",
+        "session_status": "completed",
         "workflow": "production-agent-v1",
     }, sort_keys=True))
     return 0

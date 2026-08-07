@@ -26,9 +26,10 @@ from voscus.domain_model.common import (
     validate_id,
     validate_json_mapping,
     validate_non_empty_string,
+    validate_optional_string,
     validate_timestamp_order,
 )
-from voscus.domain_model.enums import SessionStatus
+from voscus.domain_model.enums import TERMINAL_SESSION_STATUSES, SessionStatus
 from voscus.engine.serialization import JsonSerializable
 
 __all__ = ["SessionValidationError", "Session"]
@@ -41,8 +42,8 @@ class SessionValidationError(DomainModelError):
 _SESSION_FIELDS = frozenset(
     {
         "session_id", "schema_version", "project_id", "external_session_id",
-        "actor", "source", "status", "started_at", "ended_at", "metadata",
-        "created_at",
+        "actor", "source", "status", "started_at", "ended_at",
+        "failure_code", "failure_summary", "metadata", "created_at",
     }
 )
 
@@ -61,6 +62,8 @@ class Session(JsonSerializable):
     status: SessionStatus = SessionStatus.ACTIVE
     started_at: datetime = field(default_factory=utc_now)
     ended_at: datetime | None = None
+    failure_code: str | None = None
+    failure_summary: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=utc_now)
 
@@ -105,10 +108,26 @@ class Session(JsonSerializable):
             later_name="ended_at", later=self.ended_at,
             error_type=err,
         )
-        if self.ended_at is not None and self.status == SessionStatus.ACTIVE:
-            raise err("Session.status must not be ACTIVE when ended_at is set")
-        if self.ended_at is None and self.status in (SessionStatus.ENDED, SessionStatus.EXPIRED):
+        if self.ended_at is not None and self.status in (
+            SessionStatus.PENDING, SessionStatus.ACTIVE
+        ):
+            raise err("Session.status must not be PENDING or ACTIVE when ended_at is set")
+        if self.ended_at is None and self.status in TERMINAL_SESSION_STATUSES:
             raise err(f"Session.status {self.status.value!r} requires ended_at to be set")
+        if self.status == SessionStatus.FAILED and not self.failure_code and not (
+            self.failure_summary
+        ):
+            raise err("Session.status FAILED requires failure_code or failure_summary")
+        if self.status != SessionStatus.FAILED and (self.failure_code or self.failure_summary):
+            raise err("Session.failure_code/failure_summary require status FAILED")
+        object.__setattr__(
+            self, "failure_code",
+            validate_optional_string("Session.failure_code", self.failure_code, err),
+        )
+        object.__setattr__(
+            self, "failure_summary",
+            validate_optional_string("Session.failure_summary", self.failure_summary, err),
+        )
         metadata = validate_json_mapping(
             "Session.metadata", self.metadata, max_bytes=MAX_METADATA_BYTES, error_type=err
         )
@@ -129,6 +148,8 @@ class Session(JsonSerializable):
             "status": self.status.value,
             "started_at": self.started_at.isoformat(),
             "ended_at": self.ended_at.isoformat() if self.ended_at else None,
+            "failure_code": self.failure_code,
+            "failure_summary": self.failure_summary,
             "metadata": dict(self.metadata),
             "created_at": self.created_at.isoformat(),
         }
@@ -157,7 +178,7 @@ class Session(JsonSerializable):
         }
         for opt in (
             "session_id", "schema_version", "external_session_id", "started_at",
-            "ended_at", "metadata", "created_at",
+            "ended_at", "failure_code", "failure_summary", "metadata", "created_at",
         ):
             if opt in data:
                 kwargs[opt] = data[opt]

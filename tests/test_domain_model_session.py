@@ -46,7 +46,7 @@ def test_ended_before_started_rejected():
         make_session(
             started_at="2026-07-22T12:00:00+00:00",
             ended_at="2026-07-22T11:00:00+00:00",
-            status="ended",
+            status="completed",
         )
 
 
@@ -55,14 +55,41 @@ def test_active_status_with_ended_at_rejected():
         make_session(status="active", ended_at="2026-07-22T12:00:00+00:00")
 
 
-def test_ended_status_without_ended_at_rejected():
+def test_pending_status_with_ended_at_rejected():
     with pytest.raises(SessionValidationError):
-        make_session(status="ended", ended_at=None)
+        make_session(status="pending", ended_at="2026-07-22T12:00:00+00:00")
 
 
-def test_ended_status_with_ended_at_accepted():
-    s = make_session(status="ended", ended_at="2026-07-22T12:30:00+00:00")
-    assert s.status.value == "ended"
+def test_completed_status_without_ended_at_rejected():
+    with pytest.raises(SessionValidationError):
+        make_session(status="completed", ended_at=None)
+
+
+def test_completed_status_with_ended_at_accepted():
+    s = make_session(status="completed", ended_at="2026-07-22T12:30:00+00:00")
+    assert s.status.value == "completed"
+
+
+def test_failed_status_requires_failure_code_or_summary():
+    with pytest.raises(SessionValidationError):
+        make_session(status="failed", ended_at="2026-07-22T12:30:00+00:00")
+
+
+def test_failed_status_with_failure_summary_accepted():
+    s = make_session(
+        status="failed", ended_at="2026-07-22T12:30:00+00:00",
+        failure_summary="agent crashed",
+    )
+    assert s.status.value == "failed"
+    assert s.failure_summary == "agent crashed"
+
+
+def test_failure_fields_require_failed_status():
+    with pytest.raises(SessionValidationError):
+        make_session(
+            status="completed", ended_at="2026-07-22T12:30:00+00:00",
+            failure_summary="should not be set",
+        )
 
 
 def test_unexpected_field_rejected_in_from_dict():
