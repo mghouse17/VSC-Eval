@@ -9,6 +9,7 @@ Two tiers:
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import os
@@ -34,6 +35,7 @@ _DEPLOYMENT_DOC = _REPO_ROOT / "docs" / "deployment.md"
 _README = _REPO_ROOT / "README.md"
 _EXAMPLE_ACTION = _REPO_ROOT / "examples" / "action.json"
 _GUNICORN_CONF = _REPO_ROOT / "gunicorn.conf.py"
+_CONTAINER_SMOKE = _REPO_ROOT / "scripts" / "container_smoke.py"
 
 # Compose-control variables that could redirect test invocations to a
 # different project or file entirely — always scrubbed from the subprocess
@@ -129,6 +131,18 @@ def _extract_section(text: str, heading_prefix: str) -> str:
             end = i
             break
     return "\n".join(lines[start:end])
+
+
+def test_container_smoke_defers_voscus_imports_until_after_environment_setup():
+    """Loading the smoke module must not freeze deployment config too early."""
+    tree = ast.parse(_CONTAINER_SMOKE.read_text(encoding="utf-8"))
+    imports: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module is not None:
+            imports.append(node.module)
+        elif isinstance(node, ast.Import):
+            imports.extend(alias.name for alias in node.names)
+    assert not any(module == "voscus" or module.startswith("voscus.") for module in imports)
 
 
 # ---------------------------------------------------------------------------
