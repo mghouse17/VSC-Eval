@@ -28,7 +28,6 @@ import sys
 import tempfile
 import traceback
 from pathlib import Path
-from voscus.retry_policy import retry_policy_from_config
 
 
 def _check(label: str, fn) -> None:
@@ -165,6 +164,7 @@ def check_guarded_filesystem_via_runtime(db_path: str, workspace: str) -> None:
     from voscus.db.service import DatabaseService  # noqa: PLC0415
     from voscus.guarded_files.config import GuardedFilesystemConfig  # noqa: PLC0415
     from voscus.db.store import connect_db, initialize_db  # noqa: PLC0415
+    from voscus.retry_policy import retry_policy_from_config  # noqa: PLC0415
 
     conn = connect_db(db_path)
     try:

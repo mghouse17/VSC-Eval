@@ -65,7 +65,7 @@ def test_live_session_run_workflow_uses_authenticated_scoped_idempotent_routes()
             idempotency_key="run-complete",
         )
         ended = client.complete_session(
-            session, status=SessionStatus.COMPLETED,
+            session, summary="workflow complete",
             idempotency_key="session-complete",
         )
 
@@ -83,6 +83,10 @@ def test_live_session_run_workflow_uses_authenticated_scoped_idempotent_routes()
     assert all(item[2]["x-voscus-project-id"] == "project-1" for item in captured)
     assert all(item[2]["authorization"] == "Bearer super-secret-agent-key"
                for item in captured)
+    assert captured[-1][3] == {
+        "status": SessionStatus.COMPLETED.value,
+        "summary": "workflow complete",
+    }
 
 
 def test_get_methods_parse_server_records_without_mutation_keys():
