@@ -29,6 +29,7 @@ from tests.guarded_files_support import make_config as fs_make_config
 from tests.guarded_files_support import not_a_repo_runner
 from tests.guarded_shell_support import PYEXE
 from tests.guarded_shell_support import make_config as sh_make_config
+from voscus.retry_policy import retry_policy_from_config
 
 ACTOR = ActorIdentity(actor_type="agent", actor_id="agent-1")
 CONTEXT = RuntimeContext(actor=ACTOR)
@@ -48,7 +49,7 @@ def make_runtime(
     """Build a runtime over one shared connection."""
     db = DatabaseService(conn)
     executions = ExecutionService(conn)
-    runtime = AgentRuntime(db, executions, waiter=waiter)
+    runtime = AgentRuntime(db, executions, waiter=waiter, retry_policy=retry_policy_from_config())
     return runtime, db, executions
 
 

@@ -22,6 +22,7 @@ from voscus.guarded_git import GitRuntimeConnector, GuardedGit, GuardedGitConfig
 from voscus.guarded_git.repository import GitRepositoryInspector, make_git_runner
 from voscus.guarded_git.service import _build_inspector
 from tests.subprocess_support import run_isolated
+from voscus.retry_policy import retry_policy_from_config
 
 ACTOR = ActorIdentity(actor_type="agent", actor_id="agent-1")
 APPROVER = ActorIdentity(actor_type="human", actor_id="approver-1")
@@ -108,7 +109,7 @@ def new_conn(tmp_path: Path | None = None):
 def make_runtime(conn, *, waiter: ApprovalWaiter | None = None):
     db = DatabaseService(conn)
     executions = ExecutionService(conn)
-    return AgentRuntime(db, executions, waiter=waiter), db, executions
+    return AgentRuntime(db, executions, waiter=waiter, retry_policy=retry_policy_from_config()), db, executions
 
 
 def resolving_waiter(conn, db, *, outcome: str) -> ApprovalWaiter:

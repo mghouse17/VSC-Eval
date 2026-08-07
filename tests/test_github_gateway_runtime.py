@@ -162,6 +162,56 @@ def test_idempotency_key_reuse_with_different_request_conflicts():
                         actor=ACTOR, idempotency_key="shared")
 
 
+def test_key_reuse_with_final_line_whitespace_changed_conflicts():
+    """A commit message differing only in trailing whitespace is a new request.
+
+    Canonicalization removes trailing whitespace-only *lines*; it never edits the
+    last line the caller wrote. If it did, these two would share one identity and
+    the second call would replay the first — silently committing the earlier
+    message and reporting it as this request's result.
+    """
+    conn = new_conn()
+    transport = FakeTransport().route(
+        "PUT", "/contents/docs/n.md", 200,
+        {"commit": {"sha": "c" * 40}, "content": {"sha": "b" * 40, "path": "docs/n.md"}},
+    )
+    gateway = make_gateway(conn, transport)
+
+    def request(message: str) -> UpdateRepositoryContent:
+        return UpdateRepositoryContent(
+            owner=_O, repository=_R, path="docs/n.md", branch="dev",
+            message=message, content=b"same bytes",
+        )
+
+    gateway.execute(request("publish"), actor=ACTOR, idempotency_key="shared")
+    with pytest.raises(IdempotencyConflictError):
+        gateway.execute(request("publish "), actor=ACTOR, idempotency_key="shared")
+
+
+def test_key_reuse_with_only_trailing_blank_lines_changed_replays():
+    """Whole blank lines carry no intent, so removing them is not a new request."""
+    conn = new_conn()
+    transport = FakeTransport().route(
+        "PUT", "/contents/docs/n.md", 200,
+        {"commit": {"sha": "c" * 40}, "content": {"sha": "b" * 40, "path": "docs/n.md"}},
+    )
+    gateway = make_gateway(conn, transport)
+
+    def request(message: str) -> UpdateRepositoryContent:
+        return UpdateRepositoryContent(
+            owner=_O, repository=_R, path="docs/n.md", branch="dev",
+            message=message, content=b"same bytes",
+        )
+
+    first = gateway.execute(request("publish"), actor=ACTOR, idempotency_key="shared")
+    replay = gateway.execute(
+        request("publish\n\n  \n"), actor=ACTOR, idempotency_key="shared",
+    )
+    assert replay.execution_id == first.execution_id
+    # One dispatch, not two.
+    assert len([call for call in transport.calls if call[0] == "PUT"]) == 1
+
+
 def test_transport_timeout_is_durable_unknown_and_never_redispatched():
     class TimeoutAfterDispatch(FakeTransport):
         def send(self, request):

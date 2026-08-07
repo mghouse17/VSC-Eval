@@ -30,6 +30,7 @@ from tests.agent_runtime_support import (
     resolving_waiter,
 )
 from tests.guarded_files_support import ScriptedGitRunner
+from voscus.retry_policy import retry_policy_from_config
 
 _BLOCK_READS_YAML = """
 schema_version: "0.2.0"
@@ -115,7 +116,7 @@ def test_escalate_rejected_aborts_without_mutation(tmp_path: Path):
     conn = new_conn()
     runner = ScriptedGitRunner(toplevel=str(tmp_path), tracked=True)
     _runtime, db, executions = make_runtime(conn)
-    runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="rejected"))
+    runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="rejected"), retry_policy=retry_policy_from_config())
 
     with pytest.raises(ExecutionRejectedError) as excinfo:
         runtime.execute(fs_connector(tmp_path, runner=runner), _overwrite(), CONTEXT,
@@ -137,7 +138,7 @@ def test_escalate_approved_executes_and_links(tmp_path: Path):
     conn = new_conn()
     runner = ScriptedGitRunner(toplevel=str(tmp_path), tracked=True)
     _runtime, db, executions = make_runtime(conn)
-    runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="approved"))
+    runtime = AgentRuntime(db, executions, waiter=resolving_waiter(conn, db, outcome="approved"), retry_policy=retry_policy_from_config())
 
     result = runtime.execute(fs_connector(tmp_path, runner=runner), _overwrite(), CONTEXT,
                              operation_key="approved-overwrite")

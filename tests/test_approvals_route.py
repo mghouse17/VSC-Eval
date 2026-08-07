@@ -22,6 +22,7 @@ from voscus.guarded_files.config import GuardedFilesystemConfig
 from voscus.guarded_files.models import FilesystemActionRequest, FilesystemOperation
 from tests.agent_runtime_support import ACTOR
 from tests.approvals_support import ADMIN_KEY, escalating_delete, headers, make_app, seed
+from voscus.retry_policy import retry_policy_from_config
 
 
 # ---------------------------------------------------------------------------
@@ -328,6 +329,7 @@ def _run_agent(db_path: str, fs_config, request, holder: dict) -> threading.Thre
             runtime = AgentRuntime(
                 DatabaseService(conn), ExecutionService(conn),
                 approval_timeout=15, approval_poll_interval=0.1,
+                retry_policy=retry_policy_from_config(),
             )
             holder["result"] = runtime.execute(
                 FilesystemRuntimeConnector(fs_config), request,

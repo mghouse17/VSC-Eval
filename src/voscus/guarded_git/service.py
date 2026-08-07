@@ -17,6 +17,7 @@ from voscus.approvals.authorization import ConsumedApproval
 from voscus.capabilities import ActorIdentity
 from voscus.db.execution_service import ExecutionService
 from voscus.db.service import DatabaseService
+from voscus.retry_policy import retry_policy_from_config
 from voscus.db.store import append_audit_event
 from voscus.engine.action_schema import Action
 from voscus.engine.orchestrator import EvaluationResult, evaluate_action
@@ -303,7 +304,8 @@ class GuardedGit:
             )
 
             self._runtime_cache = AgentRuntime(
-                DatabaseService(self._conn), ExecutionService(self._conn)
+                DatabaseService(self._conn), ExecutionService(self._conn),
+                retry_policy=retry_policy_from_config(),
             )
         return self._runtime_cache
 

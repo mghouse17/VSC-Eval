@@ -129,6 +129,21 @@ class GitHubClient:
             f"/repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs?{query}",
         )
 
+    def get_commit(self, owner: str, repo: str, sha: str) -> GitHubApiResponse:
+        return self._send("GET", f"/repos/{owner}/{repo}/commits/{sha}")
+
+    def list_commits(  # pylint: disable=too-many-arguments
+        self, owner: str, repo: str, *, sha: str, path: str, per_page: int,
+    ) -> GitHubApiResponse:
+        """First-parent history for one path, bounded by ``per_page``.
+
+        The path filter is the provider's, not ours: recovery needs the commits
+        that touched exactly this file, and a caller-side filter over an
+        unfiltered page could silently miss the one it wanted.
+        """
+        query = urlencode({"sha": sha, "path": path, "per_page": str(per_page)})
+        return self._send("GET", f"/repos/{owner}/{repo}/commits?{query}")
+
     def get_release_by_tag(self, owner: str, repo: str, tag: str) -> GitHubApiResponse:
         return self._send("GET", f"/repos/{owner}/{repo}/releases/tags/{tag}")
 

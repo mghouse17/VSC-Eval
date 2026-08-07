@@ -105,7 +105,7 @@ class VoscusClient:  # pylint: disable=too-many-instance-attributes
     # no validation, dispatch, polling, or state logic lives here.
     # ------------------------------------------------------------------
 
-    def start_session(
+    def start_session(  # pylint: disable=too-many-arguments
         self, *, agent_name: str, metadata: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None, project_id: str | None = None,
     ) -> Session:

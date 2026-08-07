@@ -14,6 +14,7 @@ import json
 from typing import Any
 
 from voscus.github_gateway.models import (
+    CorrelationTrailerError,
     CreatePullRequest,
     CreateRelease,
     DeleteBranch,
@@ -23,7 +24,11 @@ from voscus.github_gateway.models import (
     UpdatePullRequest,
     UpdateRepositoryContent,
 )
-from voscus.github_gateway.observations import GitHubObservation, content_digest
+from voscus.github_gateway.observations import (
+    GitHubObservation,
+    content_digest,
+    message_digest,
+)
 
 __all__ = ["request_fingerprint", "assessment_fingerprint", "ledger_fingerprint"]
 
@@ -71,6 +76,23 @@ def ledger_fingerprint(request: GitHubRequest) -> str:
     )
 
 
+def _message_identity(message: str) -> str:
+    """A total identity digest for the commit message.
+
+    ``ledger_fingerprint`` runs before any structural validation — it has to, so
+    the ledger can be claimed atomically before the first GitHub read — so it
+    must never raise. A message that violates the trailer contract is refused
+    moments later at preflight; until then it only needs a stable identity that
+    cannot collide with a valid one.
+    """
+    try:
+        return message_digest(message)
+    except CorrelationTrailerError:
+        return "invalid:" + hashlib.sha256(
+            repr(message).encode("utf-8")
+        ).hexdigest()
+
+
 def _request_identity(request: GitHubRequest) -> dict[str, Any]:  # pylint: disable=too-many-return-statements
     if isinstance(request, CreatePullRequest):
         return {"title": request.title, "head": request.head, "base": request.base,
@@ -85,8 +107,15 @@ def _request_identity(request: GitHubRequest) -> dict[str, Any]:  # pylint: disa
     if isinstance(request, DeleteBranch):
         return {"branch": request.branch, "expected_sha": request.expected_sha}
     if isinstance(request, UpdateRepositoryContent):
+        # The commit message is part of what the caller asked for, so it binds
+        # identity: reusing one key with a different message is a conflict, not a
+        # replay. The digest is over the canonical form, and the server's own
+        # correlation is deliberately absent — a value the server generates must
+        # never change caller-intent identity.
         return {"path": request.path, "branch": request.branch,
-                "expected_sha": request.expected_sha, **content_digest(request.content)}
+                "expected_sha": request.expected_sha,
+                "message_sha256": _message_identity(request.message),
+                **content_digest(request.content)}
     if isinstance(request, TriggerWorkflow):
         return {"workflow_id": request.workflow_id, "ref": request.ref,
                 "input_names": sorted(request.inputs.keys())}

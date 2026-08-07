@@ -3,12 +3,16 @@
 Production connections previously set only ``PRAGMA foreign_keys = ON`` — no
 WAL, no ``busy_timeout``. That is correct for exactly one writer and unsafe the
 moment a second process touches the same file, which the reconciler does. These
-tests pin the substrate and the retry helper's deliberately narrow scope.
+tests pin the substrate itself — WAL, ``busy_timeout``, foreign keys, and
+durability across a hard crash.
+
+They deliberately do **not** cover the application-level retry loop. That lives
+in ``tests/test_retry_runtime_semantics.py`` (its runtime contract) and
+``tests/test_retry_call_graph.py`` (its transitive safety).
 """
 
 from __future__ import annotations
 
-import ast
 import sqlite3
 import subprocess
 import sys
@@ -18,11 +22,6 @@ from pathlib import Path
 import pytest
 
 from tests.subprocess_support import run_isolated
-from voscus.db.busy_retry import (
-    SqliteBusyError,
-    is_busy_error,
-    run_db_only_with_retry,
-)
 from voscus.db.store import connect_db, initialize_db
 
 
@@ -92,195 +91,21 @@ def test_foreign_keys_still_enforced(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_is_busy_error_discriminates_on_the_sqlite_message():
-    assert is_busy_error(sqlite3.OperationalError("database is locked")) is True
-    assert is_busy_error(sqlite3.OperationalError("no such table: x")) is False
-    assert is_busy_error(sqlite3.IntegrityError("UNIQUE constraint failed")) is False
-    assert is_busy_error(ValueError("nope")) is False
-
-
-def test_retry_returns_on_first_success():
-    calls = []
-
-    def op():
-        calls.append(1)
-        return "done"
-
-    assert run_db_only_with_retry(op, sleep=lambda _: None) == "done"
-    assert len(calls) == 1
-
-
-def test_retry_succeeds_after_transient_contention():
-    attempts = {"n": 0}
-
-    def op():
-        attempts["n"] += 1
-        if attempts["n"] < 3:
-            raise sqlite3.OperationalError("database is locked")
-        return "ok"
-
-    result = run_db_only_with_retry(
-        op, max_retries=5, base_delay_ms=1, sleep=lambda _: None
-    )
-    assert result == "ok"
-    assert attempts["n"] == 3
-
-
-def test_sqlite_busy_retry_bounded_then_typed_error():
-    attempts = {"n": 0}
-
-    def op():
-        attempts["n"] += 1
-        raise sqlite3.OperationalError("database is locked")
-
-    with pytest.raises(SqliteBusyError, match="remained locked"):
-        run_db_only_with_retry(
-            op, max_retries=3, base_delay_ms=1, sleep=lambda _: None
-        )
-    assert attempts["n"] == 4  # initial attempt + 3 retries, bounded
-
-
-def test_non_busy_operational_error_is_not_retried():
-    """A schema failure must not be mistaken for contention."""
-    attempts = {"n": 0}
-
-    def op():
-        attempts["n"] += 1
-        raise sqlite3.OperationalError("no such table: missing")
-
-    with pytest.raises(sqlite3.OperationalError, match="no such table"):
-        run_db_only_with_retry(op, max_retries=3, sleep=lambda _: None)
-    assert attempts["n"] == 1
-
-
-def test_integrity_error_is_not_retried():
-    attempts = {"n": 0}
-
-    def op():
-        attempts["n"] += 1
-        raise sqlite3.IntegrityError("UNIQUE constraint failed")
-
-    with pytest.raises(sqlite3.IntegrityError):
-        run_db_only_with_retry(op, max_retries=3, sleep=lambda _: None)
-    assert attempts["n"] == 1
-
-
-def test_retry_backoff_is_jittered():
-    """Identical backoff would make two contenders collide every attempt."""
-    delays: list[float] = []
-
-    def op():
-        raise sqlite3.OperationalError("database is locked")
-
-    with pytest.raises(SqliteBusyError):
-        run_db_only_with_retry(
-            op, max_retries=3, base_delay_ms=100,
-            sleep=delays.append, jitter=lambda: 0.5,
-        )
-    # base * 2**attempt * jitter, in seconds
-    assert delays == [0.05, 0.1, 0.2]
-
-
-def test_retry_is_never_applied_to_a_closure_that_dispatches():
-    """Structural, not package-level: no retried closure may dispatch.
-
-    The earlier version of this test asserted that whole packages never mention
-    the helper. That became both wrong and useless once AgentRuntime legitimately
-    retried its DB-only approval-claim transaction: agent_runtime contains BOTH
-    orchestration and dispatch, so a package scan either fails on correct code or
-    has to be loosened until it proves nothing.
-
-    The invariant that actually matters is finer: whatever callable is handed to
-    run_db_only_with_retry must not perform an external side effect. This walks
-    the AST, resolves each retried callable to its definition, and rejects any
-    that calls out to a connector, subprocess, or HTTP client — re-running a
-    dispatch because the bookkeeping write was contended would duplicate a real
-    side effect.
-    """
-    forbidden_attrs = {
-        "execute",       # connector.execute(...) / executor.execute(...)
-        "run",           # subprocess.run / process runner
-        "Popen",
-        "post", "get", "put", "patch", "delete", "request", "send",
-        "forward",
-    }
-    # Attribute calls on the DB layer that are legitimate inside a retried
-    # closure even though they share a name with a dispatch verb.
-    allowed_receivers = {"self._conn", "conn", "cursor"}
-
-    offenders: list[str] = []
-    for module in Path("src/voscus").rglob("*.py"):
-        tree = ast.parse(module.read_text(encoding="utf-8"), str(module))
-        functions = {
-            node.name: node
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
-        for node in ast.walk(tree):
-            if not (isinstance(node, ast.Call) and _callee_name(node) ==
-                    "run_db_only_with_retry"):
-                continue
-            if not node.args:
-                continue
-            target = node.args[0]
-            if not isinstance(target, ast.Name):
-                offenders.append(
-                    f"{module}: retried callable is not a named function; "
-                    "it cannot be reviewed statically"
-                )
-                continue
-            body = functions.get(target.id)
-            if body is None:
-                offenders.append(f"{module}: cannot resolve retried callable "
-                                 f"{target.id!r}")
-                continue
-            for inner in ast.walk(body):
-                if not isinstance(inner, ast.Call):
-                    continue
-                func = inner.func
-                if isinstance(func, ast.Attribute) and func.attr in forbidden_attrs:
-                    receiver = ast.unparse(func.value)
-                    if receiver in allowed_receivers:
-                        continue
-                    offenders.append(
-                        f"{module}:{inner.lineno} retried closure {target.id!r} "
-                        f"calls {receiver}.{func.attr}(...)"
-                    )
-    assert not offenders, "retry must never wrap a dispatch: " + "; ".join(offenders)
-
-
-def _callee_name(call: ast.Call) -> str | None:
-    if isinstance(call.func, ast.Name):
-        return call.func.id
-    if isinstance(call.func, ast.Attribute):
-        return call.func.attr
-    return None
-
-
-def test_pure_dispatch_packages_never_reference_the_retry_helper():
-    """Packages that only dispatch must not mention it at all."""
-    pure_dispatch = [
-        Path("src/voscus/guarded_files"),
-        Path("src/voscus/guarded_shell"),
-        Path("src/voscus/guarded_git"),
-        Path("src/voscus/github_gateway"),
-        Path("src/voscus/connectors"),
-        Path("src/voscus/transport"),
-    ]
-    offenders = [
-        str(module)
-        for package in pure_dispatch
-        for module in package.rglob("*.py")
-        if "run_db_only_with_retry" in module.read_text(encoding="utf-8")
-    ]
-    assert not offenders, offenders
-
-
-def test_no_dispatch_path_is_wrapped_in_retry():
-    """The helper's own module must stay dependency-free of dispatch code."""
-    text = Path("src/voscus/db/busy_retry.py").read_text(encoding="utf-8")
-    for forbidden in ("subprocess", "httpx", "guarded_", "github_gateway"):
-        assert forbidden not in text, forbidden
+# The retry helper's own semantics now live with the boundary that owns it:
+# tests/test_retry_runtime_semantics.py drives the real public operation under
+# real lock contention, and tests/test_retry_call_graph.py proves transitively
+# that nothing reachable from a retry root can produce an external effect.
+#
+# Three guards were removed here rather than kept alongside those, because each
+# is strictly subsumed and would now give false assurance:
+#   - test_retry_is_never_applied_to_a_closure_that_dispatches walked only the
+#     retried function's own body, matched dispatch by verb name against a
+#     hardcoded list, allowed any receiver *spelled* conn, and skipped the call
+#     entirely when the callable was passed as a keyword argument;
+#   - test_pure_dispatch_packages_never_reference_the_retry_helper was a
+#     substring scan of six directories;
+#   - test_no_dispatch_path_is_wrapped_in_retry grepped one file's text for four
+#     words, and would have fired on a mention in a comment.
 
 
 # ---------------------------------------------------------------------------
@@ -292,18 +117,15 @@ _WRITER = """\
 import sqlite3, sys, time
 sys.path.insert(0, {src!r})
 from voscus.db.store import connect_db
-from voscus.db.busy_retry import run_db_only_with_retry
 
 conn = connect_db({db!r})
 tag = sys.argv[1]
 written = 0
 for i in range(40):
-    def write():
-        with conn:
-            conn.execute(
-                "INSERT INTO contended (owner, n) VALUES (?, ?)", (tag, i)
-            )
-    run_db_only_with_retry(write)
+    with conn:
+        conn.execute(
+            "INSERT INTO contended (owner, n) VALUES (?, ?)", (tag, i)
+        )
     written += 1
 conn.close()
 print(written)
@@ -314,6 +136,14 @@ def test_two_processes_contending_on_shared_volume(tmp_path):
     """Two real processes writing the same file must both complete.
 
     Without WAL and busy_timeout this is where 'database is locked' appears.
+
+    Scope, stated plainly: this exercises the **substrate** — WAL plus
+    ``busy_timeout`` — and deliberately does **not** exercise the application
+    retry path. With the configured 5 s timeout two short writes simply
+    serialise inside SQLite and the retry loop is never entered, so a test at
+    this level cannot honestly claim to prove anything about it. The production
+    retry path is proven in ``tests/test_retry_runtime_semantics.py``, which
+    forces real contention with a deliberately short timeout.
     """
     db = tmp_path / "contended.db"
     setup = connect_db(str(db))

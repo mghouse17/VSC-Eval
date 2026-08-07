@@ -16,8 +16,15 @@ services:
       # operator-provided .env file or the shell environment. Empty means
       # the corresponding feature is unavailable.
       VOSCUS_ADMIN_KEY: ${VOSCUS_ADMIN_KEY:-}
+      # Named operators (``operator_id=credential,...``). Approval commands go
+      # through the authenticated API rather than the database, so without this
+      # the only way to administer approvals against this stack is the shared
+      # legacy admin key, which carries no individual provenance.
+      VOSCUS_OPERATOR_KEYS: ${VOSCUS_OPERATOR_KEYS:-}
       VOSCUS_AGENT_KEYS: ${VOSCUS_AGENT_KEYS:-}
       VOSCUS_GITHUB_WEBHOOK_SECRET: ${VOSCUS_GITHUB_WEBHOOK_SECRET:-}
+      VOSCUS_GITHUB_TOKEN: ${VOSCUS_GITHUB_TOKEN:-}
+      VOSCUS_GITHUB_ALLOWED_REPOSITORIES: ${VOSCUS_GITHUB_ALLOWED_REPOSITORIES:-}
     volumes:
       - voscus_data:/app/data
       # Long syntax + create_host_path: false — a missing ./policies fails
@@ -71,6 +78,12 @@ services:
     environment:
       VOSCUS_DB_PATH: /app/data/voscus.db
       VOSCUS_ENV: ${VOSCUS_ENV:-local}
+      # Automatic UNKNOWN reconciliation uses the same read-only verifier
+      # configuration as the provider gateway. Without both values, stranded
+      # lease sweeping remains active but provider evidence checks stay disabled.
+      VOSCUS_GITHUB_TOKEN: ${VOSCUS_GITHUB_TOKEN:-}
+      VOSCUS_GITHUB_ALLOWED_REPOSITORIES: ${VOSCUS_GITHUB_ALLOWED_REPOSITORIES:-}
+      VOSCUS_GITHUB_API_BASE: ${VOSCUS_GITHUB_API_BASE:-https://api.github.com}
     volumes:
       # The SAME named volume as the web service: both processes work on one
       # database file, which is the entire point of the substrate work.

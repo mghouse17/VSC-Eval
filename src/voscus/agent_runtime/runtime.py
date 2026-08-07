@@ -24,15 +24,12 @@ from uuid import uuid4
 
 from voscus.approvals.authorization import (
     ApprovalPolicyMismatchError,
-    ConsumedApproval,
     assert_action_matches_approved,
-    consume_approval_for_execution,
     load_approval_binding,
     recover_consumed_approval,
     verify_approval_is_authorizable,
 )
 from voscus.capabilities import ActorIdentity
-from voscus.db.busy_retry import run_db_only_with_retry
 from voscus.db.operation_ledger import (
     ClaimResult,
     LedgerRow,
@@ -56,6 +53,13 @@ from voscus.db import domain_store
 from voscus.db.store import append_audit_event
 from voscus.domain_model.enums import ExecutionStatus
 from voscus.engine.types import FinalDecision
+from voscus.retry_safe import claim_execution, claim_execution_with_approval
+from voscus.retry_safe.errors import ExecutionReplayConflictError
+from voscus.retry_safe.models import (
+    ApprovalClaimRequest,
+    ExecutionClaimRequest,
+    RetryPolicy,
+)
 from voscus.agent_runtime.approval_waiter import ApprovalWaiter
 from voscus.agent_runtime.connectors import RuntimeConnector
 from voscus.agent_runtime.errors import (
@@ -135,11 +139,16 @@ class AgentRuntime:  # pylint: disable=too-many-instance-attributes
         heartbeat_interval_seconds: float = 60.0,
         heartbeat_lease_seconds: int = 300,
         heartbeat_connection_factory: ConnectionFactory | None = None,
+        retry_policy: RetryPolicy,
     ) -> None:
         self._db = db_service
         self._executions = execution_service
         self._conn: sqlite3.Connection = execution_service.connection
         self._executor_id = executor_id
+        # Required, never defaulted: an implicit default would silently diverge
+        # from a tuned deployment, and reading configuration here would put a
+        # secret-materializing import back on the retry path.
+        self._retry_policy = retry_policy
         self._approval_timeout = approval_timeout
         self._approval_poll_interval = approval_poll_interval
         self._waiter = waiter or ApprovalWaiter(self._conn)
@@ -582,33 +591,51 @@ class AgentRuntime:  # pylint: disable=too-many-instance-attributes
         )
         return approval_id
 
+    def _claim_request(  # pylint: disable=too-many-arguments
+        self, connector: RuntimeConnector, capability: Any, actor: ActorIdentity,
+        context: RuntimeContext, *, action_id: str, decision_id: str,
+        approval_id: str | None, request_id: str, operation_key: str,
+    ) -> ExecutionClaimRequest:
+        """Resolve the connector and capability to scalars for the claim boundary.
+
+        This is the whole of the adapter: everything behaviour-bearing —
+        connector, capability, actor, context — is reduced to identifiers HERE,
+        outside any retry, so nothing reachable from a retried attempt can
+        dispatch. ``capability_ids`` is a polymorphic call into connector
+        implementations, which is precisely why it must not happen inside the
+        retried transaction.
+        """
+        capability_id, operation_id = connector.capability_ids(capability)
+        return ExecutionClaimRequest(
+            action_id=action_id, decision_id=decision_id, approval_id=approval_id,
+            executor_type=_EXECUTOR_TYPE, executor_id=self._executor_id,
+            request_id=request_id, operation_key=operation_key,
+            connector_name=connector.name, capability_id=capability_id,
+            operation_id=operation_id, actor_id=actor.actor_id,
+            session_id=context.session_id, run_id=context.run_id,
+            project_id=getattr(context, "project_id", None),
+        )
+
     def _claim_execution(  # pylint: disable=too-many-arguments
         self, connector: RuntimeConnector, capability: Any, actor: ActorIdentity,
         context: RuntimeContext, *, action_id: str, decision_id: str,
         approval_id: str | None, request_id: str, operation_key: str,
     ) -> str:
-        """Create and authorize the execution row. Returns its id."""
-        capability_id, operation_id = connector.capability_ids(capability)
-        created = self._executions.create_execution_checked(
-            action_id=action_id, decision_id=decision_id, approval_id=approval_id,
-            executor_type=_EXECUTOR_TYPE, executor_id=self._executor_id,
-            request_id=request_id, session_id=context.session_id, run_id=context.run_id,
-            project_id=getattr(context, "project_id", None),
-            idempotency_key=operation_key,
-            metadata={"connector": connector.name, "capability_id": capability_id,
-                      "operation_id": operation_id},
-            actor=actor.actor_id,
+        """Create and authorize the execution row. Returns its id.
+
+        The non-retried path. It shares ``claim_execution`` with the retried
+        approval path, so metadata, replay handling and authorization ordering
+        cannot drift between the two.
+        """
+        request = self._claim_request(
+            connector, capability, actor, context, action_id=action_id,
+            decision_id=decision_id, approval_id=approval_id,
+            request_id=request_id, operation_key=operation_key,
         )
-        execution = created.execution
-        if not created.replayed:
-            self._executions.authorize_execution(
-                execution.execution_id, actor=actor.actor_id, request_id=request_id
-            )
-        elif execution.status is not ExecutionStatus.AUTHORIZED:
-            raise OperationInProgressError(
-                detail=f"execution replay is already {execution.status.value}"
-            )
-        return execution.execution_id
+        try:
+            return claim_execution(self._conn, request).execution_id
+        except ExecutionReplayConflictError as exc:
+            raise OperationInProgressError(detail=str(exc)) from exc
 
     def _claim_with_approval(  # pylint: disable=too-many-arguments,too-many-locals
         self, connector: RuntimeConnector, assessment: Any, evaluation: Any,
@@ -668,40 +695,31 @@ class AgentRuntime:  # pylint: disable=too-many-instance-attributes
                 decision_id=decision_id, consumed_approval=consumed,
             )
 
-        def _claim() -> tuple[str, ConsumedApproval]:
-            with owned_transaction(self._conn):
-                execution_id = self._claim_execution(
-                    connector, _PendingCapabilityIds(capability_id), actor, context,
-                    action_id=action_id, decision_id=decision_id,
-                    approval_id=approval_id, request_id=request_id,
-                    operation_key=operation_key,
-                )
-                consumed = consume_approval_for_execution(
-                    self._conn,
-                    approval_id=approval_id,
-                    decision_id=decision_id,
-                    action_id=action_id,
-                    capability_id=capability_id,
-                    execution_id=execution_id,
-                    active_policy_version=policy_version,
-                )
-                append_audit_event(
-                    self._conn,
-                    event_type="approval_authorization_consumed",
-                    actor_type="system", actor_id=self._executor_id,
-                    action_id=action_id, decision_id=decision_id,
-                    escalation_id=approval_id, execution_id=execution_id,
-                    metadata={"audit_schema_version": "1.0",
-                              **consumed.audit_summary()},
-                )
-                return execution_id, consumed
+        # Everything behaviour-bearing is resolved to scalars BEFORE the retry.
+        # The retried region can then see only inert data and the connection.
+        claim_request = ApprovalClaimRequest(
+            execution=self._claim_request(
+                connector, _PendingCapabilityIds(capability_id), actor, context,
+                action_id=action_id, decision_id=decision_id,
+                approval_id=approval_id, request_id=request_id,
+                operation_key=operation_key,
+            ),
+            active_policy_version=policy_version,
+        )
+        try:
+            claim = claim_execution_with_approval(
+                self._conn, claim_request, self._retry_policy
+            )
+        except ExecutionReplayConflictError as exc:
+            raise OperationInProgressError(detail=str(exc)) from exc
 
-        execution_id, consumed = run_db_only_with_retry(_claim)
+        # Minted only after that transaction COMMITTED: a capability created
+        # earlier would survive a rolled-back consumption.
         capability = connector.issue_approver_capability(
             assessment, evaluation, action_id=action_id,
-            decision_id=decision_id, consumed_approval=consumed,
+            decision_id=decision_id, consumed_approval=claim.consumed,
         )
-        return execution_id, capability
+        return claim.execution_id, capability
 
     def _run_and_report(  # pylint: disable=too-many-arguments
         self, connector: RuntimeConnector, request: Any, capability: Any,

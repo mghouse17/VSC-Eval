@@ -37,6 +37,9 @@ from voscus.github_gateway.models import (
     UpdatePullRequest,
     UpdateRepositoryContent,
     WORKFLOW_CORRELATION_INPUT,
+    CorrelationTrailerError,
+    apply_correlation_trailer,
+    canonical_commit_message,
 )
 from voscus.github_gateway.observations import GitHubObservation, observe
 
@@ -44,6 +47,10 @@ __all__ = ["GitHubAssessment", "assess"]
 
 _MERGE_METHODS = {"merge", "squash", "rebase"}
 _PR_STATES = {"open", "closed"}
+_OBJECT_ID = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
+# A well-formed stand-in used only to prove, before dispatch, that the real
+# correlation will fit and that the caller left room for it.
+_SPECIMEN_CORRELATION = "vc_" + "0" * 64
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -112,6 +119,19 @@ def _validate_structural(  # pylint: disable=too-many-branches
         repository.validate_content_path(request.path)
         repository.validate_branch(request.branch)
         _require(request.message, "message")
+        # The commit message must survive the governed trailer transformation:
+        # canonicalizable, non-empty, free of the reserved trailer, and short
+        # enough that appending the correlation still fits.
+        try:
+            apply_correlation_trailer(
+                canonical_commit_message(request.message), _SPECIMEN_CORRELATION,
+            )
+        except CorrelationTrailerError as exc:
+            raise InvalidRequestError(detail=str(exc)) from exc
+        if request.expected_sha is not None and not _OBJECT_ID.fullmatch(
+            request.expected_sha
+        ):
+            raise InvalidRequestError(detail="expected_sha must be a Git object id")
         if len(request.content) > config.max_content_bytes:
             raise ContentTooLargeError()
     elif isinstance(request, TriggerWorkflow):
@@ -145,6 +165,20 @@ def _validate_post_observation(request: GitHubRequest, observation: GitHubObserv
         )
     if isinstance(request, CreatePullRequest) and signals.get("head_sha_stale"):
         raise InvalidRequestError(detail="the pull-request head does not match expected_head_sha")
+    if isinstance(request, UpdatePullRequest):
+        # Fail closed rather than degrading to field-only matching. Without a
+        # well-formed observed head there is nothing to bind the capability to
+        # and nothing for recovery to require, so the operation must not run.
+        if signals.get("status_unknown"):
+            raise ObservationUnavailableError(
+                detail="the pull-request state could not be verified"
+            )
+        if not _OBJECT_ID.fullmatch(
+            str(observation.expected_remote.get("observed_head_sha") or "")
+        ):
+            raise ObservationUnavailableError(
+                detail="the pull request reported no usable head commit"
+            )
     if isinstance(request, UpdateRepositoryContent):
         if signals.get("overwrite") and request.expected_sha is None:
             raise ExpectedShaRequiredError()

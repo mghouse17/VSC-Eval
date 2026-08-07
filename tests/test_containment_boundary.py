@@ -103,7 +103,9 @@ def test_control_network_is_internal_and_provider_network_excludes_agent():
     assert "provider_egress" in overlay["services"]["voscus-git-transport"]["networks"]
     assert "provider_egress" not in overlay["services"]["voscus-agent-sandbox"]["networks"]
     assert "provider_egress" not in overlay["services"]["voscus-production-agent"]["networks"]
-    assert overlay["services"]["voscus-reconciler"]["network_mode"] == "none"
+    reconciler = overlay["services"]["voscus-reconciler"]
+    assert reconciler["networks"] == ["provider_egress"]
+    assert "broker_mesh" not in reconciler["networks"]
 
 
 def test_only_broker_gets_workspace_and_provider_credentials():
@@ -124,6 +126,12 @@ def test_only_broker_gets_workspace_and_provider_credentials():
     assert "operator_keys" in gateway["secrets"]
     assert "VOSCUS_WORKSPACE_ROOT" not in gateway["environment"]
     assert all("/workspace" not in str(mount) for mount in gateway["volumes"])
+    reconciler = overlay["services"]["voscus-reconciler"]
+    assert "github_token" in reconciler["secrets"]
+    assert reconciler["environment"]["VOSCUS_GITHUB_TOKEN_FILE"] == (
+        "/run/secrets/github_token"
+    )
+    assert all("/workspace" not in str(mount) for mount in reconciler.get("volumes", []))
     assert "voscus_workspace:/workspace" in git_transport["volumes"]
     assert "voscus_git_metadata:/workspace/.git" in git_transport["volumes"]
     assert "voscus_git_metadata:/workspace/.git:ro" not in git_transport["volumes"]

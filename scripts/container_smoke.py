@@ -28,6 +28,7 @@ import sys
 import tempfile
 import traceback
 from pathlib import Path
+from voscus.retry_policy import retry_policy_from_config
 
 
 def _check(label: str, fn) -> None:
@@ -176,6 +177,7 @@ def check_guarded_filesystem_via_runtime(db_path: str, workspace: str) -> None:
         runtime = AgentRuntime(
             DatabaseService(conn), ExecutionService(conn),
             approval_timeout=5.0, approval_poll_interval=0.2,
+            retry_policy=retry_policy_from_config(),
         )
         connector = FilesystemRuntimeConnector(config)
         actor = ActorIdentity(actor_type="agent", actor_id="smoke-agent")

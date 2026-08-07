@@ -8,7 +8,12 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from tests.github_gateway_support import FakeTransport, make_config, pr_json
+from tests.github_gateway_support import (
+    HEAD_SHA,
+    FakeTransport,
+    make_config,
+    pr_json,
+)
 from voscus.app import create_app
 from voscus.config import Config
 from voscus.github_gateway.auth import GitHubCredential
@@ -74,18 +79,112 @@ def test_delete_branch_verifies_success_from_absence_and_failure_from_same_sha()
     assert _assert_attested(present, failed).outcome == "failed"
 
 
-def test_pull_request_update_and_merge_have_operation_specific_proof():
-    update_transport = FakeTransport().route(
+def _update_pr_context(**overrides):
+    desired = {
+        "pull_number": 7, "expected_head_sha": HEAD_SHA, "state": "closed",
+        "base": "release", "title_requested": True, "body_requested": True,
+        "title_sha256": _digest("new title"), "body_sha256": _digest("new body"),
+    }
+    desired.update(overrides)
+    return _context("update_pull_request", desired)
+
+
+def _update_pr_transport(**pull_overrides):
+    return FakeTransport().route(
         "GET", "/pulls/7", 200,
         {**pr_json(number=7, state="closed", base="release"),
-         "title": "new title", "body": "new body"},
+         "title": "new title", "body": "new body", **pull_overrides},
     )
-    update = _context("update_pull_request", {
-        "pull_number": 7, "state": "closed", "base": "release",
-        "title_requested": True, "body_requested": True,
-        "title_sha256": _digest("new title"), "body_sha256": _digest("new body"),
-    })
-    assert _assert_attested(_verifier(update_transport), update).state["matched_fields"] == 4
+
+
+def test_pull_request_update_and_merge_have_operation_specific_proof():
+    observed = _assert_attested(
+        _verifier(_update_pr_transport()), _update_pr_context(),
+    )
+    assert observed.state["matched_fields"] == 4
+    assert observed.state["head_sha"] == HEAD_SHA
+    # Every requested field matches on the head we observed, and that is still
+    # only final-state evidence: nothing here says Voscus made the change.
+    assert observed.attribution == "final_state_only"
+
+
+def test_pull_request_update_requires_the_head_it_observed():
+    """Missing or moved head data must not degrade to matching fields alone."""
+    verifier = _verifier(_update_pr_transport())
+    assert verifier.inspect(_update_pr_context(expected_head_sha=None)) is None
+    assert verifier.inspect(_update_pr_context(expected_head_sha="abc")) is None
+    moved = _verifier(_update_pr_transport(head={"sha": "b" * 40}))
+    assert moved.inspect(_update_pr_context()) is None
+
+
+def test_a_third_party_producing_the_requested_fields_is_not_attributed():
+    """The confounder this classification exists to describe.
+
+    Someone else sets exactly the title, body, state and base that were
+    requested, on the same unmoved head. The remote state is indistinguishable
+    from success, so the verifier reports it — and labels it as evidence an
+    operator must judge, never as correlation.
+    """
+    observed = _verifier(_update_pr_transport()).inspect(_update_pr_context())
+    assert observed is not None
+    assert observed.attribution == "final_state_only"
+    assert observed.attribution != "operation_correlated"
+
+
+def test_merge_and_delete_prove_a_transition_not_an_author():
+    """Both observe a real pre-state change and still cannot name who caused it."""
+    merged = _assert_attested(
+        _verifier(FakeTransport().route(
+            "GET", "/pulls/7", 200,
+            {**pr_json(number=7, head="abc"), "merged": True},
+        )),
+        _context("merge_pull_request", {
+            "pull_number": 7, "expected_head_sha": "abc", "merge_method": "squash",
+        }),
+    )
+    assert merged.attribution == "preflight_transition"
+
+    deleted = _assert_attested(
+        _verifier(FakeTransport()),
+        _context("delete_branch", {"branch": "feature", "expected_sha": "abc"}),
+    )
+    assert deleted.attribution == "preflight_transition"
+
+
+def test_a_branch_still_at_its_pre_dispatch_sha_is_never_auto_resolvable():
+    """``effect_absent`` is an observation, not a conclusion.
+
+    The delete could have succeeded and a third party recreated the branch at
+    the same SHA, so the failure this reports is not proven history.
+    """
+    observed = _assert_attested(
+        _verifier(FakeTransport().route(
+            "GET", "/branches/feature", 200, {"commit": {"sha": "abc"}},
+        )),
+        _context(
+            "delete_branch", {"branch": "feature", "expected_sha": "abc"},
+            outcome="failed",
+        ),
+    )
+    assert observed.outcome == "failed"
+    assert observed.attribution == "effect_absent"
+
+
+def test_a_relabelled_descriptor_is_refused():
+    """A digest issued for one classification cannot be resubmitted as another.
+
+    The digest recomputes from the fresh observation and would still match, so
+    the attribution field has to be compared in its own right.
+    """
+    verifier = _verifier(_update_pr_transport())
+    context = _update_pr_context()
+    honest = verifier.inspect(context).descriptor()
+    assert verifier(evidence=honest, context=context) == "github-read-verifier-v1"
+    forged = {**honest, "attribution": "operation_correlated"}
+    assert verifier(evidence=forged, context=context) is None
+
+
+def test_merge_still_binds_its_head():
 
     merge_transport = FakeTransport().route(
         "GET", "/pulls/7", 200,
@@ -195,21 +294,7 @@ def test_workflow_correlation_recovery_refuses_zero_or_multiple_matches(runs):
     assert _verifier(transport).inspect(context) is None
 
 
-def test_content_and_release_verification_compare_safe_desired_state():
-    content = b"verified bytes"
-    content_transport = FakeTransport().route(
-        "GET", "/contents/docs/n.md", 200,
-        {"encoding": "base64", "content": base64.b64encode(content).decode()},
-    )
-    update = _context("update_repository_content", {
-        "path": "docs/n.md", "branch": "main",
-        "content_sha256": _digest(content), "content_bytes": len(content),
-        "expected_sha": None,
-    })
-    assert _assert_attested(_verifier(content_transport), update).state[
-        "content_sha256"
-    ] == _digest(content)
-
+def test_release_verification_compares_safe_desired_state():
     release_transport = FakeTransport().route(
         "GET", "/releases/tags/v1", 200,
         {"id": 9, "tag_name": "v1", "target_commitish": "abc",
@@ -219,7 +304,11 @@ def test_content_and_release_verification_compare_safe_desired_state():
         "tag_name": "v1", "target_commitish": "abc",
         "draft": False, "prerelease": True,
     })
-    assert _assert_attested(_verifier(release_transport), release).state["id"] == 9
+    observed = _assert_attested(_verifier(release_transport), release)
+    assert observed.state["id"] == 9
+    # The preflight refuses only a KNOWN duplicate tag, so absence was never
+    # proven and a pre-existing identical release is indistinguishable.
+    assert observed.attribution == "final_state_only"
 
 
 def test_ambiguous_unsupported_or_mismatched_evidence_is_never_attested():

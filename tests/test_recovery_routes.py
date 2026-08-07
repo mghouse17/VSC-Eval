@@ -9,10 +9,13 @@ import sqlite3
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
+
 from tests.factories import make_action, make_policy_set
 from voscus.app import create_app
 from voscus.config import Config
 from voscus.db import domain_store
+from voscus.db.lifecycle_service import SessionRunLifecycleService
 from voscus.db.operation_ledger import (
     LedgerStatus,
     claim,
@@ -341,6 +344,352 @@ def test_github_external_scope_is_distinct_from_canonical_execution_project():
     assert refs == [github_ledger.recovery_reference(row)]
 
 
+# ---------------------------------------------------------------------------
+# Scoped, lifecycle-linked unified work on the operator path
+# ---------------------------------------------------------------------------
+#
+# ``_candidate`` compared the operation ledger's project SCOPE string with
+# ``executions.project_id``, a canonical lifecycle project UUID. Because the list
+# route never calls ``_candidate``, scoped unified UNKNOWN work was visible to an
+# operator but could not be inspected or resolved — unresolvable through the API
+# in any scoped deployment. Selection now goes through the ``api_project_scopes``
+# bridge, exactly as ``GitHubAutomaticRecovery.due_candidates`` does.
+
+
+def _seed_scoped_lifecycle(app, *, agent_id="agent-1", scope="scoped-project", key):
+    """A scoped, lifecycle-linked unified UNKNOWN row.
+
+    Session, run and the scope-to-UUID bridge row are all written by
+    ``SessionRunLifecycleService`` — the production writer — so the two
+    namespaces relate exactly as they do on a real request rather than by an
+    assertion made here.
+    """
+    db = app.config["VOSCUS_DB_SERVICE"]
+    executions = app.config["VOSCUS_EXECUTION_SERVICE"]
+    conn = db.connection
+    lifecycle = SessionRunLifecycleService(conn)
+    with conn:
+        session, _ = lifecycle.start_session(
+            agent_id=agent_id, project_scope=scope, agent_name="agent",
+            metadata={}, operation_key=f"{key}-session",
+        )
+        run, _ = lifecycle.start_run(
+            session.session_id, agent_id=agent_id, project_scope=scope,
+            objective="recovery", metadata={}, operation_key=f"{key}-run",
+        )
+    action = make_action(id=uuid4(), agent_id=agent_id)
+    evaluation = evaluate_action(action=action, policy_set=make_policy_set())
+    action_id, decision_id, _ = db.persist_evaluation(
+        action, evaluation, request_id=f"seed-{key}"
+    )
+    with conn:
+        domain_store.link_action_hierarchy(
+            conn, action_id, project_id=session.project_id,
+            session_id=session.session_id, run_id=run.run_id,
+        )
+        domain_store.link_decision_hierarchy(
+            conn, decision_id, project_id=session.project_id,
+            session_id=session.session_id, run_id=run.run_id,
+        )
+    execution = executions.create_execution(
+        action_id=action_id, decision_id=decision_id,
+        project_id=session.project_id, session_id=session.session_id,
+        run_id=run.run_id, executor_type="test", executor_id="worker",
+        request_id=f"exec-{key}", idempotency_key=key, actor=agent_id,
+    )
+    executions.authorize_execution(execution.execution_id, actor=agent_id)
+    executions.start_execution(execution.execution_id, actor=agent_id)
+    executions.mark_execution_unknown(execution.execution_id, actor=agent_id)
+    with conn:
+        row = claim(
+            conn, principal_id=agent_id, project_id=scope,
+            operation="agent_runtime:test", idempotency_key=key,
+            request_fingerprint=f"fingerprint-{key}", actor_id=agent_id,
+            lease_owner="dead-worker",
+        ).row
+        row = transition(
+            conn, row, to_status=LedgerStatus.EVALUATED,
+            expected_fencing_token=row.fencing_token,
+            action_id=action_id, decision_id=decision_id, policy_outcome="ALLOW",
+        )
+        row = transition(
+            conn, row, to_status=LedgerStatus.EXECUTION_CLAIMED,
+            expected_fencing_token=row.fencing_token,
+            execution_id=execution.execution_id,
+        )
+        row = transition(
+            conn, row, to_status=LedgerStatus.UNKNOWN,
+            expected_fencing_token=row.fencing_token,
+            external_state_evidence={"source": "test-provider", "request_id": "safe"},
+        )
+    return SimpleNamespace(
+        row=row, scope=scope, project_id=session.project_id,
+        session_id=session.session_id, run_id=run.run_id,
+        action_id=action_id, execution_id=execution.execution_id,
+    )
+
+
+def _resolve_payload():
+    """A well-formed operator resolution, so a 404 can only mean selection."""
+    return {
+        "outcome": "succeeded",
+        "reason": "reviewed provider state",
+        "evidence": {
+            "source": "test-provider",
+            "reference": "request/verified",
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "digest": hashlib.sha256(b"scoped-state").hexdigest(),
+            "attribution": "final_state_only",
+        },
+    }
+
+
+def test_scoped_unified_unknown_can_be_inspected_and_resolved():
+    """The Gate 3.4 repair: scoped unified work is no longer list-only."""
+    app = create_app(RecoveryConfig)
+    seeded = _seed_scoped_lifecycle(app, key="scoped-unified-key")
+    # The premise: the two namespaces really are different values.
+    assert seeded.row.project_id == "scoped-project"
+    assert seeded.project_id != "scoped-project"
+    client = app.test_client()
+    headers = _headers(project="scoped-project")
+    reference = recovery_reference(seeded.row)
+
+    listed = client.get("/recovery/operations", headers=headers)
+    assert listed.status_code == 200
+    assert [item["operation_ref"] for item in listed.get_json()["operations"]] == [
+        reference
+    ]
+
+    inspected = client.get(f"/recovery/operations/{reference}", headers=headers)
+    assert inspected.status_code == 200, inspected.get_json()
+    assert inspected.get_json()["execution_id"] == seeded.execution_id
+
+    resolved = client.post(
+        f"/recovery/operations/{reference}/resolve",
+        headers=headers, json=_resolve_payload(),
+    )
+    assert resolved.status_code == 200, resolved.get_json()
+    assert resolved.get_json()["execution_status"] == "succeeded"
+    execution = app.config["VOSCUS_DB_SERVICE"].connection.execute(
+        "SELECT status FROM executions WHERE execution_id = ?",
+        (seeded.execution_id,),
+    ).fetchone()
+    assert execution[0] == "succeeded"
+
+
+def _break_action_project(conn, seeded, other_project):
+    conn.execute(
+        "UPDATE actions SET project_id = ? WHERE action_id = ?",
+        (other_project, seeded.action_id),
+    )
+
+
+def _break_action_session(conn, seeded, _other_project):
+    conn.execute(
+        "UPDATE actions SET session_id = NULL WHERE action_id = ?",
+        (seeded.action_id,),
+    )
+
+
+def _break_action_run(conn, seeded, _other_project):
+    conn.execute(
+        "UPDATE actions SET run_id = NULL WHERE action_id = ?", (seeded.action_id,),
+    )
+
+
+def _break_cross_project(conn, seeded, other_project):
+    for table, column, value in (
+        ("executions", "execution_id", seeded.execution_id),
+        ("actions", "action_id", seeded.action_id),
+        ("sessions", "session_id", seeded.session_id),
+        ("runs", "run_id", seeded.run_id),
+    ):
+        conn.execute(
+            f"UPDATE {table} SET project_id = ? WHERE {column} = ?",
+            (other_project, value),
+        )
+
+
+def _break_project_null_with_lifecycle(conn, seeded, _other_project):
+    """Both project columns NULL while session and run are set.
+
+    A ``NULL == NULL`` shortcut in the invariant would admit this.
+    """
+    conn.execute(
+        "UPDATE executions SET project_id = NULL WHERE execution_id = ?",
+        (seeded.execution_id,),
+    )
+    conn.execute(
+        "UPDATE actions SET project_id = NULL WHERE action_id = ?", (seeded.action_id,),
+    )
+
+
+def _break_session_owner(conn, seeded, _other_project):
+    conn.execute(
+        "UPDATE sessions SET owner_agent_id = 'agent-2' WHERE session_id = ?",
+        (seeded.session_id,),
+    )
+
+
+def _break_session_scope(conn, seeded, _other_project):
+    conn.execute(
+        "UPDATE sessions SET project_scope = 'elsewhere' WHERE session_id = ?",
+        (seeded.session_id,),
+    )
+
+
+def _break_execution_session(conn, seeded, _other_project):
+    """The mirror of ``_break_action_session``: the other side is NULL."""
+    conn.execute(
+        "UPDATE executions SET session_id = NULL WHERE execution_id = ?",
+        (seeded.execution_id,),
+    )
+
+
+def _break_run_project(conn, seeded, other_project):
+    conn.execute(
+        "UPDATE runs SET project_id = ? WHERE run_id = ?",
+        (other_project, seeded.run_id),
+    )
+
+
+def _break_run_owner(conn, seeded, _other_project):
+    conn.execute(
+        "UPDATE runs SET owner_agent_id = 'agent-2' WHERE run_id = ?",
+        (seeded.run_id,),
+    )
+
+
+def _break_bridge(conn, seeded, _other_project):
+    """Remove the only sanctioned crossing between the two namespaces."""
+    conn.execute(
+        "DELETE FROM api_project_scopes WHERE project_scope = ?", (seeded.scope,),
+    )
+
+
+_OPERATOR_NEGATIVES = {
+    "action project differs": _break_action_project,
+    "action has no session": _break_action_session,
+    "action has no run": _break_action_run,
+    "lifecycle is in another project": _break_cross_project,
+    "project null while session and run are set": _break_project_null_with_lifecycle,
+    "session owned by another principal": _break_session_owner,
+    "session opened under another scope": _break_session_scope,
+    "execution has no session while the action does": _break_execution_session,
+    "run project differs": _break_run_project,
+    "run owned by another principal": _break_run_owner,
+    "scope is not bridged to any project": _break_bridge,
+}
+
+
+@pytest.mark.parametrize("description", sorted(_OPERATOR_NEGATIVES))
+def test_one_broken_link_hides_the_scoped_row_from_inspect_and_resolve(description):
+    """Same expected-outcome table as the automatic path, its own ledger.
+
+    ``due_candidates`` reads ``github_gateway_requests`` and ``_candidate`` reads
+    the unified operation ledger, so the row cannot be shared — only the shapes
+    and their expected verdicts are. Each case changes exactly one thing about an
+    otherwise eligible row.
+    """
+    app = create_app(RecoveryConfig)
+    seeded = _seed_scoped_lifecycle(app, key="scoped-negative-key")
+    other = Project(name="another-lifecycle-project")
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+    with conn:
+        domain_store.insert_project(conn, other)
+        _OPERATOR_NEGATIVES[description](conn, seeded, other.project_id)
+
+    headers = _headers(project=seeded.scope)
+    reference = recovery_reference(seeded.row)
+    client = app.test_client()
+    assert client.get(
+        f"/recovery/operations/{reference}", headers=headers
+    ).status_code == 404, description
+    assert client.post(
+        f"/recovery/operations/{reference}/resolve", headers=headers,
+        json=_resolve_payload(),
+    ).status_code == 404, description
+    execution = conn.execute(
+        "SELECT status FROM executions WHERE execution_id = ?",
+        (seeded.execution_id,),
+    ).fetchone()
+    assert execution[0] == "unknown", description
+
+
+def test_scoped_unified_recovery_is_still_cross_principal_isolated():
+    """Bridging the namespaces must not widen who may act on a row."""
+    app = create_app(RecoveryConfig)
+    seeded = _seed_scoped_lifecycle(app, key="scoped-isolation-key")
+    reference = recovery_reference(seeded.row)
+    client = app.test_client()
+    # Right scope, wrong agent credential.
+    assert client.get(
+        f"/recovery/operations/{reference}",
+        headers=_headers(agent_key="agent-two-key", project=seeded.scope),
+    ).status_code == 404
+    # Right agent, wrong scope.
+    assert client.get(
+        f"/recovery/operations/{reference}",
+        headers=_headers(project="some-other-scope"),
+    ).status_code == 404
+
+
+def test_legacy_uuid_valued_scope_remains_operator_recoverable():
+    """Pre-024 rows lose *automatic* eligibility, not operator recovery.
+
+    ``024_github_gateway_scope.sql`` backfilled the gateway scope column from the
+    UUID namespace, so a migrated database can hold rows whose scope is a
+    lifecycle UUID. ``due_candidates`` now excludes them — no bridge row is ever
+    keyed by a UUID — which is only acceptable because an operator can still
+    reach them by supplying that UUID as the project scope. That claim is proved
+    here rather than asserted in a report.
+    """
+    app = create_app(RecoveryConfig)
+    db = app.config["VOSCUS_DB_SERVICE"]
+    executions = app.config["VOSCUS_EXECUTION_SERVICE"]
+    project = Project(name="pre-024-lifecycle-project")
+    action = make_action(id=uuid4(), agent_id="agent-1")
+    evaluation = evaluate_action(action=action, policy_set=make_policy_set())
+    action_id, decision_id, _ = db.persist_evaluation(
+        action, evaluation, request_id="seed-legacy-scope"
+    )
+    with db.connection:
+        domain_store.insert_project(db.connection, project)
+        domain_store.link_action_hierarchy(
+            db.connection, action_id, project_id=project.project_id,
+            session_id=None, run_id=None,
+        )
+    execution = executions.create_execution(
+        action_id=action_id, decision_id=decision_id,
+        project_id=project.project_id, executor_type="github_gateway",
+        executor_id="dead-gateway", request_id="exec-legacy-scope",
+        idempotency_key="legacy-scope-key", actor="agent-1",
+    )
+    executions.authorize_execution(execution.execution_id, actor="agent-1")
+    executions.start_execution(execution.execution_id, actor="agent-1")
+    executions.mark_execution_unknown(execution.execution_id, actor="agent-1")
+    row = _seed_github_row(
+        app, project_id=project.project_id, key="legacy-scope-key",
+        linked_row=SimpleNamespace(
+            action_id=action_id, decision_id=decision_id,
+            execution_id=execution.execution_id,
+        ),
+    )
+
+    headers = _headers(project=project.project_id)
+    client = app.test_client()
+    listed = client.get("/recovery/operations", headers=headers)
+    assert listed.status_code == 200
+    reference = github_ledger.recovery_reference(row)
+    assert [item["operation_ref"] for item in listed.get_json()["operations"]] == [
+        reference
+    ]
+    inspected = client.get(f"/recovery/operations/{reference}", headers=headers)
+    assert inspected.status_code == 200, inspected.get_json()
+    assert inspected.get_json()["execution_id"] == execution.execution_id
+
+
 def test_reconcile_expired_github_post_dispatch_quarantines_without_dispatch():
     app = create_app(RecoveryConfig)
     row = _seed_github_row(app, status="executing")
@@ -393,6 +742,7 @@ def test_resolve_linked_github_unknown_updates_execution_and_gateway_atomically(
                 "source": "github-read-api", "reference": "request/123",
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "digest": hashlib.sha256(b"github-state").hexdigest(),
+                "attribution": "final_state_only",
             },
         },
         headers=_headers(),
@@ -440,6 +790,7 @@ def test_github_resolution_rolls_back_execution_if_gateway_finalization_fails(
                 "source": "github-read-api", "reference": "request/rollback",
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "digest": hashlib.sha256(b"github-state").hexdigest(),
+                "attribution": "final_state_only",
             },
         },
         headers=_headers(),
@@ -642,6 +993,7 @@ def test_resolve_updates_execution_and_ledger_atomically_with_bounded_evidence()
         "reference": "provider/request/123",
         "observed_at": datetime.now(timezone.utc).isoformat(),
         "digest": hashlib.sha256(b"provider-result").hexdigest(),
+        "attribution": "final_state_only",
     }
     response = app.test_client().post(
         f"/recovery/operations/{recovery_reference(row)}/resolve",
@@ -694,6 +1046,7 @@ def test_resolve_fails_closed_without_trusted_evidence_verifier():
                 "source": "provider-read-api", "reference": "request/123",
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "digest": hashlib.sha256(b"provider-result").hexdigest(),
+                "attribution": "final_state_only",
             },
         }, headers=_headers(),
     )
@@ -717,6 +1070,7 @@ def test_resolve_rejects_unverified_evidence_without_changing_state():
                 "source": "provider-read-api", "reference": "request/123",
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "digest": hashlib.sha256(b"provider-result").hexdigest(),
+                "attribution": "final_state_only",
             },
         }, headers=_headers(),
     )
@@ -745,6 +1099,7 @@ def test_trusted_verifier_receives_only_bounded_safe_context():
                 "source": "provider-read-api", "reference": "request/123",
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "digest": hashlib.sha256(b"provider-result").hexdigest(),
+                "attribution": "final_state_only",
             },
         }, headers=_headers(),
     )
@@ -774,6 +1129,7 @@ def test_resolve_rolls_back_execution_if_ledger_finalization_fails(monkeypatch):
                 "reference": "provider/request/123",
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "digest": hashlib.sha256(b"provider-result").hexdigest(),
+                "attribution": "final_state_only",
             },
         },
         headers=_headers(),

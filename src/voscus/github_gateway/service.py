@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import re
 import secrets
 import sqlite3
 from datetime import UTC, datetime
@@ -78,9 +79,14 @@ from voscus.github_gateway.models import (
     UpdatePullRequest,
     UpdateRepositoryContent,
 )
+from voscus.github_gateway.observations import message_digest
 from voscus.github_gateway.policy import policy_digest
 from voscus.github_gateway.preflight import GitHubAssessment
-from voscus.github_gateway.responses import PullRequestResult, WorkflowDispatchResult
+from voscus.github_gateway.responses import (
+    ContentUpdateResult,
+    PullRequestResult,
+    WorkflowDispatchResult,
+)
 from voscus.transport import HttpTransport
 
 __all__ = ["GitHubGateway"]
@@ -115,10 +121,27 @@ def _require_policy_version(evaluation: Any) -> str:
     return str(version)
 
 
+_OBJECT_ID = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
+
+# The operations whose effect can carry a server-owned token, and the ledger
+# correlation prefix each one writes before dispatch.
+_CORRELATION_PREFIXES = {
+    TriggerWorkflow: "workflow-correlation",
+    UpdateRepositoryContent: "content-correlation",
+}
+
+
 def _safe_desired_state(  # pylint: disable=too-many-return-statements
-    request: GitHubRequest, *, workflow_correlation_id: str | None = None,
+    request: GitHubRequest, *, correlation_id: str | None = None,
+    observed_head_sha: str | None = None,
 ) -> dict[str, Any]:
-    """Return reconciliation hints without persisting authored or secret content."""
+    """Return reconciliation hints without persisting authored or secret content.
+
+    ``correlation_id`` is the server-minted operation correlation for the two
+    operations that carry one. It is deliberately persisted: it is an
+    attribution token, not a credential, and recovery cannot identify the
+    operation's effect without it.
+    """
     if isinstance(request, CreatePullRequest):
         return {
             "head": request.head, "base": request.base, "draft": request.draft,
@@ -128,8 +151,11 @@ def _safe_desired_state(  # pylint: disable=too-many-return-statements
             "preflight_open_match_count": 0,
         }
     if isinstance(request, UpdatePullRequest):
+        if observed_head_sha is None:
+            raise AssertionError("pull-request update requires an observed head")
         return {
             "pull_number": request.pull_number,
+            "expected_head_sha": observed_head_sha,
             "state": request.state,
             "base": request.base,
             "title_requested": request.title is not None,
@@ -146,21 +172,25 @@ def _safe_desired_state(  # pylint: disable=too-many-return-statements
     if isinstance(request, DeleteBranch):
         return {"branch": request.branch, "expected_sha": request.expected_sha}
     if isinstance(request, UpdateRepositoryContent):
+        if correlation_id is None:
+            raise AssertionError("content update requires server correlation")
         return {
             "path": request.path,
             "branch": request.branch,
             "expected_sha": request.expected_sha,
             "content_bytes": len(request.content),
             "content_sha256": hashlib.sha256(request.content).hexdigest(),
+            "message_sha256": message_digest(request.message),
+            "content_correlation_id": correlation_id,
         }
     if isinstance(request, TriggerWorkflow):
-        if workflow_correlation_id is None:
+        if correlation_id is None:
             raise AssertionError("workflow dispatch requires server correlation")
         return {
             "workflow_id": request.workflow_id,
             "ref": request.ref,
             "input_names": sorted(request.inputs),
-            "workflow_correlation_id": workflow_correlation_id,
+            "workflow_correlation_id": correlation_id,
         }
     if isinstance(request, CreateRelease):
         return {
@@ -177,7 +207,13 @@ def _text_digest(value: str | None) -> str | None:
 
 
 def _external_correlation(forward: Any) -> str | None:
-    """Extract a provider resource identity safe for later read verification."""
+    """Extract a provider resource identity safe for later read verification.
+
+    Each prefix is a distinct vocabulary that ``recovery.py`` parses separately;
+    a parser for one must reject all the others. Where the provider hands back an
+    identity for the effect itself — a workflow run, a commit — that identity is
+    strictly better than the pre-dispatch correlation and replaces it.
+    """
     normalized = forward.normalized
     if isinstance(normalized, PullRequestResult) and normalized.number:
         return f"pull:{normalized.number}"
@@ -186,10 +222,19 @@ def _external_correlation(forward: Any) -> str | None:
         and normalized.workflow_run_id
     ):
         return f"workflow-run:{normalized.workflow_run_id}"
+    if isinstance(normalized, ContentUpdateResult) and _is_object_id(
+        normalized.commit_sha
+    ):
+        return f"content-commit:{normalized.commit_sha}"
     return forward.response.request_id
 
 
-def _new_workflow_correlation() -> str:
+def _is_object_id(value: Any) -> bool:
+    return isinstance(value, str) and _OBJECT_ID.fullmatch(value) is not None
+
+
+def _new_correlation() -> str:
+    """One unguessable, server-owned token per correlated operation."""
     return f"vc_{secrets.token_hex(32)}"
 
 
@@ -602,16 +647,21 @@ class GitHubGateway:  # pylint: disable=too-many-instance-attributes
             lease_seconds=self._heartbeat_lease_seconds,
         )
         capability_id = capability.capability_id
-        workflow_correlation_id = (
-            _new_workflow_correlation()
-            if isinstance(request, TriggerWorkflow) else None
-        )
+        # Two operations can carry a server-owned token into the remote object
+        # they create, which is the only thing that makes a lost response
+        # attributable to this operation rather than to whoever else produced
+        # equivalent state. Minted here, once, and persisted before dispatch.
+        correlation_prefix = _CORRELATION_PREFIXES.get(type(request))
+        correlation_id = _new_correlation() if correlation_prefix else None
         desired_state = _safe_desired_state(
-            request, workflow_correlation_id=workflow_correlation_id,
+            request, correlation_id=correlation_id,
+            observed_head_sha=assessment.observation.expected_remote.get(
+                "observed_head_sha"
+            ),
         )
         recovery_correlation = (
-            f"workflow-correlation:{workflow_correlation_id}"
-            if workflow_correlation_id is not None else None
+            f"{correlation_prefix}:{correlation_id}"
+            if correlation_id is not None else None
         )
         # After the claim commits, not before: the ledger update is its own
         # transaction (``with conn:``) and would otherwise commit the claim early.
@@ -645,7 +695,7 @@ class GitHubGateway:  # pylint: disable=too-many-instance-attributes
             try:
                 forward = self._executor.execute(
                     request, capability, actor_id=actor.actor_id, client=self._client,
-                    workflow_correlation_id=workflow_correlation_id,
+                    correlation_id=correlation_id,
                 )
             finally:
                 if heartbeat is not None:

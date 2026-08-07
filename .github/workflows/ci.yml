@@ -143,11 +143,26 @@ jobs:
           --basetemp=.pytest-tmp-release-adversarial
           --junitxml=release-evidence/adversarial-matrix.xml
 
+      # The GitHub crash-window matrix: 7 gateway mutations x 4 crash windows.
+      # Mandatory and non-skippable by three independent means — the module is
+      # structurally forbidden from carrying a skip/xfail mark, xfail_strict
+      # turns any xpass into a failure, and the manifest below refuses the
+      # artifact unless all 28 named cells are present and green.
+      - name: Execute GitHub crash-window matrix
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: >-
+          pytest tests/test_github_crash_window_matrix.py -q
+          -o xfail_strict=true
+          --basetemp=.pytest-tmp-release-github-crash
+          --junitxml=release-evidence/github-crash-matrix.xml
+
       - name: Validate and bind release evidence manifest
         run: >-
           python scripts/release_evidence_manifest.py
           --junit release-evidence/0[1-6]-*.xml
           --adversarial-junit release-evidence/adversarial-matrix.xml
+          --github-crash-junit release-evidence/github-crash-matrix.xml
           --output release-evidence/manifest.json
           --commit "${{ github.sha }}"
           --repository "${{ github.repository }}"

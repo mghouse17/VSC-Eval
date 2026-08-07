@@ -104,6 +104,10 @@ def test_recovery_observation_is_dual_authenticated_and_typed():
                 "source": "github_api", "reference": "github:o/r:pull/1",
                 "observed_at": "2026-08-02T12:00:00+00:00",
                 "digest": "a" * 64,
+                # How strongly the observation ties that state to the operation.
+                # An operator is being asked to accept a judgment, so the basis
+                # for it travels with the descriptor.
+                "attribution": "preflight_transition",
             },
         })
 
