@@ -26,7 +26,7 @@ TERMINAL_SESSION_STATUSES: frozenset[SessionStatus] = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
-class Session:
+class Session:  # pylint: disable=too-many-instance-attributes
     """Authenticated server-owned session record."""
 
     session_id: str
