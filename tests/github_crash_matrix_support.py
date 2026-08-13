@@ -329,7 +329,8 @@ def _pull_json(
         "merged": merged, "title": title, "body": body,
         "html_url": f"https://github.test/{REPOSITORY_FULL}/pull/{number}",
         "head": {"ref": head_ref, "sha": head_sha,
-                 "label": f"{OWNER}:{head_ref}"},
+                 "label": f"{OWNER}:{head_ref}",
+                 "repo": {"full_name": REPOSITORY_FULL}},
         "base": {"ref": base},
     }
 
@@ -400,6 +401,10 @@ class FileBackedGitHubProvider:
                 # failure rather than as "no match".
                 return 200, {"unexpected": "object"}
             return 200, self._list_pulls(query, state)
+        if rest.startswith("pulls/") and rest.endswith("/files"):
+            # Crash-window tests exercise mutation/recovery, not content risk.
+            # An empty complete list is the faithful benign PR observation.
+            return 200, []
         if rest.startswith("pulls/"):
             number = rest.split("/", 1)[1]
             pull = state["pulls"].get(number)

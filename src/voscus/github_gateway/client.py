@@ -8,6 +8,8 @@ the token) and never raise on HTTP status; mutations return the raw response for
 executor to map/normalize. Only transport-level failures raise here.
 """
 
+# pylint: disable=mixed-line-endings
+
 from __future__ import annotations
 
 import base64
@@ -93,6 +95,15 @@ class GitHubClient:
     # --- read-only observations (authorized inspection) -----------------------
     def get_pull_request(self, owner: str, repo: str, number: int) -> GitHubApiResponse:
         return self._send("GET", f"/repos/{owner}/{repo}/pulls/{number}")
+
+    def list_pull_request_files(  # pylint: disable=too-many-arguments
+        self, owner: str, repo: str, number: int, *, page: int, per_page: int = 100,
+    ) -> GitHubApiResponse:
+        """Return one bounded page from the fixed pull-request files endpoint."""
+        query = urlencode({"page": str(page), "per_page": str(per_page)})
+        return self._send(
+            "GET", f"/repos/{owner}/{repo}/pulls/{number}/files?{query}"
+        )
 
     def list_pull_requests(
         self, owner: str, repo: str, *, head: str, base: str,

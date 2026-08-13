@@ -229,6 +229,13 @@ repository because the gateway cannot inspect private repositories. See
 [Real public-repository demo](docs/github-gateway.md#real-public-repository-demo)
 for setup, permissions, operator modes, and cleanup.
 
+The separate `examples/github_pr_security_real_demo.py` inspects an operator-prepared
+disposable public PR at its exact head SHA, reuses the trusted credential observer,
+and proves the GitHub policy returns `BLOCK` without forwarding a merge. It requires
+an exact disposable repository identity and interactive repo/PR confirmation; raw PR
+content remains ephemeral. See
+[Real PR credential-block demo](docs/github-gateway.md#real-pr-credential-block-demo).
+
 ## CLI
 
 `python -m voscus evaluate --action-json action.json` locally preview-evaluates

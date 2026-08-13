@@ -212,3 +212,37 @@ def test_inspect_shell_command_force_push():
         executable="/usr/bin/git", argv=["push", "--force"])
     assert findings.source_kind is SourceKind.SHELL_COMMAND
     assert findings.to_observed_payload()["force_push"] is True
+
+
+def test_inspect_pull_request_content_aggregates_safe_findings():
+    findings = TrustedObserverService(_LIMITS).inspect_pull_request_content(
+        files=(
+            ("src/benign.py", "modified", b"print('ok')\n"),
+            (".github/demo.env", "added", f"AWS={_FAKE_AWS}\n".encode()),
+        ),
+        changed_paths=("src/benign.py", ".github/demo.env", "old.txt"),
+        deleted_files=1,
+    )
+    assert findings.source_kind is SourceKind.PULL_REQUEST_CONTENT
+    assert findings.secret_detected is True
+    assert findings.secret_types == ("aws_access_key",)
+    assert findings.target_files == ("src/benign.py", ".github/demo.env", "old.txt")
+    assert findings.deleted_files == 1
+    assert findings.scan_truncated is False
+    assert findings.observation_kwargs()["files_changed_complete"] is True
+    assert findings.observation_kwargs()["files_changed"] == findings.target_files
+    assert "pull_request_content_sha256" in findings.to_audit_metadata()
+    assert _FAKE_AWS not in str(findings.to_audit_metadata())
+
+
+def test_inspect_pull_request_content_enforces_aggregate_limits():
+    limits = ObserverLimits(max_files=1, max_bytes_per_file=4, max_total_bytes=4)
+    findings = TrustedObserverService(limits).inspect_pull_request_content(
+        files=(("a.txt", "added", b"long content"),),
+        changed_paths=("a.txt", "b.txt"),
+        pre_truncated=True,
+        pre_stop_reason="max_files",
+    )
+    assert findings.scan_truncated is True
+    assert findings.scan_stop_reason == "max_files"
+    assert findings.target_files == ("a.txt",)

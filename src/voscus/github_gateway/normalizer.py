@@ -38,10 +38,25 @@ def build_action_and_observation(
     """Build the canonical (Action, ConnectorObservation) for the engine."""
     is_reversible = observation.operation not in _IRREVERSIBLE_OPS
     critical = any(observation.signals.get(name) for name in _CRITICAL_SIGNALS)
+    observed = dict(observation.signals)
+    observation_kwargs = {
+        "source": _CONNECTOR_SOURCE,
+        "is_reversible": is_reversible,
+        "environment": "local",
+        "critical": True if critical else None,
+    }
+    if observation.observer is not None:
+        observed.update(observation.observer.to_observed_payload())
+        findings_kwargs = observation.observer.observation_kwargs()
+        if findings_kwargs.get("critical") is True:
+            observation_kwargs["critical"] = True
+        observation_kwargs.update(
+            {key: value for key, value in findings_kwargs.items() if key != "critical"}
+        )
     payload = {
         "event_source": _CONNECTOR_SOURCE,
         "requested": {"operation": observation.operation.value, **observation.requested},
-        "observed": observation.signals,
+        "observed": observed,
     }
     action = Action(
         agent_id=agent_id,
@@ -60,10 +75,5 @@ def build_action_and_observation(
         ),
         payload=payload,
     )
-    connector_observation = ConnectorObservation(
-        source=_CONNECTOR_SOURCE,
-        is_reversible=is_reversible,
-        environment="local",
-        critical=True if critical else None,
-    )
+    connector_observation = ConnectorObservation(**observation_kwargs)
     return action, connector_observation

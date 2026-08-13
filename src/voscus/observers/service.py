@@ -9,7 +9,10 @@ analyzer additions — the ``inspect_*`` seam the connectors call never changes.
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
+import json
+import time
 from typing import Any, Iterable, Sequence
 
 from voscus.observers import content_scan, git_analysis, sensitive_paths, shell_analysis
@@ -66,6 +69,126 @@ class TrustedObserverService:
             scan_truncated=secrets.truncated, scan_stop_reason=secrets.stop_reason,
             analyzer_outcomes={"credential_scan": "truncated" if secrets.truncated
                                else "completed", "sensitive_path": "completed"},
+        )
+
+    def inspect_pull_request_content(  # pylint: disable=too-many-locals
+        # pylint: disable=too-many-arguments,too-many-statements
+        self,
+        *,
+        files: Iterable[tuple[str, str, bytes | str]],
+        changed_paths: Iterable[str],
+        deleted_files: int = 0,
+        pre_truncated: bool = False,
+        pre_stop_reason: str | None = None,
+    ) -> TrustedObserverFindings:
+        """Inspect a bounded immutable PR file set and return one safe aggregate.
+
+        ``files`` contains ``(path, status, content)`` tuples whose content exists
+        only for this call. The aggregate digest is derived from safe per-file
+        digests and metadata; raw content and matched values never leave this method.
+        """
+        started = time.monotonic()
+        all_paths = tuple(dict.fromkeys(str(path) for path in changed_paths))
+        paths = all_paths[:self._limits.max_files]
+        truncated = pre_truncated or len(all_paths) > self._limits.max_files
+        stop_reason = pre_stop_reason or (
+            "max_files" if len(all_paths) > self._limits.max_files else None
+        )
+        digest_entries: list[dict[str, Any]] = []
+        scan_parts: list[str] = []
+        total_bytes = 0
+        total_lines = 0
+
+        for path, status, raw_content in files:
+            if path not in paths:
+                truncated = True
+                stop_reason = stop_reason or "max_files"
+                continue
+            if (time.monotonic() - started) * 1000.0 >= self._limits.timeout_ms:
+                truncated = True
+                stop_reason = stop_reason or "timeout"
+                break
+            data = (
+                raw_content.encode("utf-8", "replace")
+                if isinstance(raw_content, str) else bytes(raw_content)
+            )
+            digest_entries.append({
+                "path": path,
+                "status": status,
+                "size": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            })
+            if len(data) > self._limits.max_bytes_per_file:
+                data = data[:self._limits.max_bytes_per_file]
+                truncated = True
+                stop_reason = stop_reason or "max_bytes"
+            remaining_bytes = self._limits.max_total_bytes - total_bytes
+            if remaining_bytes <= 0:
+                truncated = True
+                stop_reason = stop_reason or "max_bytes"
+                break
+            if len(data) > remaining_bytes:
+                data = data[:remaining_bytes]
+                truncated = True
+                stop_reason = stop_reason or "max_bytes"
+            text, binary, unsupported = _decode(data)
+            if binary or unsupported:
+                truncated = True
+                stop_reason = stop_reason or (
+                    "binary_file" if binary else "unsupported_encoding"
+                )
+                total_bytes += len(data)
+                continue
+            lines = text.splitlines(keepends=True)
+            remaining_lines = self._limits.max_diff_lines - total_lines
+            if remaining_lines <= 0:
+                truncated = True
+                stop_reason = stop_reason or "max_lines"
+                break
+            if len(lines) > remaining_lines:
+                text = "".join(lines[:remaining_lines])
+                lines = lines[:remaining_lines]
+                truncated = True
+                stop_reason = stop_reason or "max_lines"
+            scan_parts.append(text)
+            total_bytes += len(data)
+            total_lines += len(lines)
+
+        elapsed_ms = int((time.monotonic() - started) * 1000.0)
+        remaining_ms = max(1, self._limits.timeout_ms - elapsed_ms)
+        secrets = content_scan.scan_text(
+            "\n".join(scan_parts), replace(self._limits, timeout_ms=remaining_ms)
+        )
+        if secrets.truncated:
+            truncated = True
+            stop_reason = stop_reason or secrets.stop_reason
+        sensitive = sensitive_paths.classify_paths(paths, self._files_config)
+        digest_payload = {
+            "changed_paths": list(paths),
+            "deleted_files": deleted_files,
+            "files": digest_entries,
+        }
+        aggregate_digest = hashlib.sha256(json.dumps(
+            digest_payload, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")).hexdigest()
+        return TrustedObserverFindings(
+            source_kind=SourceKind.PULL_REQUEST_CONTENT,
+            content_digest=aggregate_digest,
+            files_changed=len(paths),
+            target_files=paths,
+            added_lines=total_lines,
+            deleted_files=deleted_files,
+            sensitive_paths=sensitive,
+            secret_detected=secrets.secret_detected,
+            secret_types=secrets.secret_types,
+            credential_signal=secrets.secret_detected,
+            large_change=total_lines > self._limits.large_change_lines,
+            scan_truncated=truncated,
+            scan_stop_reason=stop_reason,
+            analyzer_outcomes={
+                "credential_scan": "truncated" if truncated else "completed",
+                "sensitive_path": "completed",
+            },
         )
 
     def inspect_shell_command(
