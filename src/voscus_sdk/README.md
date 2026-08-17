@@ -198,11 +198,42 @@ non-approved statuses, each carrying the `Approval`), and
 `VoscusApprovalWaitTimeoutError` (the client polling deadline — **not** a server
 expiry). Local session/run validation raises `VoscusValidationError`.
 
+### An approval is a single-use execution authorization
+
+An approval is **not a reusable permit**: it authorizes at most one Execution.
+Two server codes surface that, mapped by `code` rather than status:
+
+| Code | Exception | Meaning |
+|---|---|---|
+| `approval_already_consumed` | `VoscusApprovalAlreadyConsumedError` | the approval already authorized another Execution |
+| `approval_superseded`, `approval_stale_policy`, `approval_conditions_unsupported`, `approval_provenance_unverified`, `approval_binding_mismatch`, `approval_capability_unrecoverable`, `approval_rejected`, `approval_cancelled`, `approval_not_approved`, `approval_not_authorizable` | `VoscusApprovalNotAuthorizableError` | the approval cannot authorize, for some other reason |
+
+Both subclass `VoscusConflictError` and are never retried — retrying can only
+produce the same answer. `approval_provenance_unverified` arrives with HTTP 403
+but is deliberately **not** `VoscusAuthenticationError`: the API key was
+accepted, and it is the approval that cannot authorize, so re-authenticating is
+not the fix.
+
+**Effect on `report_started`.** Once an approval has authorized an Execution it
+cannot authorize another, so a genuinely new Execution needs a new decision and
+approval. Note which error you actually get:
+
+- calling `report_started` again with a **different** idempotency key is stopped
+  earlier, by attempt linearity — `execution_attempt_conflict`, before approval
+  consumption is ever reached;
+- calling it again with the **same** key returns the same Execution (no second
+  row is created), but the authorize step then reports
+  `invalid_execution_transition` if that Execution has already started. That is
+  not a clean replay of the whole workflow — inspect the Execution with
+  `executions.get(...)` rather than assuming it re-ran;
+- `approval_already_consumed` is what a *different* Execution gets when it tries
+  to authorize against an already-spent approval.
+
 ## Retry semantics
 
 Retryable: connection errors, timeouts, and HTTP `408/429/502/503/504`. Never
-retried: validation, authentication, idempotency-conflict, and
-execution-transition failures. Mutating requests (`POST`/`PATCH`) are retried
+retried: validation, authentication, idempotency-conflict, approval-authorization,
+and execution-transition failures. Mutating requests (`POST`/`PATCH`) are retried
 **only** when an idempotency key is present, so a retry can never duplicate a
 side effect; `GET` is always eligible.
 

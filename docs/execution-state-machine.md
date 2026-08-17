@@ -164,6 +164,67 @@ Once authorized, the referenced Action, Decision, Approval, policy version, and
 engine version are the immutable authorization basis — a changed Action requires
 a new Action, Decision, Approval (where required), and Execution.
 
+### An Approval is a single-use execution authorization
+
+**An Approval is not a reusable permit.** It authorizes **at most one** Execution,
+ever, across every supported path: the raw HTTP API, the shipped SDK,
+`AgentRuntime`, the GitHub gateway, and the guarded filesystem/shell/Git
+executors. Spending it is part of authorizing, not a separate bookkeeping step.
+
+For an ESCALATE Decision, `PENDING -> AUTHORIZED` performs all of the following
+in **one database transaction**:
+
+1. verify the Approval's linkage to the Decision, Action, and project;
+2. require `status = APPROVED` with an authenticated reviewer
+   (`identity_source = 'api_authenticated'` — a self-asserted reviewer string is
+   recorded but refused);
+3. enforce policy-version binding, conditions, expiry, and supersession;
+4. require the Approval to be **unconsumed**;
+5. bind `escalations.authorization_execution_id` to that one Execution and set
+   `authorization_consumed_at`;
+6. transition that same Execution `PENDING -> AUTHORIZED`.
+
+If any step fails, **all of them roll back**: the Approval stays unspent and the
+Execution stays `PENDING`. A single `execution_transition_rejected` audit event
+records the refusal, with the stable error code as its `reason_code`.
+
+Consumption happens **before** the status change, so the database can verify the
+binding as it is written (see below). Concurrent callers are serialized with
+`BEGIN IMMEDIATE`, so exactly one wins and the other receives a typed
+`approval_already_consumed` conflict — never `database is locked`.
+
+**Re-authorizing the winner is idempotent**, but only when the whole binding is
+still consistent: the Approval must name that very Execution and the Execution
+must still be `AUTHORIZED`. Once it is `EXECUTING` or terminal the transition
+matrix answers instead (`invalid_execution_transition`) — a successful "replay"
+after dispatch would tell a caller its work was freshly authorized when it may
+already have run.
+
+A **second** Execution presenting the same Approval receives **409
+`approval_already_consumed`**, remains `PENDING`, and can neither claim a lease
+nor start.
+
+Authorizations performed through the HTTP API record an
+`api_authorization_<uuid>` identifier rather than a `cap_<uuid>` connector
+capability, because that API mints no bearer token. Such an authorization can
+never be re-minted into a capability.
+
+#### Enforced in the database too
+
+Migration 030 adds four triggers so the invariant holds even against direct SQL:
+
+- an Execution whose **Decision** is `ESCALATE` cannot be inserted with, or
+  updated into, `authorized` or `executing` unless its Approval names that
+  Execution and is consumed. ESCALATE is derived from the Decision, so clearing
+  `approval_id` is not an escape;
+- an Execution's `action_id`, `decision_id`, and `approval_id` are immutable once
+  it leaves `PENDING`;
+- a consumed Approval authorization is frozen outright, so it cannot be cleared
+  and re-pointed at a second Execution.
+
+Same-status writes (lease claims, heartbeats, reconciliation timestamps) are
+unaffected; only *entry* into an authority-bearing state is checked.
+
 ### Dispatch expiration re-check (AUTHORIZED -> EXECUTING)
 
 An approved Approval is immutable after response, so only its **expiration** is
@@ -214,8 +275,31 @@ lifetime.
 `CANCELLED` (refuses `SUCCEEDED`/`TIMED_OUT`/`UNKNOWN` — reconcile uncertain
 outcomes first). It sets `retry_of_execution_id` and increments
 `attempt_number`. For an **ESCALATE** disposition, the existing Decision and
-Approval may be reused only while the Approval remains `APPROVED` and unexpired;
-otherwise it fails with `reauthorization_required`. `create_retry` never creates
+Approval may be reused only while the Approval is still fully authorizable **and
+unspent** — verified before the retry row is inserted, so a retry that could
+never be authorized is never created. Because authorizing an Execution consumes
+its Approval, this means in practice:
+
+| Parent state | Approval | Retry |
+| --- | --- | --- |
+| `FAILED` (it ran) | consumed by the parent | `reauthorization_required` |
+| `CANCELLED` after authorization | consumed by the parent | `reauthorization_required` |
+| `CANCELLED` while still `PENDING` | never consumed | permitted, while still valid |
+
+Anything else that would make the Approval unusable — expired, superseded,
+rejected, cancelled, unauthenticated provenance, unverifiable conditions, or a
+policy version that no longer matches — also yields `reauthorization_required`.
+The retry route resolves the active policy version to check that binding, but
+**only when the parent Decision is ESCALATE** — that is the only case whose
+retry reuses an Approval. If no policy is loaded such a retry fails closed
+rather than skipping the check. An ALLOW/WARN retry binds no Approval, so it
+never resolves the policy provider and keeps working through a policy outage.
+
+After `reauthorization_required`, re-evaluate the Action to obtain a **new
+Decision** and (if it escalates) a **new Approval**, then create a **new root
+Execution** under that new Decision. Do not attach the fresh Approval to the old
+retry lineage: that keeps one root per Decision and one Approval per Execution
+simultaneously true. `create_retry` never creates
 Decisions or Approvals and never adds another Approval to the original Decision —
 on `reauthorization_required` the caller re-routes the Action through normal
 policy evaluation to produce a new Decision (and, if it escalates, a new Approval

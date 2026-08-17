@@ -21,6 +21,8 @@ from tests.sdk.support import (
     make_executions,
 )
 from voscus_sdk.exceptions import (
+    VoscusApprovalAlreadyConsumedError,
+    VoscusExecutionAttemptConflictError,
     VoscusExecutionTransitionError,
     VoscusNotFoundError,
     VoscusValidationError,
@@ -152,6 +154,133 @@ def test_report_started_maps_pending_contract_stale_state_error():
                 executor_type="connector", executor_id="gh1",
                 idempotency_key="idem-stale-start",
         )
+
+
+# ---------------------------------------------------------------------------
+# An approval is a single-use execution authorization
+# ---------------------------------------------------------------------------
+
+
+def test_authorize_maps_a_spent_approval_to_a_typed_exception():
+    """The end-to-end shape: a losing Execution authorizing a spent approval.
+
+    Driven through ``executions.authorize`` rather than ``report_started``,
+    because report_started always creates (or replays) its OWN execution before
+    authorizing — it can never be pointed at the losing execution of a race, so
+    it cannot produce this error.
+    """
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            409,
+            json=error_body(
+                "approval_already_consumed",
+                "This approval has already authorized an execution.",
+                request_id="req_loser",
+            ),
+        )
+
+    executions = make_executions(handler)
+    with pytest.raises(VoscusApprovalAlreadyConsumedError) as excinfo:
+        executions.authorize("ex_loser")
+    assert excinfo.value.code == "approval_already_consumed"
+    assert excinfo.value.request_id == "req_loser"
+    assert excinfo.value.status_code == 409
+
+
+def test_report_started_second_key_is_stopped_by_attempt_linearity():
+    """A different key never reaches approval consumption.
+
+    PR 1's one-root-per-Decision rule rejects the second create outright, so the
+    honest error here is ``execution_attempt_conflict`` — not
+    ``approval_already_consumed``, which the caller never gets a chance to hit.
+    """
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        request.read()
+        if request.method == "POST" and request.url.path.endswith("/executions"):
+            calls.append("create")
+            if len(calls) > 1:
+                return httpx.Response(
+                    409,
+                    json=error_body(
+                        "execution_attempt_conflict",
+                        "The logical execution attempt already exists.",
+                    ),
+                )
+            return httpx.Response(201, json=execution_body(status="pending"))
+        body = json.loads(request.content) if request.content else {}
+        if body.get("transition") == "authorize":
+            return httpx.Response(200, json=execution_body(status="authorized"))
+        if request.method == "POST" and request.url.path.endswith("/lease"):
+            return httpx.Response(200, json=execution_lease_body())
+        return httpx.Response(200, json=execution_body(status="executing"))
+
+    executions = make_executions(handler)
+    first = executions.report_started(
+        action_id="act_1", decision_id="dec_1", executor_type="connector",
+        executor_id="gh1", approval_id="esc_1", idempotency_key="idem-first",
+    )
+    assert first.status is ExecutionStatus.EXECUTING
+
+    with pytest.raises(VoscusExecutionAttemptConflictError):
+        executions.report_started(
+            action_id="act_1", decision_id="dec_1", executor_type="connector",
+            executor_id="gh1", approval_id="esc_1", idempotency_key="idem-second",
+        )
+    assert calls == ["create", "create"]
+
+
+def test_report_started_same_key_after_dispatch_creates_no_second_execution():
+    """Replaying the key returns the SAME execution; the transition then refuses.
+
+    The server answers the duplicate create with 200 and the original row, so no
+    second Execution exists. Authorizing it again is an invalid transition once
+    it is EXECUTING — this is not a clean full-workflow replay, and the SDK
+    surfaces that rather than pretending the workflow re-ran.
+    """
+    creates: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        request.read()
+        if request.method == "POST" and request.url.path.endswith("/executions"):
+            creates.append(request.headers.get(IDEMPOTENCY_KEY_HEADER, ""))
+            # 200, not 201: an idempotent replay of the same logical request.
+            return httpx.Response(200, json=execution_body(status="executing"))
+        body = json.loads(request.content) if request.content else {}
+        if body.get("transition") == "authorize":
+            return httpx.Response(
+                409,
+                json=error_body(
+                    "invalid_execution_transition",
+                    "The requested transition is not allowed.",
+                ),
+            )
+        return httpx.Response(400, json=error_body("unexpected", "unexpected call"))
+
+    executions = make_executions(handler)
+    with pytest.raises(VoscusExecutionTransitionError):
+        executions.report_started(
+            action_id="act_1", decision_id="dec_1", executor_type="connector",
+            executor_id="gh1", approval_id="esc_1", idempotency_key="idem-same",
+        )
+    assert creates == ["idem-same"]
+
+
+def test_a_spent_approval_conflict_is_never_retried():
+    """409 is terminal: retrying could only ever produce the same answer."""
+    attempts: list[int] = []
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        return httpx.Response(
+            409, json=error_body("approval_already_consumed", "already spent")
+        )
+
+    executions = make_executions(handler)
+    with pytest.raises(VoscusApprovalAlreadyConsumedError):
+        executions.authorize("ex_loser")
+    assert len(attempts) == 1
 
 
 # ---------------------------------------------------------------------------

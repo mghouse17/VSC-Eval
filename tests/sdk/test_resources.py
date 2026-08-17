@@ -15,6 +15,8 @@ from tests.sdk.support import (
     sample_action,
 )
 from voscus_sdk.exceptions import (
+    VoscusApprovalAlreadyConsumedError,
+    VoscusApprovalNotAuthorizableError,
     VoscusExecutionAttemptConflictError,
     VoscusExecutionTransitionError,
     VoscusExecutionLeaseError,
@@ -323,6 +325,21 @@ def test_executions_transition_maps_transition_error_code():
         (409, "idempotency_conflict", VoscusIdempotencyConflictError),
         (409, "execution_attempt_conflict", VoscusExecutionAttemptConflictError),
         (409, "execution_lease_fenced", VoscusExecutionLeaseError),
+        # An approval is a single-use execution authorization.
+        (409, "approval_already_consumed", VoscusApprovalAlreadyConsumedError),
+        (409, "approval_superseded", VoscusApprovalNotAuthorizableError),
+        (409, "approval_stale_policy", VoscusApprovalNotAuthorizableError),
+        (409, "approval_conditions_unsupported", VoscusApprovalNotAuthorizableError),
+        (409, "approval_binding_mismatch", VoscusApprovalNotAuthorizableError),
+        (409, "approval_capability_unrecoverable", VoscusApprovalNotAuthorizableError),
+        (409, "approval_rejected", VoscusApprovalNotAuthorizableError),
+        (409, "approval_cancelled", VoscusApprovalNotAuthorizableError),
+        (409, "approval_not_approved", VoscusApprovalNotAuthorizableError),
+        (409, "approval_not_authorizable", VoscusApprovalNotAuthorizableError),
+        # 403, yet NOT VoscusAuthenticationError: the API key was accepted and
+        # it is the approval that cannot authorize, so re-authenticating is not
+        # the fix. Code overrides are consulted before the status ladder.
+        (403, "approval_provenance_unverified", VoscusApprovalNotAuthorizableError),
     ],
 )
 def test_error_envelopes_map_to_typed_exceptions(status, code, expected):

@@ -558,16 +558,24 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
     def create_retry(  # pylint: disable=too-many-arguments,too-many-locals
         self, execution_id: str, *, request_id: str, idempotency_key: str,
         metadata: Mapping[str, Any] | None = None, actor: str = "system",
-        now: datetime | None = None,
+        now: datetime | None = None, active_policy_version: str | None = None,
     ) -> Execution:
         """Create a NEW PENDING Execution retrying a FAILED/CANCELLED one.
 
         Refuses SUCCEEDED/TIMED_OUT/UNKNOWN (reconcile uncertain outcomes first).
-        For an ESCALATE disposition, the original Decision + Approval may be
-        reused only while the Approval is still APPROVED and unexpired; otherwise
-        ReauthorizationRequiredError is raised — this method never creates
-        Decisions or Approvals, and never adds another Approval to the original
-        Decision.
+        For an ESCALATE disposition the original Decision + Approval may be
+        reused only while the Approval is still fully authorizable AND UNSPENT —
+        an Approval authorizes at most one Execution, so a parent that reached
+        AUTHORIZED has already consumed it. In practice that means a FAILED or
+        post-authorization CANCELLED parent needs a fresh Decision + Approval,
+        while a pre-authorization cancellation (whose Approval was never
+        consumed) may still reuse it. Otherwise ReauthorizationRequiredError is
+        raised BEFORE any row is inserted, so no orphaned PENDING Execution is
+        created. This method never creates Decisions or Approvals, and never
+        adds another Approval to the original Decision.
+
+        ``active_policy_version`` is required to reuse an ESCALATE Approval and
+        ignored for ALLOW/WARN; omitting it on an ESCALATE retry fails closed.
         """
         now = now or utc_now()
         validate_request_id(request_id, ExecutionValidationError)
@@ -580,7 +588,9 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
                 f"execution {execution_id!r} status {previous.status.value!r} is not retryable "
                 "(only FAILED or CANCELLED may seed a retry)"
             )
-        self._require_valid_authorization_chain_for_retry(previous, now)
+        self._require_valid_authorization_chain_for_retry(
+            previous, now, active_policy_version
+        )
         fingerprint = compute_request_fingerprint(
             operation=FINGERPRINT_OP_RETRY,
             action_id=previous.action_id, decision_id=previous.decision_id,
@@ -704,8 +714,19 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
         return approval.is_expired_as_of(now)
 
     def _require_valid_authorization_chain_for_retry(
-        self, previous: Execution, now: datetime
+        self, previous: Execution, now: datetime, active_policy_version: str | None
     ) -> None:
+        """Refuse to seed a retry whose copied Approval cannot authorize it.
+
+        An Approval is a single-use execution authorization, so a retry is not
+        entitled to the one its parent already spent. Checking here rather than
+        at authorize time means a doomed PENDING Execution is never created.
+
+        The Approval domain object carries none of the authorization columns
+        (no consumption, supersession, provenance or policy binding), so the
+        canonical verifier is used instead of re-deriving those checks from a
+        reconstructed record.
+        """
         decision = domain_store.load_decision(self._conn, previous.decision_id)
         if decision is None:
             raise ReauthorizationRequiredError(
@@ -713,18 +734,43 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
             )
         if authorization_disposition(decision) != AuthorizationDisposition.ESCALATE:
             return
-        approval = (
-            domain_store.load_approval(self._conn, previous.approval_id)
-            if previous.approval_id is not None else None
-        )
-        if (
-            approval is None or approval.status.value != "approved"
-            or approval.is_expired_as_of(now)
-        ):
+        if previous.approval_id is None:
             raise ReauthorizationRequiredError(
-                "the original Approval is no longer valid; obtain a new Decision "
-                "and Approval before retrying"
+                "the original execution carries no Approval; obtain a new "
+                "Decision and Approval before retrying"
             )
+        if not active_policy_version:
+            # Fails closed: policy binding cannot be verified without the active
+            # version, and an unverifiable approval must not seed a retry.
+            raise ReauthorizationRequiredError(
+                "the active policy version is required to reuse an Approval for "
+                "a retry; obtain a new Decision and Approval before retrying"
+            )
+        # Imported here, not at module scope: voscus.approvals.authorization
+        # imports voscus.db.serialization, which executes the voscus.db package
+        # __init__, which imports this module. A module-level import would make
+        # that cycle load-order dependent — it happens to resolve when voscus.db
+        # is imported first and raises ImportError when the approvals module is.
+        # This call sits behind an ESCALATE branch, so it is not on any hot path.
+        # pylint: disable-next=import-outside-toplevel
+        from voscus.approvals.authorization import (
+            ApprovalAuthorizationError,
+            verify_approval_is_authorizable,
+        )
+        try:
+            verify_approval_is_authorizable(
+                self._conn,
+                approval_id=previous.approval_id,
+                decision_id=previous.decision_id,
+                action_id=previous.action_id,
+                active_policy_version=active_policy_version,
+                now=now,
+            )
+        except ApprovalAuthorizationError as exc:
+            raise ReauthorizationRequiredError(
+                f"the original Approval can no longer authorize an execution "
+                f"({exc.code}); obtain a new Decision and Approval before retrying"
+            ) from exc
 
     def _with_changes(self, current: Execution, **changes: Any) -> Execution:
         """Return a validated Execution equal to current with field changes applied."""

@@ -201,13 +201,16 @@ def test_a_committed_attempt_is_never_replayed(tmp_path, monkeypatch):
     claim = claim_execution_with_approval(conn, request, IMMEDIATE)
     assert _counts(conn) == (1, 1)
 
-    # A second call is a genuine replay attempt: the single-use consumption CAS
-    # refuses it rather than the retry loop silently re-running the claim.
-    with pytest.raises(Exception) as replayed:  # noqa: PT011 - typed per layer
-        claim_execution_with_approval(conn, request, IMMEDIATE)
-    assert not isinstance(replayed.value, SqliteBusyError)
+    # A second call is a genuine replay attempt. It returns the SAME claim
+    # rather than re-running anything: the execution row replays on its
+    # idempotency key, and the approval binding is revalidated and found to
+    # already name that execution. Nothing is created and nothing is re-spent —
+    # which is the property this test exists to pin.
+    replayed = claim_execution_with_approval(conn, request, IMMEDIATE)
+    assert replayed.execution_id == claim.execution_id
+    assert replayed.consumed.execution_id == claim.execution_id
+    assert replayed.consumed.consumed_at == claim.consumed.consumed_at
     assert _counts(conn) == (1, 1), "a committed claim was replayed"
-    assert claim.execution_id
     conn.close()
 
 

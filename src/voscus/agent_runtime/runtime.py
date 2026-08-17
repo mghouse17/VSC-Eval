@@ -644,13 +644,16 @@ class AgentRuntime:  # pylint: disable=too-many-instance-attributes
     ) -> tuple[str, Any]:
         """Consume the approval atomically with the execution claim (Gate 1 item 3).
 
-        ORDER IS LOAD-BEARING, and it is not the intuitive one:
+        ORDER IS LOAD-BEARING:
 
-            create execution -> authorize execution -> consume approval
+            create execution -> consume approval -> authorize execution
 
-        Consumption is LAST because ``escalations.authorization_execution_id``
-        has a foreign key to ``executions``: the execution row must exist before
-        consumption can name it. All three run in ONE transaction, so an
+        Creation is FIRST because ``escalations.authorization_execution_id`` has
+        a foreign key to ``executions``: the execution row must exist before
+        consumption can name it. Consumption is then BEFORE the transition, so
+        migration 030's trigger can verify the binding at the moment the status
+        becomes ``authorized`` — a database-level defense cannot check a row that
+        has not been written yet. All three run in ONE transaction, so an
         approval is never spent without an execution and never re-spendable
         after one.
 

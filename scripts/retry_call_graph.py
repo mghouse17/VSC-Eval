@@ -61,6 +61,7 @@ RETRY_SAFE_MODULES = frozenset({
     "voscus.db.audit_linkage",
     "voscus.db.domain_store",
     "voscus.db.errors",
+    "voscus.db.execution_authorization",
     "voscus.db.execution_service",
     "voscus.db.serialization",
     "voscus.db.store",

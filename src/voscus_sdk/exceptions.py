@@ -30,6 +30,8 @@ __all__ = [
     "VoscusNotFoundError",
     "VoscusConflictError",
     "VoscusApprovalPendingError",
+    "VoscusApprovalAlreadyConsumedError",
+    "VoscusApprovalNotAuthorizableError",
     "VoscusIdempotencyConflictError",
     "VoscusExecutionTransitionError",
     "VoscusExecutionLeaseError",
@@ -167,6 +169,29 @@ class VoscusApprovalPendingError(VoscusConflictError):
         self.decision_id = decision_id
 
 
+class VoscusApprovalAlreadyConsumedError(VoscusConflictError):
+    """409 ``approval_already_consumed`` — the approval already authorized an
+    Execution.
+
+    An approval is a SINGLE-USE execution authorization, not a reusable permit.
+    Retrying will never succeed: the losing Execution stays PENDING and a new
+    Decision + Approval are required. Never retried by the SDK.
+    """
+
+
+class VoscusApprovalNotAuthorizableError(VoscusConflictError):
+    """The approval cannot authorize an execution, for a reason other than reuse.
+
+    Covers ``approval_superseded``, ``approval_stale_policy``,
+    ``approval_conditions_unsupported``, ``approval_provenance_unverified``,
+    ``approval_binding_mismatch``, ``approval_capability_unrecoverable``,
+    ``approval_rejected``, ``approval_cancelled``, ``approval_not_approved`` and
+    ``approval_not_authorizable``. Distinct from
+    :class:`VoscusAuthenticationError`: the API key was accepted — it is the
+    *approval* that fails to authorize, so re-authenticating cannot help.
+    """
+
+
 class VoscusIdempotencyConflictError(VoscusConflictError):
     """409 ``idempotency_conflict`` — the idempotency key was reused for a
     materially different request. Never retried by the SDK."""
@@ -281,6 +306,21 @@ _CODE_OVERRIDES: dict[str, type[VoscusAPIError]] = {
     "execution_lease_fenced": VoscusExecutionLeaseError,
     "execution_deadline_exceeded": VoscusExecutionLeaseError,
     "execution_outcome_unknown": VoscusExecutionLeaseError,
+    # Approval-authorization failures. Mapped by CODE, which is why
+    # approval_provenance_unverified reaches VoscusApprovalNotAuthorizableError
+    # instead of falling through to VoscusAuthenticationError on its 403: the
+    # API key was accepted, and it is the approval that cannot authorize.
+    "approval_already_consumed": VoscusApprovalAlreadyConsumedError,
+    "approval_superseded": VoscusApprovalNotAuthorizableError,
+    "approval_stale_policy": VoscusApprovalNotAuthorizableError,
+    "approval_conditions_unsupported": VoscusApprovalNotAuthorizableError,
+    "approval_provenance_unverified": VoscusApprovalNotAuthorizableError,
+    "approval_binding_mismatch": VoscusApprovalNotAuthorizableError,
+    "approval_capability_unrecoverable": VoscusApprovalNotAuthorizableError,
+    "approval_rejected": VoscusApprovalNotAuthorizableError,
+    "approval_cancelled": VoscusApprovalNotAuthorizableError,
+    "approval_not_approved": VoscusApprovalNotAuthorizableError,
+    "approval_not_authorizable": VoscusApprovalNotAuthorizableError,
 }
 
 _AUTH_CODES = frozenset(

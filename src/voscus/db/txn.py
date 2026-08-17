@@ -20,6 +20,11 @@ A service wraps each of its own writes in :func:`unit_of_work`. A caller that
 needs several of those to commit together wraps them in
 :func:`owned_transaction`; the inner scopes then become no-ops and the outer
 scope alone commits, or rolls everything back.
+
+A caller whose first act is a READ that decides a later write uses
+:func:`immediate_transaction` instead, which takes the write lock up front so
+two connections cannot both read the pre-write state and then collide on the
+upgrade.
 """
 
 from __future__ import annotations
@@ -29,7 +34,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Iterator
 
-__all__ = ["owned_transaction", "unit_of_work", "transaction_is_owned"]
+__all__ = [
+    "immediate_transaction",
+    "owned_transaction",
+    "unit_of_work",
+    "transaction_is_owned",
+]
 
 # Ownership is tracked PER CONNECTION, not as one flag.
 #
@@ -73,6 +83,29 @@ def owned_transaction(conn: sqlite3.Connection) -> Iterator[None]:
             yield
     finally:
         _OWNED.reset(token)
+
+
+@contextmanager
+def immediate_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """Own ``conn`` and take the write lock BEFORE the first read.
+
+    ``owned_transaction`` opens a *deferred* transaction: the write lock is only
+    acquired at the first write. A scope that reads a row, decides from it, and
+    then writes is therefore racy across connections — both readers see the
+    pre-write state and one loses the upgrade with ``database is locked``
+    instead of the typed conflict the caller is trying to produce.
+    ``BEGIN IMMEDIATE`` serializes such scopes, so exactly one proceeds and the
+    other waits (``busy_timeout``) and then observes the committed decision.
+
+    Composes with an existing owner for the same connection: nesting is a no-op,
+    because the outer scope already holds whatever lock it took.
+    """
+    if transaction_is_owned(conn):
+        yield
+        return
+    with owned_transaction(conn):
+        conn.execute("BEGIN IMMEDIATE")
+        yield
 
 
 @contextmanager

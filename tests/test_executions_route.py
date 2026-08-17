@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 
 import pytest
 
 from tests.factories import make_action, make_policy_set, make_rule
+from voscus.routes import executions as executions_route
 from voscus.app import create_app
 from voscus.config import Config
 from voscus.db.errors import ExecutionStaleStateError
@@ -616,6 +618,391 @@ def test_authorize_escalate_without_approval_returns_approval_required():
     assert resp.get_json()["error"]["code"] == "approval_required"
 
 
+# ---------------------------------------------------------------------------
+# Single-use ESCALATE authorization
+# ---------------------------------------------------------------------------
+
+
+def _seed_approved_escalate(app, *, agent_id="test-agent"):
+    """An APPROVED, authenticated ESCALATE approval bound to the ACTIVE policy.
+
+    The policy version is taken from the app's own provider: an approval is
+    spendable only under the policy its decision was made under, so a fixture
+    that made up its own version would fail closed on policy binding and never
+    reach the invariant under test.
+    """
+    db = app.config["VOSCUS_DB_SERVICE"]
+    active = app.config["VOSCUS_POLICY_PROVIDER"].get().policy_version
+    action = make_action(id=uuid.uuid4(), agent_id=agent_id)
+    policy = make_policy_set(
+        require_approval=(make_rule(id="ra"),), policy_version=active
+    )
+    result = evaluate_action(action=action, policy_set=policy)
+    action_id, decision_id, approval_id = db.persist_evaluation(
+        action=action, evaluation=result, request_id="seed"
+    )
+    assert approval_id is not None
+    db.resolve_approval(
+        approval_id=approval_id, outcome="approved", reason="ok",
+        reviewed_by="alice", identity_source="api_authenticated",
+    )
+    return action_id, decision_id, approval_id
+
+
+def _insert_pending_retry_child(app, root_id, action_id, decision_id, approval_id):
+    """Seed a SECOND pending Execution contending for one approval.
+
+    Unreachable through the public API by design: PR 1 forbids a second root on
+    a Decision, and POST /executions/{id}/retry requires a terminal parent. The
+    row is written directly so the losing side of the race can be observed
+    staying PENDING over real HTTP.
+    """
+    conn = app.config["VOSCUS_EXECUTION_SERVICE"].connection
+    child = str(uuid.uuid4())
+    with conn:
+        conn.execute(
+            "INSERT INTO executions (execution_id, action_id, decision_id, "
+            "approval_id, status, executor_type, executor_id, request_id, "
+            "request_fingerprint, idempotency_key, retry_of_execution_id, "
+            "attempt_number) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, 2)",
+            (
+                child, action_id, decision_id, approval_id, "claude_code", "tool-1",
+                "r-child", f"fp-{child}", f"idem-{child}", root_id,
+            ),
+        )
+    return child
+
+
+def _approval_row(app, approval_id):
+    return app.config["VOSCUS_EXECUTION_SERVICE"].connection.execute(
+        "SELECT * FROM escalations WHERE escalation_id = ?", (approval_id,)
+    ).fetchone()
+
+
+def test_approved_escalate_execution_authorizes_starts_and_spends_its_approval():
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id, approval_id = _seed_approved_escalate(app)
+
+    created = _create(client, action_id, decision_id, approval_id=approval_id)
+    assert created.status_code == 201
+    eid = created.get_json()["execution_id"]
+
+    authorized = _patch(client, eid, "authorize")
+    assert authorized.status_code == 200
+    assert authorized.get_json()["status"] == "authorized"
+
+    started, _lease = _start(client, eid)
+    assert started.status_code == 200
+    assert started.get_json()["status"] == "executing"
+
+    row = _approval_row(app, approval_id)
+    assert row["authorization_execution_id"] == eid
+    assert row["authorization_consumed_at"] is not None
+    # The API mints no bearer token, and never claims to have.
+    assert row["authorization_capability_id"].startswith("api_authorization_")
+
+
+def test_second_execution_on_one_approval_returns_409_and_stays_pending():
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id, approval_id = _seed_approved_escalate(app)
+    root = _create(
+        client, action_id, decision_id, approval_id=approval_id
+    ).get_json()["execution_id"]
+    loser = _insert_pending_retry_child(app, root, action_id, decision_id, approval_id)
+
+    assert _patch(client, root, "authorize").status_code == 200
+
+    resp = _patch(client, loser, "authorize")
+    assert resp.status_code == 409
+    body = resp.get_json()
+    assert body["error"]["code"] == "approval_already_consumed"
+    assert body["request_id"]
+
+    # The winner is named; the loser is untouched.
+    assert _approval_row(app, approval_id)["authorization_execution_id"] == root
+    assert client.get(f"/executions/{loser}", headers=HEADERS).get_json()[
+        "status"
+    ] == "pending"
+
+
+def test_the_losing_execution_can_neither_lease_nor_start():
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id, approval_id = _seed_approved_escalate(app)
+    root = _create(
+        client, action_id, decision_id, approval_id=approval_id
+    ).get_json()["execution_id"]
+    loser = _insert_pending_retry_child(app, root, action_id, decision_id, approval_id)
+    _patch(client, root, "authorize")
+    assert _patch(client, loser, "authorize").status_code == 409
+
+    lease = client.post(
+        f"/executions/{loser}/lease", json={"lease_owner": "worker-a"}, headers=HEADERS,
+    )
+    assert lease.status_code == 409
+    assert lease.get_json()["error"]["code"] == "execution_lease_fenced"
+
+    started = _patch(
+        client, loser, "start",
+        lease={"lease_owner": "worker-a", "fencing_token": 1},
+    )
+    assert started.status_code == 409
+    assert client.get(f"/executions/{loser}", headers=HEADERS).get_json()[
+        "status"
+    ] == "pending"
+
+
+def test_reauthorizing_the_winning_execution_is_idempotent():
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id, approval_id = _seed_approved_escalate(app)
+    eid = _create(
+        client, action_id, decision_id, approval_id=approval_id
+    ).get_json()["execution_id"]
+    first = _patch(client, eid, "authorize")
+    consumed_at = _approval_row(app, approval_id)["authorization_consumed_at"]
+
+    again = _patch(client, eid, "authorize")
+
+    assert again.status_code == 200
+    assert again.get_json()["authorized_at"] == first.get_json()["authorized_at"]
+    assert _approval_row(app, approval_id)["authorization_consumed_at"] == consumed_at
+
+
+def _latest_rejection_metadata(app):
+    row = app.config["VOSCUS_EXECUTION_SERVICE"].connection.execute(
+        "SELECT metadata_json FROM audit_log WHERE event_type = "
+        "'execution_transition_rejected' ORDER BY rowid DESC LIMIT 1"
+    ).fetchone()
+    return json.loads(row["metadata_json"])
+
+
+def test_reauthorizing_after_dispatch_returns_409_with_a_stable_audit_reason():
+    """The HTTP code and the durable audit reason must both be stable.
+
+    They are deliberately different vocabularies — `invalid_execution_transition`
+    is the wire code, `invalid_transition` is the reason ExecutionService already
+    records for a matrix failure — but neither may ever be a Python class name.
+    """
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id, approval_id = _seed_approved_escalate(app)
+    eid = _create(
+        client, action_id, decision_id, approval_id=approval_id
+    ).get_json()["execution_id"]
+    _patch(client, eid, "authorize")
+    _start(client, eid)
+    conn = app.config["VOSCUS_EXECUTION_SERVICE"].connection
+    before = conn.execute(
+        "SELECT COUNT(*) c FROM audit_log WHERE event_type = "
+        "'execution_transition_rejected'"
+    ).fetchone()["c"]
+
+    resp = _patch(client, eid, "authorize")
+
+    assert resp.status_code == 409
+    assert resp.get_json()["error"]["code"] == "invalid_execution_transition"
+    after = conn.execute(
+        "SELECT COUNT(*) c FROM audit_log WHERE event_type = "
+        "'execution_transition_rejected'"
+    ).fetchone()["c"]
+    assert after == before + 1
+    metadata = _latest_rejection_metadata(app)
+    assert metadata["reason_code"] == "invalid_transition"
+    assert "ExecutionTransitionError" not in json.dumps(metadata)
+
+
+def test_the_losing_execution_records_approval_already_consumed_in_its_audit():
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id, approval_id = _seed_approved_escalate(app)
+    root = _create(
+        client, action_id, decision_id, approval_id=approval_id
+    ).get_json()["execution_id"]
+    loser = _insert_pending_retry_child(app, root, action_id, decision_id, approval_id)
+    _patch(client, root, "authorize")
+
+    assert _patch(client, loser, "authorize").status_code == 409
+
+    metadata = _latest_rejection_metadata(app)
+    assert metadata["reason_code"] == "approval_already_consumed"
+    assert metadata["execution_id"] == loser
+
+
+def test_unauthenticated_reviewer_provenance_is_refused():
+    app = _app()
+    client = app.test_client()
+    db = app.config["VOSCUS_DB_SERVICE"]
+    active = app.config["VOSCUS_POLICY_PROVIDER"].get().policy_version
+    action = make_action(id=uuid.uuid4(), agent_id="test-agent")
+    result = evaluate_action(
+        action=action,
+        policy_set=make_policy_set(
+            require_approval=(make_rule(id="ra"),), policy_version=active
+        ),
+    )
+    action_id, decision_id, approval_id = db.persist_evaluation(
+        action=action, evaluation=result, request_id="seed"
+    )
+    db.resolve_approval(
+        approval_id=approval_id, outcome="approved", reason="ok",
+        reviewed_by="alice", identity_source="cli_self_asserted",
+    )
+    eid = _create(
+        client, action_id, decision_id, approval_id=approval_id
+    ).get_json()["execution_id"]
+
+    resp = _patch(client, eid, "authorize")
+    assert resp.status_code == 403
+    assert resp.get_json()["error"]["code"] == "approval_provenance_unverified"
+
+
+def test_approval_granted_under_a_different_policy_is_refused():
+    app = _app()
+    client = app.test_client()
+    db = app.config["VOSCUS_DB_SERVICE"]
+    active = app.config["VOSCUS_POLICY_PROVIDER"].get().policy_version
+    action = make_action(id=uuid.uuid4(), agent_id="test-agent")
+    # Granted under a policy version that is NOT the one now loaded — exactly
+    # what a policy reload leaves behind for an outstanding approval.
+    stale = make_policy_set(
+        require_approval=(make_rule(id="ra"),), policy_version=f"{active}-superseded"
+    )
+    result = evaluate_action(action=action, policy_set=stale)
+    action_id, decision_id, approval_id = db.persist_evaluation(
+        action=action, evaluation=result, request_id="seed"
+    )
+    db.resolve_approval(
+        approval_id=approval_id, outcome="approved", reason="ok",
+        reviewed_by="alice", identity_source="api_authenticated",
+    )
+    eid = _create(
+        client, action_id, decision_id, approval_id=approval_id
+    ).get_json()["execution_id"]
+
+    resp = _patch(client, eid, "authorize")
+    assert resp.status_code == 409
+    assert resp.get_json()["error"]["code"] == "approval_stale_policy"
+
+
+def _retry_children(app, execution_id):
+    return app.config["VOSCUS_EXECUTION_SERVICE"].connection.execute(
+        "SELECT COUNT(*) c FROM executions WHERE retry_of_execution_id = ?",
+        (execution_id,),
+    ).fetchone()["c"]
+
+
+def _retry(client, eid, *, key):
+    return client.post(
+        f"/executions/{eid}/retry", json={},
+        headers={**HEADERS, "Idempotency-Key": key},
+    )
+
+
+def _fail_escalate(client, eid):
+    """Drive an approved ESCALATE execution to FAILED, spending its approval."""
+    assert _patch(client, eid, "authorize").status_code == 200
+    _started, lease = _start(client, eid)
+    assert _patch(
+        client, eid, "fail", lease=lease, succeeded=False, failure_code="boom"
+    ).status_code == 200
+
+
+@pytest.mark.parametrize("warn", [False, True], ids=["allow", "warn"])
+def test_retry_without_a_policy_provider_succeeds_for_allow_and_warn(warn):
+    """A retry that binds no Approval must survive a policy-provider outage.
+
+    ``create_retry`` ignores ``active_policy_version`` unless the parent Decision
+    is ESCALATE, so resolving the provider first would turn a policy outage into
+    an outage for ordinary retries.
+    """
+    app = _app()
+    client = app.test_client()
+    db = app.config["VOSCUS_DB_SERVICE"]
+    action = make_action(id=uuid.uuid4(), agent_id="test-agent")
+    policy = make_policy_set(warn=(make_rule(id="w"),)) if warn else make_policy_set()
+    result = evaluate_action(action=action, policy_set=policy)
+    action_id, decision_id, escalation_id = db.persist_evaluation(
+        action=action, evaluation=result, request_id="seed"
+    )
+    assert escalation_id is None  # ALLOW and WARN never create an Approval
+    eid = _new_execution(client, action_id, decision_id)
+
+    _patch(client, eid, "fail", succeeded=False, failure_code="confirmed_failure")
+
+    app.config["VOSCUS_POLICY_PROVIDER"] = None
+
+    response = _retry(client, eid, key="retry-no-policy")
+    assert response.status_code == 201
+    body = response.get_json()
+    assert body["status"] == "pending"
+    assert body["retry_of_execution_id"] == eid
+    assert body["attempt_number"] == 2
+    assert _retry_children(app, eid) == 1
+
+
+def test_escalate_retry_without_a_policy_provider_fails_closed_and_inserts_nothing():
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id, approval_id = _seed_approved_escalate(app)
+    eid = _create(
+        client, action_id, decision_id, approval_id=approval_id
+    ).get_json()["execution_id"]
+    _fail_escalate(client, eid)
+
+    app.config["VOSCUS_POLICY_PROVIDER"] = None
+
+    response = _retry(client, eid, key="retry-escalate-no-policy")
+    assert response.status_code == 503
+    assert response.get_json()["error"]["code"] == "policy_not_loaded"
+    assert _retry_children(app, eid) == 0
+
+
+def test_escalate_retry_with_a_consumed_approval_requires_reauthorization():
+    """Unchanged by the lazy-resolution fix: a spent Approval still refuses."""
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id, approval_id = _seed_approved_escalate(app)
+    eid = _create(
+        client, action_id, decision_id, approval_id=approval_id
+    ).get_json()["execution_id"]
+    _fail_escalate(client, eid)
+
+    response = _retry(client, eid, key="retry-escalate-consumed")
+    assert response.status_code == 409
+    assert response.get_json()["error"]["code"] == "reauthorization_required"
+    assert _retry_children(app, eid) == 0
+
+
+def test_authorize_requires_a_policy_provider_but_other_transitions_do_not():
+    """Reporting an outcome must survive a policy-provider outage.
+
+    Only the verbs that bind authority (authorize, retry) need the active policy
+    version. Refusing to record a completed execution because the policy is
+    unavailable would strand work that already ran.
+    """
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id = _seed(app)
+    eid = _new_execution(client, action_id, decision_id)
+    _patch(client, eid, "authorize")
+    _started, lease = _start(client, eid)
+
+    app.config["VOSCUS_POLICY_PROVIDER"] = None
+
+    completed = _patch(client, eid, "complete", lease=lease, succeeded=True)
+    assert completed.status_code == 200
+    assert completed.get_json()["status"] == "succeeded"
+
+    action_id2, decision_id2 = _seed(app)
+    pending = _new_execution(client, action_id2, decision_id2)
+    refused = _patch(client, pending, "authorize")
+    assert refused.status_code == 503
+    assert refused.get_json()["error"]["code"] == "policy_not_loaded"
+
+
 def test_patch_execution_not_found_404():
     app = _app()
     client = app.test_client()
@@ -650,12 +1037,12 @@ def test_stale_state_maps_by_type_not_message(monkeypatch):
     action_id, decision_id = _seed(app)
     eid = _new_execution(client, action_id, decision_id)
 
-    svc = app.config["VOSCUS_EXECUTION_SERVICE"]
-
     def _raise_stale(*_a, **_k):
         raise ExecutionStaleStateError("totally different wording here")
 
-    monkeypatch.setattr(svc, "authorize_execution", _raise_stale)
+    monkeypatch.setattr(
+        executions_route, "authorize_execution_atomically", _raise_stale
+    )
     resp = _patch(client, eid, "authorize")
     assert resp.status_code == 409
     assert resp.get_json()["error"]["code"] == "stale_execution_state"
@@ -666,12 +1053,11 @@ def test_unexpected_service_error_maps_to_safe_500(monkeypatch):
     client = app.test_client()
     action_id, decision_id = _seed(app)
     eid = _new_execution(client, action_id, decision_id)
-    svc = app.config["VOSCUS_EXECUTION_SERVICE"]
 
     def _boom(*_a, **_k):
         raise RuntimeError("internal secret detail")
 
-    monkeypatch.setattr(svc, "authorize_execution", _boom)
+    monkeypatch.setattr(executions_route, "authorize_execution_atomically", _boom)
     resp = _patch(client, eid, "authorize")
     assert resp.status_code == 500
     body = resp.get_json()

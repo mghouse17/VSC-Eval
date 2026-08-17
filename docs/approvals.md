@@ -180,6 +180,34 @@ approval returns `409 approval_expired`; the waiter observes `EXPIRED` and the e
 never starts. `remaining_seconds` floors at 0. All timing uses the server clock — never
 a client clock.
 
+## An approval is a single-use execution authorization
+
+Approving is not granting a standing permit. An APPROVED approval authorizes
+**at most one** Execution, across every path — the Execution HTTP API, the
+shipped SDK, `AgentRuntime`, the GitHub gateway, and the guarded executors.
+Authorizing an Execution spends the approval in the same transaction that moves
+it `PENDING -> AUTHORIZED`; a second Execution presenting the same approval is
+refused with `409 approval_already_consumed` and stays `PENDING`.
+
+Two consequences operators notice in practice:
+
+- **Retrying a failed ESCALATE execution needs a fresh approval.** The failed
+  attempt already spent the original, so `POST /executions/{id}/retry` returns
+  `409 reauthorization_required`. Re-evaluate the action to obtain a new
+  decision and approval. A pre-authorization cancellation is the exception: it
+  never spent the approval, so that approval remains usable once.
+- **Reloading policy invalidates outstanding approvals.** An approval is bound
+  to the policy version its decision was evaluated under, so after
+  `POST /admin/reload-policy` an unspent approval granted under the previous
+  version fails closed with `409 approval_stale_policy`. Resolve outstanding
+  approvals before reloading, or expect the affected agents to re-request.
+
+Authorization additionally requires authenticated reviewer provenance: only an
+approval resolved through this operator-authenticated API
+(`identity_source = api_authenticated`) may authorize an execution. A CLI or
+self-asserted reviewer string is recorded for audit and refused at authorization
+with `403 approval_provenance_unverified`.
+
 ## Security model
 
 The API surfaces only booleans, enums, counts, digests, identifiers, timestamps, and

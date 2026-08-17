@@ -467,7 +467,7 @@ Applies exactly one transition, selected by the `transition` verb:
 
 | `transition` | Extra fields | Effect |
 |---|---|---|
-| `authorize` | — | PENDING → AUTHORIZED |
+| `authorize` | — | PENDING → AUTHORIZED (spends the Approval for ESCALATE — see below) |
 | `start` | — | AUTHORIZED → EXECUTING |
 | `complete` | `succeeded`(=true), `result_summary?`, `result_reference?`, `observed_effects?` | EXECUTING → SUCCEEDED |
 | `fail` | `succeeded`(=false), `failure_code`, `failure_summary?`, `observed_effects?` | → FAILED |
@@ -494,6 +494,43 @@ Applies exactly one transition, selected by the `transition` verb:
   fail with `400 execution_lease_required`; stale, expired, or replaced owners
   fail with `409 execution_lease_fenced`. Pre-dispatch authorization,
   cancellation, and confirmed failure remain unleased.
+
+#### `authorize` and single-use Approvals
+
+**An Approval is a single-use execution authorization, not a reusable permit.**
+It authorizes at most one Execution, across this API, the SDK, `AgentRuntime`,
+the GitHub gateway, and the guarded executors alike.
+
+When the Execution's Decision is `ESCALATE`, `authorize` atomically verifies the
+Approval, spends it, binds it to that Execution, and applies the transition — all
+in one transaction. If any part fails, all of it rolls back: the Approval stays
+unspent and the Execution stays `PENDING`.
+
+- A **second** Execution presenting the same Approval → `409
+  `approval_already_consumed``. It stays `PENDING` and can neither claim a lease
+  nor start.
+- Re-authorizing the **same** Execution is idempotent while it is still
+  `AUTHORIZED` and its binding is intact; once it is `EXECUTING` or terminal the
+  answer is `409 invalid_execution_transition`.
+- Concurrent callers are serialized, so exactly one wins.
+
+`authorize` also enforces reviewer provenance, conditions, expiry, supersession,
+and **policy-version binding against the currently loaded policy**. An Approval
+granted under a policy that has since been reloaded fails closed with `409
+approval_stale_policy`; obtain a new Decision and Approval.
+
+A loaded policy is required only where an Approval is actually bound:
+
+- `authorize` always resolves it — the verb exists to spend an Approval when the
+  Decision is ESCALATE, and an unverifiable policy binding must fail closed.
+- `POST /executions/{id}/retry` resolves it **only when the parent Decision is
+  ESCALATE**, because only that retry reuses an Approval. An ALLOW or WARN retry
+  never touches the policy provider and succeeds during a policy outage.
+
+Without a loaded policy those cases return `503 policy_not_loaded` and create
+nothing. Every other transition — `start`, `complete`, `fail`, `cancel`,
+`confirm_cancelled`, `mark_timed_out`, `mark_unknown` — keeps working through a
+policy outage so work that already ran can still be reported.
 
 ### Execution lease claim and heartbeat
 
@@ -532,9 +569,27 @@ when absent (or not owned by the caller: `403 agent_id_mismatch`).
 | 409 | `idempotency_conflict` | key reused for a materially different create |
 | 409 | `approval_required` / `approval_expired` | ESCALATE authorization not satisfied |
 | 403 | `execution_not_authorized` | decision disposition forbids execution |
+| 409 | `approval_already_consumed` | the Approval already authorized another Execution |
+| 409 | `approval_superseded` | the Approval was invalidated before being spent |
+| 409 | `approval_stale_policy` | granted under a policy version that is no longer loaded |
+| 409 | `approval_conditions_unsupported` | the Approval carries conditions Voscus cannot verify |
+| 403 | `approval_provenance_unverified` | the reviewer was not authenticated (`identity_source`) |
+| 409 | `approval_binding_mismatch` | the Approval does not bind to this Decision/Action/Execution |
+| 409 | `approval_capability_unrecoverable` | spent on an Execution that has already moved on |
+| 409 | `approval_rejected` / `approval_cancelled` / `approval_not_approved` | terminal non-approved status |
+| 409 | `approval_not_authorizable` | the Approval cannot authorize (unclassified) |
+| 409 | `reauthorization_required` | a retry cannot reuse the parent's spent or invalid Approval |
+| 503 | `policy_not_loaded` | no active policy to bind the Approval against (`authorize`, and `retry` of an ESCALATE parent) |
+
+`approval_provenance_unverified` carries 403 but is **not** an authentication
+failure: the API key was accepted, and it is the Approval that cannot authorize.
+The SDK maps it by code, so it surfaces as `VoscusApprovalNotAuthorizableError`
+rather than `VoscusAuthenticationError`.
 
 `retry` (`POST /executions/{id}/retry`) is implemented and requires an
-`Idempotency-Key`.
+`Idempotency-Key`. For an ESCALATE Decision it reuses the parent's Approval only
+while that Approval is still valid **and unspent**; otherwise it returns `409
+reauthorization_required` without creating an Execution row.
 
 ### Recovery operations
 

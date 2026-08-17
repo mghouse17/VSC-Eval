@@ -1064,6 +1064,24 @@ def _mutate_cross_project(conn, fixture):
     )
 
 
+def _repoint_execution_action(conn, fixture):
+    """Point a live execution at a different action, past the 030 guard.
+
+    Migration 030 makes an execution's action/decision/approval immutable once
+    it leaves PENDING, so this corruption can no longer be written through
+    ordinary SQL — which is the point of that trigger. The guard is dropped for
+    this one rewrite deliberately: the property under test here is that the
+    RECOVERY READER refuses a broken link, and that must still hold for a
+    corrupt row that arrived some other way (a restored backup, a direct file
+    edit, or a database predating the trigger).
+    """
+    conn.execute("DROP TRIGGER IF EXISTS executions_binding_is_immutable_after_pending")
+    conn.execute(
+        "UPDATE executions SET action_id = ? WHERE execution_id = ?",
+        (_decoy_action(conn, AGENT_NAME), fixture.execution_id),
+    )
+
+
 def _mutate_execution_project_null_with_lifecycle(conn, fixture):
     """The case a bare ``e.project_id IS p.project_id`` would wrongly admit.
 
@@ -1111,9 +1129,8 @@ _NEGATIVES = {
         "UPDATE actions SET agent_id = 'someone-else' WHERE action_id = ?",
         (f.action_id,),
     ),
-    "execution points at another action": lambda conn, f: conn.execute(
-        "UPDATE executions SET action_id = ? WHERE execution_id = ?",
-        (_decoy_action(conn, AGENT_NAME), f.execution_id),
+    "execution points at another action": (
+        lambda conn, f: _repoint_execution_action(conn, f)
     ),
     "session project differs from execution": lambda conn, f: conn.execute(
         "UPDATE sessions SET project_id = ? WHERE session_id = ?",

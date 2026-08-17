@@ -1388,6 +1388,13 @@ _COLUMN_INDEX_DEPENDENCIES = {
     ("actions", "agent_id"): "idx_actions_agent_id",
 }
 
+# Likewise for triggers whose body names the column. Migration 030 freezes a
+# consumed approval authorization by comparing EVERY escalations column, so it
+# references the whole row by design.
+_COLUMN_TRIGGER_DEPENDENCIES = {
+    ("escalations", "resolved_at"): "escalations_consumed_authorization_is_immutable",
+}
+
 
 @pytest.mark.parametrize("table,column", [
     ("actions", "agent_id"),
@@ -1401,6 +1408,9 @@ def test_is_schema_current_false_when_required_column_is_missing(table, column):
     dependent_index = _COLUMN_INDEX_DEPENDENCIES.get((table, column))
     if dependent_index:
         c.execute(f"DROP INDEX {dependent_index}")
+    dependent_trigger = _COLUMN_TRIGGER_DEPENDENCIES.get((table, column))
+    if dependent_trigger:
+        c.execute(f"DROP TRIGGER {dependent_trigger}")
     c.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
     assert is_schema_current(c) is False
     c.close()
