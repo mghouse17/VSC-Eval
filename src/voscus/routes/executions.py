@@ -36,6 +36,7 @@ from voscus.db.errors import (
     ApprovalExpiredError,
     ApprovalRequiredError,
     ExecutionDeadlineExceededError,
+    ExecutionAttemptConflictError,
     ExecutionLeaseBusyError,
     ExecutionLeaseFencedError,
     ExecutionNotAuthorizedError,
@@ -86,6 +87,8 @@ _SERVICE_ERROR_MAP: tuple[tuple[type[Exception], int, str, str], ...] = (
      "Possibly dispatched work cannot be reclaimed."),
     (ExecutionStaleStateError, 409, "stale_execution_state",
      "The execution state changed before the transition was applied."),
+    (ExecutionAttemptConflictError, 409, "execution_attempt_conflict",
+     "The logical execution attempt already exists."),
     (ExecutionNotFoundError, 404, "execution_not_found", "Execution not found."),
     (IdempotencyConflictError, 409, "idempotency_conflict",
      "The idempotency key maps to a different request."),
@@ -252,9 +255,17 @@ def _validate_create_linkage(  # pylint: disable=too-many-return-statements,too-
     return None, project_id
 
 
-def _idempotency_key() -> str | None:
-    key = request.headers.get(IDEMPOTENCY_KEY_HEADER)
-    return key.strip() if key and key.strip() else None
+def _required_idempotency_key(request_id: str):
+    key = request.headers.get(IDEMPOTENCY_KEY_HEADER, "").strip()
+    if not key:
+        return None, request_id_error(
+            400, "idempotency_key_required", "Idempotency-Key is required", request_id,
+        )
+    if len(key) > 256 or not key.isascii() or not key.isprintable():
+        return None, request_id_error(
+            400, "invalid_idempotency_key", "Idempotency-Key is invalid", request_id,
+        )
+    return key, None
 
 
 def _serialize(execution: Any, request_id: str) -> dict[str, Any]:
@@ -415,6 +426,11 @@ def create_execution_route(action_id: str):  # pylint: disable=too-many-return-s
         return inject_request_id(auth.error, request_id)
     assert auth.principal is not None
 
+    idempotency_key, key_error = _required_idempotency_key(request_id)
+    if key_error is not None:
+        return key_error
+    assert idempotency_key is not None
+
     req = load_json_object_request(required_fields=_CREATE_REQUIRED_FIELDS)
     if req.error is not None:
         return inject_request_id(req.error, request_id)
@@ -457,11 +473,11 @@ def create_execution_route(action_id: str):  # pylint: disable=too-many-return-s
             executor_type=executor_type, executor_id=executor_id,
             request_id=request_id, approval_id=approval_id,
             project_id=resolved_project, metadata=metadata,
-            idempotency_key=_idempotency_key(), actor=auth.principal.id,
+            idempotency_key=idempotency_key, actor=auth.principal.id,
         )
     except ExecutionValidationError:
         return request_id_error(400, "invalid_request", "Request is not valid", request_id)
-    except IdempotencyConflictError as exc:
+    except (IdempotencyConflictError, ExecutionAttemptConflictError) as exc:
         return _map_service_error(exc, request_id)
     except (DatabaseError, sqlite3.Error):
         _log.error("voscus.executions.create_persistence_error", extra={"request_id": request_id})
@@ -651,6 +667,11 @@ def retry_execution_route(execution_id: str):
         return inject_request_id(auth.error, request_id)
     assert auth.principal is not None
 
+    idempotency_key, key_error = _required_idempotency_key(request_id)
+    if key_error is not None:
+        return key_error
+    assert idempotency_key is not None
+
     req = load_json_object_request(required_fields=())
     if req.error is not None:
         return inject_request_id(req.error, request_id)
@@ -664,13 +685,6 @@ def retry_execution_route(execution_id: str):
         metadata = _opt_obj(data, "metadata")
     except _BadRequest as exc:
         return request_id_error(400, "invalid_request", exc.message, request_id)
-    idempotency_key = _idempotency_key()
-    if idempotency_key is None:
-        return request_id_error(
-            400, "idempotency_key_required",
-            "Idempotency-Key is required for execution retry", request_id,
-        )
-
     svc, svc_err = _service(request_id)
     if svc_err is not None:
         return svc_err

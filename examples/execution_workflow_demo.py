@@ -122,7 +122,9 @@ def _submit_and_prepare(client: VoscusClient, target: str, goal: str) -> tuple[s
     """Submit an action and return its server-assigned (action_id, decision_id),
     taken straight from the decision response. Raises if the decision would block
     execution, or if the ids are unexpectedly absent."""
-    decision = client.decisions.create(_action(target, goal))
+    decision = client.decisions.create(
+        _action(target, goal), idempotency_key=generate_idempotency_key()
+    )
     _step("decision", f"{decision.decision.value}  (request_id={decision.request_id})")
     if decision.decision.value in ("BLOCK", "ESCALATE"):
         raise RuntimeError(
@@ -143,6 +145,7 @@ def _create_authorize_start(client: VoscusClient, action_id: str, decision_id: s
         ExecutionCreateRequest(
             executor_type="claude_code", executor_id="demo-tool", decision_id=decision_id
         ),
+        idempotency_key=generate_idempotency_key(),
     )
     _step("created", execution.status.value)
     execution = client.executions.authorize(execution.execution_id)
@@ -215,6 +218,7 @@ def run_guardrail(client: VoscusClient) -> None:
         ExecutionCreateRequest(
             executor_type="claude_code", executor_id="demo-tool", decision_id=decision_id
         ),
+        idempotency_key=generate_idempotency_key(),
     )
     _step("created", execution.status.value)
     try:

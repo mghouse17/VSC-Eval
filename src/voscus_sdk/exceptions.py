@@ -172,6 +172,11 @@ class VoscusIdempotencyConflictError(VoscusConflictError):
     materially different request. Never retried by the SDK."""
 
 
+class VoscusExecutionAttemptConflictError(VoscusConflictError):
+    """409 ``execution_attempt_conflict`` -- the Decision already has its root
+    attempt, or the retry parent already has its one child. Never retried."""
+
+
 class VoscusExecutionTransitionError(VoscusAPIError):
     """``invalid_execution_transition`` — a requested execution state change is
     not permitted by the server's transition matrix. Never retried."""
@@ -270,6 +275,7 @@ class VoscusApprovalWaitTimeoutError(VoscusApprovalError):
 _CODE_OVERRIDES: dict[str, type[VoscusAPIError]] = {
     "invalid_execution_transition": VoscusExecutionTransitionError,
     "idempotency_conflict": VoscusIdempotencyConflictError,
+    "execution_attempt_conflict": VoscusExecutionAttemptConflictError,
     "conflicting_auth": VoscusValidationError,
     "execution_lease_busy": VoscusExecutionLeaseError,
     "execution_lease_fenced": VoscusExecutionLeaseError,

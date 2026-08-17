@@ -98,6 +98,7 @@ def test_report_started_metadata_is_copied_not_mutated():
         action_id="act_1", decision_id="dec_1",
         executor_type="connector", executor_id="gh1",
         external_execution_id="ext-1", metadata=caller_metadata,
+        idempotency_key="idem-metadata-copy",
     )
     assert caller_metadata == {"team": "infra"}  # never mutated
     create_body = json.loads(record[0].content)
@@ -111,6 +112,7 @@ def test_report_started_matching_external_id_in_metadata_is_accepted():
         action_id="act_1", decision_id="dec_1",
         executor_type="connector", executor_id="gh1",
         external_execution_id="ext-1", metadata={"external_execution_id": "ext-1"},
+        idempotency_key="idem-matching-external",
     )
     assert json.loads(record[0].content)["metadata"]["external_execution_id"] == "ext-1"
 
@@ -121,8 +123,9 @@ def test_report_started_conflicting_external_id_raises_before_http():
     with pytest.raises(VoscusValidationError):
         executions.report_started(
             action_id="act_1", decision_id="dec_1",
-            executor_type="connector", executor_id="gh1",
-            external_execution_id="ext-B", metadata={"external_execution_id": "ext-A"},
+                executor_type="connector", executor_id="gh1",
+                external_execution_id="ext-B", metadata={"external_execution_id": "ext-A"},
+                idempotency_key="idem-conflicting-external",
         )
     assert not record  # validated before any network call
 
@@ -145,8 +148,9 @@ def test_report_started_maps_pending_contract_stale_state_error():
     executions = make_executions(handler)
     with pytest.raises(VoscusExecutionTransitionError):
         executions.report_started(
-            action_id="act_1", decision_id="dec_1",
-            executor_type="connector", executor_id="gh1",
+                action_id="act_1", decision_id="dec_1",
+                executor_type="connector", executor_id="gh1",
+                idempotency_key="idem-stale-start",
         )
 
 
@@ -268,10 +272,11 @@ def test_report_result_maps_pending_contract_404_no_route():
 def test_report_execution_started_wrapper_delegates():
     record: list[httpx.Request] = []
     with make_client(_started_handler(record)) as client:
-        result = client.report_execution_started(
-            action_id="act_1", decision_id="dec_1",
-            executor_type="connector", executor_id="gh1",
-        )
+            result = client.report_execution_started(
+                action_id="act_1", decision_id="dec_1",
+                executor_type="connector", executor_id="gh1",
+                idempotency_key="idem-wrapper-started",
+            )
     assert result.status is ExecutionStatus.EXECUTING
     assert len(record) == 4  # create + authorize + claim + start
 

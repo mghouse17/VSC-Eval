@@ -52,9 +52,11 @@ def _create_body(decision_id, **over):
 
 
 def _create(client, action_id, decision_id, *, headers=None, **over):
+    if headers is None:
+        headers = {**HEADERS, "Idempotency-Key": f"idem-{uuid.uuid4()}"}
     return client.post(
         f"/actions/{action_id}/executions", json=_create_body(decision_id, **over),
-        headers=HEADERS if headers is None else headers,
+        headers=headers,
     )
 
 
@@ -110,7 +112,11 @@ def test_create_echoes_request_id_header():
     resp = client.post(
         f"/actions/{action_id}/executions",
         json=_create_body(decision_id),
-        headers={**HEADERS, "X-Request-ID": "req-abc-123"},
+        headers={
+            **HEADERS,
+            "X-Request-ID": "req-abc-123",
+            "Idempotency-Key": "idem-request-id",
+        },
     )
     assert resp.status_code == 201
     assert resp.get_json()["request_id"] == "req-abc-123"
@@ -155,6 +161,27 @@ def test_create_idempotency_conflict_returns_409():
     assert conflict.get_json()["error"]["code"] == "idempotency_conflict"
 
 
+def test_different_keys_cannot_fork_one_decision_attempt():
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id = _seed(app)
+
+    first = _create(
+        client, action_id, decision_id,
+        headers={**HEADERS, "Idempotency-Key": "idem-root-one"},
+    )
+    second = _create(
+        client, action_id, decision_id,
+        headers={**HEADERS, "Idempotency-Key": "idem-root-two"},
+    )
+
+    assert first.status_code == 201
+    assert second.status_code == 409
+    assert second.get_json()["error"]["code"] == "execution_attempt_conflict"
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+    assert conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 1
+
+
 def test_create_missing_api_key_401():
     app = _app()
     client = app.test_client()
@@ -162,6 +189,36 @@ def test_create_missing_api_key_401():
     resp = client.post(f"/actions/{action_id}/executions", json=_create_body(decision_id))
     assert resp.status_code == 401
     assert resp.get_json()["error"]["code"] == "missing_api_key"
+
+
+def test_create_missing_idempotency_key_400_without_persistence():
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id = _seed(app)
+
+    resp = _create(client, action_id, decision_id, headers=HEADERS)
+
+    assert resp.status_code == 400
+    assert resp.get_json()["error"]["code"] == "idempotency_key_required"
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+    assert conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("key", [" ", "x" * 257, "bad\x7fkey", "caf\N{LATIN SMALL LETTER E WITH ACUTE}"])
+def test_create_invalid_idempotency_key_400(key):
+    app = _app()
+    client = app.test_client()
+    action_id, decision_id = _seed(app)
+
+    resp = _create(
+        client, action_id, decision_id,
+        headers={**HEADERS, "Idempotency-Key": key},
+    )
+
+    assert resp.status_code == 400
+    assert resp.get_json()["error"]["code"] in {
+        "idempotency_key_required", "invalid_idempotency_key",
+    }
 
 
 def test_create_invalid_auth_scheme_rejected_even_with_legacy_key():
@@ -183,7 +240,7 @@ def test_create_missing_required_field_400():
     resp = client.post(
         f"/actions/{action_id}/executions",
         json={"executor_type": "claude_code", "executor_id": "tool-1"},  # no decision_id
-        headers=HEADERS,
+        headers={**HEADERS, "Idempotency-Key": "idem-missing-field"},
     )
     assert resp.status_code == 400
     assert resp.get_json()["error"]["code"] == "invalid_request"
@@ -369,6 +426,7 @@ def test_execution_lease_routes_enforce_action_owner():
     execution = svc.create_execution(
         action_id=action_id, decision_id=decision_id,
         executor_type="remote", executor_id="worker", request_id="seed-exec",
+        idempotency_key="idem-lease-owner",
     )
     svc.authorize_execution(execution.execution_id)
     response = client.post(
@@ -537,6 +595,7 @@ def test_retry_route_enforces_action_owner():
     previous = svc.create_execution(
         action_id=action_id, decision_id=decision_id,
         executor_type="claude_code", executor_id="tool-1", request_id="seed-exec",
+        idempotency_key="idem-retry-owner",
     )
     svc.fail_execution(previous.execution_id, failure_code="confirmed")
     response = client.post(
@@ -576,6 +635,7 @@ def test_patch_ownership_enforced():
     execution = svc.create_execution(
         action_id=action_id, decision_id=decision_id,
         executor_type="claude_code", executor_id="tool-1", request_id="seed-exec",
+        idempotency_key="idem-patch-owner",
     )
     resp = _patch(client, execution.execution_id, "authorize")
     assert resp.status_code == 403
@@ -665,6 +725,7 @@ def test_get_ownership_enforced():
     execution = svc.create_execution(
         action_id=action_id, decision_id=decision_id,
         executor_type="claude_code", executor_id="tool-1", request_id="seed-exec",
+        idempotency_key="idem-get-owner",
     )
     resp = client.get(f"/executions/{execution.execution_id}", headers=HEADERS)
     assert resp.status_code == 403

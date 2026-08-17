@@ -20,12 +20,11 @@ Two high-level helpers compose these primitives:
   TIMED_OUT→mark_timed_out, UNKNOWN→mark_unknown).
 
 Execution *state* is never computed locally — the SDK only serializes intent and
-parses the server's result. All mutating calls carry an idempotency key
-(auto-generated when the caller does not supply one). **Create is deduplicated by
-key** (``(project_id, idempotency_key)``); transition ``PATCH``es are CAS-protected
-but **not** key-deduplicated, so a repeated transition after a committed-but-unobserved
-response may return a transition conflict rather than replaying. See the support
-matrix and route limitations in ``src/voscus_sdk/README.md``.
+parses the server's result. Callers must create and retain the idempotency key for
+``create``, ``report_started``, and ``retry`` so an application-level retry reuses
+the same logical-operation identity. Transition ``PATCH``es remain CAS-protected
+but are not key-deduplicated; their transport keys are generated when omitted.
+See the support matrix and route limitations in ``src/voscus_sdk/README.md``.
 """
 
 from __future__ import annotations
@@ -35,7 +34,7 @@ from dataclasses import replace
 from typing import Any, Mapping
 
 from voscus_sdk.exceptions import VoscusValidationError
-from voscus_sdk.identifiers import generate_idempotency_key
+from voscus_sdk.identifiers import generate_idempotency_key, require_idempotency_key
 from voscus_sdk.models.executions import (
     REPORTABLE_EXECUTION_STATUSES,
     Execution,
@@ -95,7 +94,7 @@ class Executions(Resource):
         action_id: str,
         request: ExecutionCreateRequest,
         *,
-        idempotency_key: str | None = None,
+        idempotency_key: str,
     ) -> Execution:
         """Create an Execution — ``POST /actions/{id}/executions`` (live route)."""
         payload = request.to_payload()
@@ -105,7 +104,7 @@ class Executions(Resource):
             "POST",
             f"/actions/{action_id}/executions",
             json=payload,
-            idempotency_key=idempotency_key or generate_idempotency_key(),
+            idempotency_key=require_idempotency_key(idempotency_key),
         )
         return Execution.from_response(response.body, meta=self._meta(response))
 
@@ -233,7 +232,7 @@ class Executions(Resource):
         approval_id: str | None = None,
         external_execution_id: str | None = None,
         metadata: Mapping[str, Any] | None = None,
-        idempotency_key: str | None = None,
+        idempotency_key: str,
     ) -> Execution:
         """Report that an execution has started — composes create→authorize→start.
 
@@ -247,6 +246,7 @@ class Executions(Resource):
         undo prior steps; any partial progress is server-visible and resolved via the
         canonical execution lifecycle.
         """
+        idempotency_key = require_idempotency_key(idempotency_key)
         merged_metadata = _merge_external_execution_id(metadata, external_execution_id)
         request = ExecutionCreateRequest(
             executor_type=executor_type,
@@ -318,13 +318,13 @@ class Executions(Resource):
             lease=lease,
         )
 
-    def retry(self, execution_id: str, *, idempotency_key: str | None = None) -> Execution:
+    def retry(self, execution_id: str, *, idempotency_key: str) -> Execution:
         """Seed a new Execution from a FAILED/CANCELLED one (live server route)."""
         response = self._transport.request(
             "POST",
             f"/executions/{execution_id}/retry",
             json={},
-            idempotency_key=idempotency_key or generate_idempotency_key(),
+            idempotency_key=require_idempotency_key(idempotency_key),
         )
         return Execution.from_response(response.body, meta=self._meta(response))
 

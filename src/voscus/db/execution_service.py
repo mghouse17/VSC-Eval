@@ -31,6 +31,7 @@ from voscus.db.errors import (
     ExecutionLeaseFencedError,
     ExecutionDeadlineExceededError,
     ExecutionOutcomeUnknownError,
+    ExecutionAttemptConflictError,
     ExecutionStaleStateError,
     IdempotencyConflictError,
     ReauthorizationRequiredError,
@@ -44,6 +45,7 @@ from voscus.domain_model.common import (
     ExecutionTransitionError,
     compute_request_fingerprint,
     utc_now,
+    validate_idempotency_key,
     validate_request_id,
 )
 from voscus.domain_model.enums import (
@@ -227,11 +229,11 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
         executor_type: str,
         executor_id: str,
         request_id: str,
+        idempotency_key: str,
         approval_id: str | None = None,
         project_id: str | None = None,
         session_id: str | None = None,
         run_id: str | None = None,
-        idempotency_key: str | None = None,
         metadata: Mapping[str, Any] | None = None,
         actor: str = "system",
     ) -> Execution:
@@ -257,24 +259,28 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
         executor_type: str,
         executor_id: str,
         request_id: str,
+        idempotency_key: str,
         approval_id: str | None = None,
         project_id: str | None = None,
         session_id: str | None = None,
         run_id: str | None = None,
-        idempotency_key: str | None = None,
         metadata: Mapping[str, Any] | None = None,
         actor: str = "system",
     ) -> ExecutionCreationResult:
         """Create a new PENDING Execution and report whether it was replayed.
 
         The server computes request_fingerprint (it is never a caller input).
-        When idempotency_key is set, a duplicate insert is resolved against
+        The required idempotency_key resolves a duplicate insert against
         (project_id, idempotency_key): an identical request returns the existing
         Execution with ``replayed=True``; a materially different one raises
-        IdempotencyConflictError. An IntegrityError with no matching key row is
-        unrelated and is re-raised unchanged.
+        IdempotencyConflictError. A second root for the Decision raises
+        ExecutionAttemptConflictError even under a different key. An unrelated
+        IntegrityError is re-raised unchanged.
         """
         validate_request_id(request_id, ExecutionValidationError)
+        idempotency_key = validate_idempotency_key(
+            idempotency_key, ExecutionValidationError
+        )
         fingerprint = compute_request_fingerprint(
             operation=FINGERPRINT_OP_CREATE,
             action_id=action_id, decision_id=decision_id, approval_id=approval_id,
@@ -308,12 +314,21 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
                     event_type="execution_recorded", actor=actor, request_id=execution.request_id,
                 )
         except sqlite3.IntegrityError:
-            if execution.idempotency_key is None:
-                raise
+            assert execution.idempotency_key is not None
             existing = domain_store.find_execution_by_idempotency_key(
                 self._conn, execution.project_id, execution.idempotency_key
             )
+            attempt = domain_store.find_execution_by_attempt_identity(
+                self._conn,
+                decision_id=execution.decision_id,
+                retry_of_execution_id=execution.retry_of_execution_id,
+            )
             if existing is None:
+                if attempt is not None:
+                    raise ExecutionAttemptConflictError(
+                        "the logical execution attempt already exists "
+                        f"(execution {attempt.execution_id!r})"
+                    ) from None
                 # Unrelated integrity failure (FK/CHECK/PK/other unique) — never
                 # a masked idempotency response.
                 raise
@@ -541,7 +556,7 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
     # ------------------------------------------------------------------
 
     def create_retry(  # pylint: disable=too-many-arguments,too-many-locals
-        self, execution_id: str, *, request_id: str, idempotency_key: str | None = None,
+        self, execution_id: str, *, request_id: str, idempotency_key: str,
         metadata: Mapping[str, Any] | None = None, actor: str = "system",
         now: datetime | None = None,
     ) -> Execution:
@@ -556,6 +571,9 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
         """
         now = now or utc_now()
         validate_request_id(request_id, ExecutionValidationError)
+        idempotency_key = validate_idempotency_key(
+            idempotency_key, ExecutionValidationError
+        )
         previous = self._load_or_raise(execution_id)
         if previous.status not in RETRYABLE_EXECUTION_STATUSES:
             raise ExecutionTransitionError(

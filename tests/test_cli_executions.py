@@ -33,6 +33,7 @@ def _seed_execution(db_path, **create_over) -> str:
     kwargs = {
         "action_id": action_id, "decision_id": decision_id,
         "executor_type": "claude_code", "executor_id": "tool-1", "request_id": "r1",
+        "idempotency_key": f"idem-{uuid.uuid4()}",
     }
     kwargs.update(create_over)
     execution = ExecutionService(conn).create_execution(**kwargs)

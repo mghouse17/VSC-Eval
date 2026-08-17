@@ -10,6 +10,9 @@ return the identical evaluation envelope, parsed into an
 :class:`~voscus_sdk.models.decisions.EvaluationResponse`. The SDK never computes
 a decision locally; the server owns policy, risk, and blast-radius evaluation.
 
+Persisted decisions require a caller-owned idempotency key. Generate it before
+the first attempt and retain it until the authoritative response is observed.
+
 Note on ``project_id``: the HTTP evaluation endpoints validate the Phase-0 engine
 Action, whose field set does not include ``project_id`` (an unknown action field
 is rejected as ``invalid_action``). ``default_project_id`` is therefore *not*
@@ -23,6 +26,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from voscus_sdk.exceptions import VoscusValidationError
+from voscus_sdk.identifiers import require_idempotency_key
 from voscus_sdk.logging import logger
 from voscus_sdk.models.decisions import EvaluationResponse
 from voscus_sdk.resources.base import Resource
@@ -39,7 +43,7 @@ class Decisions(Resource):
         *,
         session_id: str | None = None,
         run_id: str | None = None,
-        idempotency_key: str | None = None,
+        idempotency_key: str,
         project_id: str | None = None,
     ) -> EvaluationResponse:
         """High-level decision request — composes :meth:`create` (``POST /decisions``).
@@ -72,7 +76,7 @@ class Decisions(Resource):
         *,
         session_id: str | None = None,
         run_id: str | None = None,
-        idempotency_key: str | None = None,
+        idempotency_key: str,
         project_id: str | None = None,
     ) -> EvaluationResponse:
         """Evaluate and **persist** an audited decision via ``POST /decisions``.
@@ -88,7 +92,8 @@ class Decisions(Resource):
         if run_id is not None:
             payload["run_id"] = run_id
         response = self._transport.request(
-            "POST", "/decisions", json=payload, idempotency_key=idempotency_key,
+            "POST", "/decisions", json=payload,
+            idempotency_key=require_idempotency_key(idempotency_key),
             project_id=(
                 project_id if project_id is not None else self._config.default_project_id
             ),

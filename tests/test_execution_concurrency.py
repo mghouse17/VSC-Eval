@@ -25,7 +25,11 @@ import pytest
 
 from tests.factories import make_action, make_policy_set
 from voscus.db.audit_hash import verify_audit_chain
-from voscus.db.errors import ExecutionStaleStateError, ExecutionTransitionError
+from voscus.db.errors import (
+    ExecutionAttemptConflictError,
+    ExecutionStaleStateError,
+    ExecutionTransitionError,
+)
 from voscus.db.execution_service import ExecutionService
 from voscus.db.service import DatabaseService
 from voscus.db.store import connect_db, initialize_db
@@ -46,10 +50,22 @@ def _seed_authorized(conn: sqlite3.Connection) -> str:
     assert esc is None
     execution = esvc.create_execution(
         action_id=aid, decision_id=did, executor_type="connector", executor_id="gh1",
-        request_id="r-seed",
+        request_id="r-seed", idempotency_key="idem-concurrency-seed",
     )
     esvc.authorize_execution(execution.execution_id, now=WINNER_NOW)
     return execution.execution_id
+
+
+def _seed_allow_decision(conn: sqlite3.Connection) -> tuple[str, str]:
+    """Persist one ALLOW Action/Decision pair without creating an Execution."""
+    db = DatabaseService(conn)
+    action = make_action(id=uuid.uuid4())
+    result = evaluate_action(action=action, policy_set=make_policy_set())
+    action_id, decision_id, escalation = db.persist_evaluation(
+        action=action, evaluation=result, request_id="seed-root-race",
+    )
+    assert escalation is None
+    return action_id, decision_id
 
 
 def _exec_events(conn: sqlite3.Connection, execution_id: str) -> list[tuple[str, dict]]:
@@ -166,6 +182,66 @@ def test_cas_loser_raises_typed_stale_state_error(tmp_path):
 
     conn1.close()
     conn2.close()
+
+
+def test_concurrent_different_keys_cannot_fork_one_decision(tmp_path):
+    """Two simultaneous caller keys still produce one root attempt."""
+    db_path = tmp_path / "root_attempt_race.db"
+    setup_conn = connect_db(str(db_path))
+    initialize_db(setup_conn)
+    setup_conn.execute("PRAGMA journal_mode = WAL")
+    action_id, decision_id = _seed_allow_decision(setup_conn)
+    setup_conn.close()
+
+    barrier = threading.Barrier(2)
+    results: list[tuple[str, object]] = []
+    lock = threading.Lock()
+
+    def worker(key: str) -> None:
+        conn = connect_db(str(db_path))
+        conn.execute("PRAGMA busy_timeout = 10000")
+        try:
+            barrier.wait()
+            execution = ExecutionService(conn).create_execution(
+                action_id=action_id,
+                decision_id=decision_id,
+                executor_type="connector",
+                executor_id="gh1",
+                request_id=f"req-{key}",
+                idempotency_key=key,
+            )
+            outcome: tuple[str, object] = ("ok", execution)
+        except Exception as exc:  # pylint: disable=broad-except
+            outcome = ("err", exc)
+        finally:
+            conn.close()
+        with lock:
+            results.append(outcome)
+
+    threads = [
+        threading.Thread(target=worker, args=(f"idem-root-race-{index}",))
+        for index in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    successes = [value for kind, value in results if kind == "ok"]
+    errors = [value for kind, value in results if kind == "err"]
+    assert len(successes) == 1, results
+    assert len(errors) == 1, results
+    assert isinstance(errors[0], ExecutionAttemptConflictError), results
+
+    verify_conn = connect_db(str(db_path))
+    assert verify_conn.execute(
+        "SELECT COUNT(*) FROM executions WHERE decision_id = ?", (decision_id,)
+    ).fetchone()[0] == 1
+    assert verify_conn.execute(
+        "SELECT COUNT(*) FROM audit_log WHERE event_type = 'execution_recorded'"
+    ).fetchone()[0] == 1
+    assert verify_audit_chain(verify_conn).valid is True
+    verify_conn.close()
 
 
 @pytest.mark.skipif(

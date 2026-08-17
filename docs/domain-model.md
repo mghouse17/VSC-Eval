@@ -773,7 +773,8 @@ Execution row); approved-but-expired-before-dispatch (`start_execution`
 transitions to `CANCELLED`); attempted-and-failed (`failed`); timed out
 (`timed_out`); unknown connector outcome (`unknown` — **never** recorded as
 `succeeded`); success (`succeeded`); and duplicate-execution prevention via the
-`(project_id, idempotency_key)` composite partial-unique index.
+the required idempotency key plus one-root-per-Decision and linear-retry
+constraints.
 
 ### Field table
 
@@ -794,7 +795,7 @@ when the corresponding state is entered."
 | `executor_id` | string | yes | — | Identifier of the specific executor/connector. | no | low |
 | `request_id` | string | yes | — | Traceability id (printable ASCII, ≤128); never an idempotency key. | no | low |
 | `request_fingerprint` | string | yes | server-computed | SHA-256 over the canonical semantic request fields. Never a caller input. | no | low |
-| `idempotency_key` | string\|null | no | `null` | Uniqueness scope `(project_id, idempotency_key)`. | no | low |
+| `idempotency_key` | string\|null | yes for new rows | required | Printable ASCII, maximum 256 characters. Physical nullability exists only for legacy rows; uniqueness scope `(project_id, idempotency_key)`. | no | low |
 | `retry_of_execution_id` | string\|null | no | `null` | Set when this retries an earlier FAILED/CANCELLED execution. | no | low |
 | `attempt_number` | int (≥1) | yes | `1` | Incremented per retry. | no | low |
 | `authorized_at` | datetime\|null | no | `null` | Set at AUTHORIZED. | state-set | low |
@@ -828,7 +829,7 @@ when the corresponding state is entered."
   "executor_id": "github-1",
   "request_id": "req-9a1c",
   "request_fingerprint": "8f14e45fceea167a5a36dedd4bea2543...",
-  "idempotency_key": null,
+  "idempotency_key": "idem_019f885a-821f-76cc-a084-19ea89e0fdc7",
   "retry_of_execution_id": null,
   "attempt_number": 1,
   "authorized_at": "2026-07-22T12:05:58+00:00",

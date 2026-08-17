@@ -34,6 +34,7 @@ def _authorized(conn):
     execution = service.create_execution(
         action_id=action_id, decision_id=decision_id,
         executor_type="test", executor_id="worker", request_id="lease-exec",
+        idempotency_key="idem-lease-exec",
     )
     service.authorize_execution(execution.execution_id, now=NOW)
     return service, execution.execution_id

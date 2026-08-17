@@ -67,7 +67,7 @@ _LEDGER_OPERATION = "POST /decisions"
 
 # Idempotency-Key is caller-supplied and lands in a durable primary key, so it
 # is bounded here rather than trusted.
-_MAX_IDEMPOTENCY_KEY_LENGTH = 255
+_MAX_IDEMPOTENCY_KEY_LENGTH = 256
 
 
 def _canonical_request_fingerprint(action_data: object) -> str:
@@ -84,18 +84,16 @@ def _canonical_request_fingerprint(action_data: object) -> str:
 
 
 def _idempotency_key() -> tuple[str | None, str | None]:
-    """Return (key, error_message). Absent header -> (None, None)."""
+    """Return a required, bounded printable-ASCII key or an error code."""
     raw = request.headers.get("Idempotency-Key")
     if raw is None:
-        return None, None
+        return None, "idempotency_key_required"
     key = raw.strip()
     if not key:
-        return None, "Idempotency-Key must not be blank"
-    if len(key) > _MAX_IDEMPOTENCY_KEY_LENGTH:
-        return None, (
-            f"Idempotency-Key must be at most {_MAX_IDEMPOTENCY_KEY_LENGTH} "
-            "characters"
-        )
+        return None, "idempotency_key_required"
+    if (len(key) > _MAX_IDEMPOTENCY_KEY_LENGTH
+            or not key.isascii() or not key.isprintable()):
+        return None, "invalid_idempotency_key"
     return key, None
 
 
@@ -128,14 +126,18 @@ def _claim_idempotency(  # pylint: disable=too-many-return-statements
     Returns ``(ledger_row, response)``. Exactly one is non-None: a row means
     this caller owns the operation and should proceed; a response means the
     request is already answered (replay), already in flight, or in conflict.
-    ``(None, None)`` means no Idempotency-Key was supplied, which stays on the
-    pre-existing non-idempotent path.
+    The endpoint has no keyless path: every persisted evaluation is one durable
+    logical mutation.
     """
     idem_key, idem_error = _idempotency_key()
     if idem_error is not None:
-        return None, _make_rid_error(400, "invalid_request", idem_error, request_id)
-    if idem_key is None:
-        return None, None
+        message = (
+            "Idempotency-Key is required"
+            if idem_error == "idempotency_key_required"
+            else "Idempotency-Key is invalid"
+        )
+        return None, _make_rid_error(400, idem_error, message, request_id)
+    assert idem_key is not None
 
     try:
         with svc.connection:
@@ -258,6 +260,17 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
     auth_result = check_agent_api_key()
     if auth_result.error is not None:
         return _inject_rid(auth_result.error, request_id)
+
+    # Reject keyless mutations before parsing, policy evaluation, or any audit
+    # write. The ledger claim below remains the concurrency authority.
+    _idem_key, idem_error = _idempotency_key()
+    if idem_error is not None:
+        message = (
+            "Idempotency-Key is required"
+            if idem_error == "idempotency_key_required"
+            else "Idempotency-Key is invalid"
+        )
+        return _make_rid_error(400, idem_error, message, request_id)
 
     # --- Parse body ---
     request_result = load_json_object_request(required_fields=("action",))

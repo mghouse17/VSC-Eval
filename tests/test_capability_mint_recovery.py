@@ -32,6 +32,7 @@ from voscus.approvals.authorization import (
     recover_consumed_approval,
     supersede_approval,
 )
+from voscus.db.errors import ExecutionAttemptConflictError
 from voscus.db.execution_service import ExecutionService
 from voscus.db.store import connect_db, create_escalation, initialize_db
 from voscus.db.txn import owned_transaction
@@ -71,6 +72,7 @@ def _crash_after_commit(conn, action_id, decision_id, approval_id) -> str:
         execution = service.create_execution_checked(
             action_id=action_id, decision_id=decision_id, approval_id=approval_id,
             executor_type="test", executor_id="test", request_id="req_crash",
+            idempotency_key="idem-capability-crash",
         ).execution
         service.authorize_execution(execution.execution_id, actor=APPROVER_ID,
                                     request_id="req_crash")
@@ -95,22 +97,18 @@ def _recover(conn, action_id, decision_id, approval_id, *, policy=_POLICY):
 # ---------------------------------------------------------------------------
 
 
-def test_consumption_alone_leaves_the_approval_spent(conn):
-    """Establishes the hazard: without recovery a retry is refused forever."""
+def test_parallel_root_is_refused_before_approval_can_be_re_spent(conn):
+    """A different key cannot create a second root under the same Decision."""
     action_id, decision_id, approval_id = _approved(conn)
     _crash_after_commit(conn, action_id, decision_id, approval_id)
 
-    from voscus.approvals.authorization import (  # noqa: PLC0415
-        ApprovalAlreadyConsumedError,
-    )
-
     service = ExecutionService(conn)
-    with pytest.raises(ApprovalAlreadyConsumedError):
+    with pytest.raises(ExecutionAttemptConflictError):
         with owned_transaction(conn):
             execution = service.create_execution_checked(
                 action_id=action_id, decision_id=decision_id,
                 approval_id=approval_id, executor_type="test", executor_id="test",
-                request_id="req_retry",
+                request_id="req_retry", idempotency_key="idem-capability-retry",
             ).execution
             service.authorize_execution(execution.execution_id,
                                         actor=APPROVER_ID, request_id="req_retry")

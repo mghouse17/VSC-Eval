@@ -87,6 +87,11 @@ active lifecycle before evaluating. Action and decision hierarchy fields are lin
 in the same transaction as decision persistence. `/evaluate` remains an unlinked
 preview and rejects those fields.
 
+`POST /decisions` requires a printable ASCII `Idempotency-Key` of at most 256
+characters. Generate the key before the first attempt and reuse it after a timeout
+or lost response. The same key and semantic request replay the persisted response;
+changing the request under the same key returns `409 idempotency_conflict`.
+
 ---
 
 ## POST /github/operations
@@ -443,6 +448,13 @@ Creates a `PENDING` execution. Body:
   the same key + a materially different request → `409 idempotency_conflict`.
 - **Response:** `201 Created` (new) or `200 OK` (idempotent replay), both with a
   `Location: /executions/{execution_id}` header and the canonical execution body.
+- **Required key:** `Idempotency-Key` must be printable ASCII and at most 256
+  characters. Missing/blank keys return `400 idempotency_key_required`; malformed
+  keys return `400 invalid_idempotency_key`.
+- **Attempt identity:** a Decision owns at most one root Execution, and a retry
+  parent owns at most one direct retry child. A different key cannot fork either
+  logical attempt; it returns `409 execution_attempt_conflict`. Re-evaluate the
+  Action to obtain a new Decision when a genuinely new root attempt is intended.
 
 ### PATCH /executions/{execution_id} — transition (200)
 

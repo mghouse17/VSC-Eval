@@ -222,6 +222,11 @@ policy evaluation to produce a new Decision (and, if it escalates, a new Approva
 bound to that new Decision) before creating a fresh Execution. This task does not
 introduce multiple Approvals per Decision.
 
+Retry lineage is linear: each Execution may have at most one direct retry child.
+Replaying the same child request with the same idempotency key returns that child;
+using a different key cannot branch the chain and returns
+`execution_attempt_conflict`.
+
 ## 9. Timeout & unknown semantics
 
 `TIMED_OUT` and `UNKNOWN` are unresolved, not failures, and never success. A
@@ -245,9 +250,12 @@ repeated attempts do not lose history.
 
 ## 11. Idempotency
 
-Uniqueness scope is `(project_id, idempotency_key)`, enforced by a composite
-partial-unique index (`COALESCE(project_id, '')` so project-less executions
-still dedupe; NULL keys are unindexed and opt out). The server computes a
+Every new Decision and Execution attempt requires a printable ASCII idempotency
+key of at most 256 characters. Execution-key uniqueness is scoped to
+`(project_id, idempotency_key)`, enforced by a composite partial-unique index
+(`COALESCE(project_id, '')` so project-less executions still dedupe). Migration
+029 leaves historical NULL-key rows readable but a database trigger rejects new
+NULL or blank keys. The server computes a
 **request fingerprint** — SHA-256 over a canonical, sorted, compact JSON of an
 operation discriminator plus the semantic request fields (`action_id`,
 `decision_id`, `approval_id`, `project_id`, `session_id`, `run_id`,
@@ -263,6 +271,11 @@ idempotency collision — equal fingerprint returns the existing Execution
 (replay); a different fingerprint raises `idempotency_conflict`. An
 `IntegrityError` with no matching key row is unrelated (FK/CHECK/PK/other) and is
 re-raised unchanged, never masked as an idempotency response.
+
+Two further partial-unique indexes enforce logical attempt identity independent
+of caller keys: one root Execution per Decision, and one direct child per retry
+parent. Thus changing a key cannot create a second dispatchable copy of the same
+attempt; the loser receives `execution_attempt_conflict`.
 
 ## 12. Concurrency
 
@@ -375,13 +388,14 @@ that the future HTTP layer reuses. It is included in every audit event.
 
 ```text
 # ALLOW: automatic execution
-create_execution(action, decision=ALLOW)        -> PENDING
+create_execution(action, decision=ALLOW, idempotency_key="idem-allow-1") -> PENDING
 authorize_execution()                            -> AUTHORIZED
 start_execution()                                -> EXECUTING
 complete_execution(result_summary="merged #42")  -> SUCCEEDED
 
 # ESCALATE: needs an approved, unexpired Approval
-create_execution(action, decision=ESCALATE, approval_id=A)  -> PENDING
+create_execution(action, decision=ESCALATE, approval_id=A,
+                 idempotency_key="idem-escalate-1") -> PENDING
 authorize_execution()   # A is APPROVED + unexpired          -> AUTHORIZED
 start_execution()                                            -> EXECUTING
 mark_execution_timed_out()                                   -> TIMED_OUT
@@ -393,11 +407,12 @@ authorize_execution()                        -> AUTHORIZED
 start_execution()                            -> CANCELLED (approval_expired_before_dispatch)
 
 # BLOCK: never authorized
-create_execution(action, decision=BLOCK)     -> PENDING
+create_execution(action, decision=BLOCK, idempotency_key="idem-block-1") -> PENDING
 authorize_execution()                        -> raises execution_not_authorized
                                                 (execution_transition_rejected audited)
 
 # Retry after a confirmed failure
 fail_execution(failure_code="connector_5xx") -> FAILED
-create_retry(request_id="...")               -> new PENDING (attempt_number=2)
+create_retry(request_id="...", idempotency_key="idem-retry-1")
+    -> new PENDING (attempt_number=2)
 ```

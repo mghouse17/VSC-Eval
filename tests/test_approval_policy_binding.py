@@ -81,6 +81,7 @@ def _claim_execution(conn: sqlite3.Connection, action_id: str, decision_id: str,
     execution = service.create_execution_checked(
         action_id=action_id, decision_id=decision_id, approval_id=approval_id,
         executor_type="test", executor_id="test", request_id="req_policy",
+        idempotency_key="idem-policy-binding",
     ).execution
     service.authorize_execution(execution.execution_id, actor=APPROVER_ID,
                                 request_id="req_policy")

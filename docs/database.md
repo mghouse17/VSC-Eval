@@ -267,7 +267,7 @@ atomically with its audit event.
 | `executor_id` | TEXT NOT NULL | executor-supplied binding |
 | `request_id` | TEXT NOT NULL | traceability only (never an idempotency key) |
 | `request_fingerprint` | TEXT NOT NULL | server-computed; backs idempotency dedup |
-| `idempotency_key` | TEXT | nullable; scoped uniqueness (see below) |
+| `idempotency_key` | TEXT | physically nullable for legacy rows; required and non-blank for every new row |
 | `retry_of_execution_id` | TEXT FK→executions | nullable; retry lineage (self-reference) |
 | `attempt_number` | INTEGER | DEFAULT 1; CHECK `>= 1` |
 | `authorized_at` / `started_at` / `completed_at` | TEXT | nullable lifecycle timestamps (ISO 8601 UTC) |
@@ -287,8 +287,11 @@ atomically with its audit event.
 **Idempotency uniqueness** is scoped to `(project_id, idempotency_key)` via the
 partial-unique index `idx_executions_project_idempotency_key ON
 (COALESCE(project_id, ''), idempotency_key) WHERE idempotency_key IS NOT NULL` —
-NULL keys are not indexed, and `project_id` is COALESCE'd to `''` because SQLite
-treats NULLs as distinct in a UNIQUE index.
+`project_id` is COALESCE'd to `''` because SQLite treats NULLs as distinct in a
+UNIQUE index. Migration 029 retains historical NULL-key rows for compatibility,
+but `executions_require_idempotency_key` rejects every new NULL or blank key.
+The same migration adds one-root-per-Decision and one-child-per-retry-parent
+partial-unique indexes so different keys cannot fork a logical attempt.
 
 **Audit events.** Execution lifecycle events are appended to `audit_log`
 (`event_type` widened by migration `009_audit_execution_events.sql`):
@@ -327,6 +330,8 @@ treats NULLs as distinct in a UNIQUE index.
 | `idx_executions_request_id` | executions | request_id |
 | `idx_executions_retry_of` | executions | retry_of_execution_id |
 | `idx_executions_project_idempotency_key` | executions | `COALESCE(project_id,'')`, idempotency_key (partial UNIQUE) |
+| `idx_executions_one_root_per_decision` | executions | decision_id where retry parent is NULL (partial UNIQUE) |
+| `idx_executions_one_child_per_retry` | executions | retry_of_execution_id where non-NULL (partial UNIQUE) |
 
 ---
 

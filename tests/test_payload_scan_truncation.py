@@ -147,7 +147,8 @@ def test_payload_scan_stop_reason_present_in_response_even_when_null():
         ).to_dict()
     }
     response = client.post(
-        "/decisions", json=payload, headers={"X-Voscus-API-Key": "test-key"}
+        "/decisions", json=payload,
+        headers={"X-Voscus-API-Key": "test-key", "Idempotency-Key": "idem-wide-list"},
     )
     assert response.status_code == 200
 
@@ -183,7 +184,8 @@ def test_decision_audit_log_records_payload_scan_stop_reason():
         ).to_dict()
     }
     response = client.post(
-        "/decisions", json=payload, headers={"X-Voscus-API-Key": "test-key"}
+        "/decisions", json=payload,
+        headers={"X-Voscus-API-Key": "test-key", "Idempotency-Key": "idem-wide-map"},
     )
     assert response.status_code == 200
 

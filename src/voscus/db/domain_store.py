@@ -235,6 +235,29 @@ def find_execution_by_idempotency_key(
     return _execution_from_row(dict(row))
 
 
+def find_execution_by_attempt_identity(
+    conn: sqlite3.Connection,
+    *,
+    decision_id: str,
+    retry_of_execution_id: str | None,
+) -> Execution | None:
+    """Return the existing root or retry child for one logical attempt slot."""
+    if retry_of_execution_id is None:
+        row = conn.execute(
+            "SELECT * FROM executions WHERE decision_id = ? "
+            "AND retry_of_execution_id IS NULL",
+            (decision_id,),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT * FROM executions WHERE retry_of_execution_id = ?",
+            (retry_of_execution_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return _execution_from_row(dict(row))
+
+
 def link_action_hierarchy(
     conn: sqlite3.Connection,
     action_id: str,

@@ -21,7 +21,9 @@ def test_request_decision_builds_post_decisions_and_parses():
         return httpx.Response(200, json=evaluation_body(decision="ALLOW"))
 
     with make_client(handler) as client:
-        result = client.request_decision(sample_action())
+        result = client.request_decision(
+            sample_action(), idempotency_key="idem-request-decision"
+        )
 
     assert captured["path"] == "/decisions"
     assert captured["body"] == {"action": sample_action()}
@@ -38,7 +40,9 @@ def test_requires_approval_true_only_for_escalate(decision, expected):
         return httpx.Response(200, json=evaluation_body(decision=decision))
 
     with make_client(handler) as client:
-        result = client.request_decision(sample_action())
+            result = client.request_decision(
+                sample_action(), idempotency_key=f"idem-{decision.lower()}"
+            )
 
     assert result.requires_approval is expected
 
@@ -53,7 +57,10 @@ def test_lifecycle_ids_are_sent_as_top_level_server_linkage():
 
     action = sample_action()
     with make_client(handler) as client:
-        client.request_decision(action, session_id="sess_1", run_id="run_1")
+        client.request_decision(
+            action, session_id="sess_1", run_id="run_1",
+            idempotency_key="idem-linked-decision",
+        )
 
     assert set(captured["body"].keys()) == {"action", "session_id", "run_id"}
     assert captured["body"]["action"] == action
@@ -84,8 +91,12 @@ def test_request_decision_delegates_from_top_level_wrapper():
         return httpx.Response(200, json=evaluation_body(decision="ESCALATE"))
 
     with make_client(handler) as client:
-        via_wrapper = client.request_decision(sample_action(), session_id="s")
-        via_resource = client.decisions.request(sample_action(), session_id="s")
+        via_wrapper = client.request_decision(
+            sample_action(), session_id="s", idempotency_key="idem-wrapper"
+        )
+        via_resource = client.decisions.request(
+            sample_action(), session_id="s", idempotency_key="idem-resource"
+        )
 
     assert calls["path"] == "/decisions"
     assert via_wrapper.requires_approval is True

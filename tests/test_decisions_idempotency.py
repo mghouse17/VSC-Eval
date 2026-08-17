@@ -11,6 +11,7 @@ The audit reproduced two defects here:
 from __future__ import annotations
 
 import json
+import uuid
 from unittest.mock import patch
 
 import pytest
@@ -47,8 +48,13 @@ def _payload(**overrides):
     return {"action": action}
 
 
-def _post(client, body, *, key=None, headers=None):
+_AUTO_KEY = object()
+
+
+def _post(client, body, *, key=_AUTO_KEY, headers=None):
     hdrs = {"Authorization": f"Bearer {_API_KEY}"}
+    if key is _AUTO_KEY:
+        key = f"idem-{uuid.uuid4()}"
     if key is not None:
         hdrs["Idempotency-Key"] = key
     hdrs.update(headers or {})
@@ -71,11 +77,11 @@ def _ledger_rows(app) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
-def test_request_without_a_key_is_unaffected(client, app):
-    """Backward compatible: no header, no ledger row, existing behaviour."""
-    response = _post(client, _payload())
-    assert response.status_code == 200
-    assert _decision_count(app) == 1
+def test_request_without_a_key_is_rejected(client, app):
+    response = _post(client, _payload(), key=None)
+    assert response.status_code == 400
+    assert response.get_json()["error"]["code"] == "idempotency_key_required"
+    assert _decision_count(app) == 0
     assert _ledger_rows(app) == []
 
 
@@ -172,12 +178,13 @@ def test_blocked_decision_is_a_successful_request(client, app):
 def test_blank_idempotency_key_rejected(client, key):
     response = _post(client, _payload(), key=key)
     assert response.status_code == 400
-    assert response.get_json()["error"]["code"] == "invalid_request"
+    assert response.get_json()["error"]["code"] == "idempotency_key_required"
 
 
 def test_oversized_idempotency_key_rejected(client):
-    response = _post(client, _payload(), key="x" * 256)
+    response = _post(client, _payload(), key="x" * 257)
     assert response.status_code == 400
+    assert response.get_json()["error"]["code"] == "invalid_idempotency_key"
 
 
 def test_stored_envelope_contains_no_request_id(app, client):

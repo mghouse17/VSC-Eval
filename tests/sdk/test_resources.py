@@ -15,6 +15,7 @@ from tests.sdk.support import (
     sample_action,
 )
 from voscus_sdk.exceptions import (
+    VoscusExecutionAttemptConflictError,
     VoscusExecutionTransitionError,
     VoscusExecutionLeaseError,
     VoscusIdempotencyConflictError,
@@ -85,7 +86,7 @@ def test_decisions_create_builds_post_decisions_with_idempotency_key():
     assert captured["idem"] == "idem_abc"
 
 
-def test_decisions_create_without_key_sends_no_idempotency_header():
+def test_decisions_create_without_key_is_rejected_before_http():
     captured: dict = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -93,9 +94,27 @@ def test_decisions_create_without_key_sends_no_idempotency_header():
         return httpx.Response(200, json=evaluation_body())
 
     with make_client(handler) as client:
-        client.decisions.create(sample_action())
+        with pytest.raises(TypeError):
+            client.decisions.create(sample_action())
 
-    assert captured["has_idem"] is False
+    assert captured == {}
+
+
+@pytest.mark.parametrize(
+    "key", ["", " ", "x" * 257, "bad\x7fkey", "caf\N{LATIN SMALL LETTER E WITH ACUTE}"],
+)
+def test_decisions_create_invalid_key_is_rejected_before_http(key):
+    called = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called.append(request)
+        return httpx.Response(500)
+
+    with make_client(handler) as client:
+        with pytest.raises(VoscusValidationError):
+            client.decisions.create(sample_action(), idempotency_key=key)
+
+    assert not called
 
 
 # ---------------------------------------------------------------------------
@@ -184,7 +203,9 @@ def test_executions_create_targets_action_scoped_endpoint():
 
     req = ExecutionCreateRequest(executor_type="connector", executor_id="gh1")
     with make_client(handler, default_project_id="proj_9") as client:
-        execution = client.executions.create("act_1", req)
+        execution = client.executions.create(
+            "act_1", req, idempotency_key="idem_execution_create"
+        )
 
     assert captured["method"] == "POST"
     assert captured["path"] == "/actions/act_1/executions"
@@ -300,6 +321,7 @@ def test_executions_transition_maps_transition_error_code():
         (503, "api_keys_not_configured", VoscusPolicyNotLoadedError),
         (429, "rate_limited", VoscusRateLimitError),
         (409, "idempotency_conflict", VoscusIdempotencyConflictError),
+        (409, "execution_attempt_conflict", VoscusExecutionAttemptConflictError),
         (409, "execution_lease_fenced", VoscusExecutionLeaseError),
     ],
 )

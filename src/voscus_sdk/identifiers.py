@@ -22,16 +22,20 @@ import os
 import time
 import uuid
 
+from voscus_sdk.exceptions import VoscusValidationError
+
 __all__ = [
     "uuid7",
     "generate_request_id",
     "generate_idempotency_key",
+    "require_idempotency_key",
     "REQUEST_ID_PREFIX",
     "IDEMPOTENCY_KEY_PREFIX",
 ]
 
 REQUEST_ID_PREFIX = "req_"
 IDEMPOTENCY_KEY_PREFIX = "idem_"
+IDEMPOTENCY_KEY_MAX_LEN = 256
 
 # Bit layout of a UUIDv7 (RFC 9562 §5.7), most-significant bit first:
 #   48 bits  unix_ts_ms   — Unix epoch milliseconds
@@ -72,3 +76,16 @@ def generate_request_id() -> str:
 def generate_idempotency_key() -> str:
     """Return a fresh per-mutation idempotency key, ``idem_<uuidv7>``."""
     return f"{IDEMPOTENCY_KEY_PREFIX}{uuid7()}"
+
+
+def require_idempotency_key(value: object) -> str:
+    """Validate a caller-retained logical-mutation key before network I/O."""
+    if not isinstance(value, str) or not value.strip():
+        raise VoscusValidationError("idempotency_key must be a non-empty string")
+    key = value.strip()
+    if (len(key) > IDEMPOTENCY_KEY_MAX_LEN
+            or not key.isascii() or not key.isprintable()):
+        raise VoscusValidationError(
+            "idempotency_key must be printable ASCII at most 256 characters"
+        )
+    return key

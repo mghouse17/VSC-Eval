@@ -304,6 +304,8 @@ def coerce_enum(
 # rather than keeping a second, drifting copy.
 REQUEST_ID_MAX_LEN: int = 128
 _REQUEST_ID_RE = re.compile(r"^[\x20-\x7E]+$")
+IDEMPOTENCY_KEY_MAX_LEN: int = 256
+_IDEMPOTENCY_KEY_RE = re.compile(r"^[\x20-\x7E]+$")
 
 
 def validate_request_id(
@@ -320,6 +322,25 @@ def validate_request_id(
     if _REQUEST_ID_RE.match(value) is None:
         raise error_type(f"{name} must contain only printable ASCII characters")
     return value
+
+
+def validate_idempotency_key(
+    value: Any,
+    error_type: type[DomainModelError] = DomainModelError,
+    *,
+    name: str = "idempotency_key",
+) -> str:
+    """Return a bounded caller-stable mutation key or raise."""
+    if not isinstance(value, str) or not value.strip():
+        raise error_type(f"{name} must be a non-empty string")
+    key = value.strip()
+    if len(key) > IDEMPOTENCY_KEY_MAX_LEN:
+        raise error_type(
+            f"{name} must not exceed {IDEMPOTENCY_KEY_MAX_LEN} characters"
+        )
+    if _IDEMPOTENCY_KEY_RE.match(key) is None:
+        raise error_type(f"{name} must contain only printable ASCII characters")
+    return key
 
 
 # ---------------------------------------------------------------------------

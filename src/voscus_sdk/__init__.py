@@ -29,6 +29,7 @@ from voscus_sdk.exceptions import (
     VoscusConnectionError,
     VoscusError,
     VoscusExecutionLeaseError,
+    VoscusExecutionAttemptConflictError,
     VoscusExecutionTransitionError,
     VoscusIdempotencyConflictError,
     VoscusNotFoundError,
@@ -79,7 +80,7 @@ from voscus_sdk.models.runs import Run, RunStatus
 from voscus_sdk.models.recovery import RecoveryEvidenceObservation, RecoveryOperation
 from voscus_sdk.models.sessions import Session, SessionStatus
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -134,6 +135,7 @@ __all__ = [
     "VoscusNotFoundError",
     "VoscusConflictError",
     "VoscusIdempotencyConflictError",
+    "VoscusExecutionAttemptConflictError",
     "VoscusExecutionTransitionError",
     "VoscusExecutionLeaseError",
     "VoscusServerError",
