@@ -1,5 +1,5 @@
 schema_version: "0.2.0"
-policy_version: "2026.07.27"
+policy_version: "2026.08.12"
 name: "github-gateway-policy"
 source: "voscus-github-gateway"
 
@@ -17,6 +17,20 @@ source: "voscus-github-gateway"
 # here. Precedence is hard_blocks > require_approval > warn > allow.
 
 hard_blocks:
+  - id: "github-block-secret-in-content"
+    description: "Block GitHub mutations whose trusted content contains a credential."
+    conditions:
+      target_system: "github"
+      payload.observed.secret_detected: true
+    reason: "Trusted content inspection detected a credential pattern; the mutation is blocked."
+
+  - id: "github-block-incomplete-content-scan"
+    description: "Block GitHub mutations whose trusted content scan was incomplete."
+    conditions:
+      target_system: "github"
+      payload.observed.scan_truncated: true
+    reason: "Trusted content inspection was incomplete; the mutation is blocked."
+
   - id: "github-block-default-branch-delete"
     description: "Never delete the default branch."
     conditions:

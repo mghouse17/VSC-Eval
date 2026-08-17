@@ -16,6 +16,7 @@ Run:  python examples/github_gateway_demo.py
 
 from __future__ import annotations
 
+import base64
 import json
 import sys
 from pathlib import Path
@@ -66,6 +67,10 @@ class DemoTransport:
                 payload = json.dumps(body).encode() if body is not None else b""
                 return HttpResponse(status_code=status,
                                     headers={"X-GitHub-Request-Id": "ghreq-demo"}, body=payload)
+        if request.method == "GET" and path.endswith("/pulls"):
+            return HttpResponse(status_code=200, headers={}, body=b"[]")
+        if request.method == "GET" and path.endswith("/files") and "/pulls/" in path:
+            return HttpResponse(status_code=200, headers={}, body=b"[]")
         return HttpResponse(status_code=404 if request.method == "GET" else 200,
                             headers={}, body=b'{"message":"Not Found"}')
 
@@ -116,23 +121,37 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
         policy_path=Path(_GH_POLICY),
     )
     owner, repo = "octocat", "hello-world"
+    demo_head = "a" * 40
+    correlated_workflow = (
+        'name: Deploy to production\n'
+        'run-name: "voscus:${{ inputs.voscus_correlation_id }}"\n'
+        'on:\n  workflow_dispatch:\n    inputs:\n'
+        '      voscus_correlation_id:\n        required: true\n        type: string\n'
+    ).encode()
     transport = (DemoTransport()
                  .route("POST", "/pulls", 201, {"number": 42, "state": "open",
-                        "html_url": "https://github.test/pull/42", "head": {"sha": "h"},
+                        "html_url": "https://github.test/pull/42",
+                        "head": {"sha": demo_head},
                         "base": {"ref": "dev"}, "draft": False})
                  .route("GET", "/pulls/42", 200, {"number": 42, "state": "open",
-                        "mergeable": True, "draft": False, "head": {"sha": "h"},
+                        "mergeable": True, "draft": False, "head": {"sha": demo_head},
                         "base": {"ref": "dev"}})
                  .route("PATCH", "/pulls/42", 200, {"number": 42, "state": "open",
-                        "html_url": "https://github.test/pull/42", "head": {"sha": "h"},
+                        "html_url": "https://github.test/pull/42",
+                        "head": {"sha": demo_head},
                         "base": {"ref": "dev"}})
                  .route("GET", "/pulls/7", 200, {"number": 7, "state": "open", "mergeable": True,
-                        "draft": False, "head": {"sha": "abc"}, "base": {"ref": "main"}})
+                        "draft": False, "head": {"sha": "abc", "repo": {
+                            "full_name": "octocat/hello-world"}},
+                        "base": {"ref": "main", "sha": "base-sha"}})
                  .route("PUT", "/pulls/7/merge", 200, {"merged": True, "sha": "merge_sha",
                         "message": "Pull Request successfully merged"})
                  .route("GET", "/branches/feature", 200, {"commit": {"sha": "f1"}})
                  .route("GET", "/repos/octocat/hello-world", 200, {"default_branch": "main"})
                  .route("DELETE", "/git/refs/heads/feature", 204, None)
+                 .route("GET", "/contents/.github/workflows/deploy.yml", 200, {
+                        "encoding": "base64",
+                        "content": base64.b64encode(correlated_workflow).decode()})
                  .route("GET", "/workflows/deploy.yml", 200, {"name": "Deploy to production",
                         "state": "active"})
                  .route("POST", "/releases", 201, {"id": 900, "tag_name": "v3.0.0",

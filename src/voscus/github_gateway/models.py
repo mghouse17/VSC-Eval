@@ -30,6 +30,7 @@ __all__ = [
     "strip_correlation_trailer",
     "is_correlation_token",
     "GitHubOperation",
+    "PullRequestChangedFile",
     "CreatePullRequest",
     "UpdatePullRequest",
     "MergePullRequest",
@@ -183,6 +184,18 @@ class GitHubOperation(str, Enum):
     UPDATE_REPOSITORY_CONTENT = "update_repository_content"
     TRIGGER_WORKFLOW = "trigger_workflow"
     CREATE_RELEASE = "create_release"
+
+
+@dataclass(frozen=True, kw_only=True)
+class PullRequestChangedFile:
+    """Safe typed metadata for one file reported by GitHub's PR-files API."""
+
+    path: str
+    status: str
+    additions: int
+    deletions: int
+    changes: int
+    previous_path: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

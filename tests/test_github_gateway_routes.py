@@ -140,6 +140,7 @@ def test_caller_credentials_urls_and_unknown_fields_are_rejected_before_gateway(
             "operation": "create_pull_request", "repository": "octocat/hello-world",
             "title": "Title", "head": "feature", "base": "dev",
             "token": "caller-secret", "url": "https://evil.example",
+            "secret_detected": False,
         },
         headers=HEADERS,
     )

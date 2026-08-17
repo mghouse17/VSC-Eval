@@ -31,20 +31,44 @@ class FakeTransport:
         self.calls: list[tuple[str, str]] = []
         self.requests: list[HttpRequest] = []
         self._routes: dict[tuple[str, str], tuple[int, object]] = {}
+        self._query_routes: dict[tuple[str, str], tuple[int, object]] = {}
+        self._sequences: dict[tuple[str, str], list[tuple[int, object]]] = {}
         self._default_get = (404, {"message": "Not Found"})
 
     def route(self, method: str, fragment: str, status: int, body: object) -> "FakeTransport":
         self._routes[(method, fragment)] = (status, body)
         return self
 
+    def route_query(
+        self, method: str, suffix: str, status: int, body: object,
+    ) -> "FakeTransport":
+        """Route by a URL suffix including its query string."""
+        self._query_routes[(method, suffix)] = (status, body)
+        return self
+
+    def route_sequence(
+        self, method: str, fragment: str, *responses: tuple[int, object],
+    ) -> "FakeTransport":
+        """Return ordered responses for repeated calls to one endpoint fragment."""
+        self._sequences[(method, fragment)] = list(responses)
+        return self
+
     def send(self, request: HttpRequest) -> HttpResponse:
         self.requests.append(request)
         self.calls.append((request.method, request.url))
         path = request.url.split("?", 1)[0]
+        for (method, suffix), response in self._query_routes.items():
+            if request.method == method and request.url.endswith(suffix):
+                return self._response(*response)
+        for (method, fragment), responses in self._sequences.items():
+            if request.method == method and path.endswith(fragment) and responses:
+                return self._response(*responses.pop(0))
         for (method, fragment), (status, body) in self._routes.items():
             if request.method == method and path.endswith(fragment):
                 return self._response(status, body)
         if request.method == "GET" and path.endswith("/pulls"):
+            return self._response(200, [])
+        if request.method == "GET" and path.endswith("/files") and "/pulls/" in path:
             return self._response(200, [])
         if request.method == "GET" and "/contents/.github/workflows/" in path:
             return self._response(200, correlated_workflow_content())
@@ -133,10 +157,11 @@ HEAD_SHA = "a1b2c3d4" * 5
 
 
 def pr_json(number=7, *, state="open", mergeable=True, draft=False,
-            head=HEAD_SHA, base="main"):
+            head=HEAD_SHA, base="main", base_sha=None, head_repository="octocat/hello-world"):
     return {"number": number, "state": state, "mergeable": mergeable, "draft": draft,
             "html_url": f"https://github.test/pull/{number}",
-            "head": {"sha": head}, "base": {"ref": base}}
+            "head": {"sha": head, "repo": {"full_name": head_repository}},
+            "base": {"ref": base, "sha": base_sha}}
 
 
 def branch_json(sha="s1"):

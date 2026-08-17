@@ -186,6 +186,42 @@ Metadata carries the id set + operation/repository/resource + GitHub status/requ
 `VOSCUS_GITHUB_MAX_RESPONSE_BYTES`, `VOSCUS_GITHUB_MAX_CONTENT_BYTES`, and capability
 TTLs.
 
+## Trusted pull-request content observation
+
+Before evaluating a pull-request merge, the gateway performs read-only trusted
+evidence gathering through its credential-owning `GitHubClient`. It reads the open
+same-repository PR, records its exact head commit SHA, retrieves every changed-file
+page up to the configured trusted-observer file bound, and fetches added, modified,
+and renamed file content with `ref=<observed-head-sha>`. Removed files are counted
+but have no head content to scan.
+
+The ephemeral bytes are passed to the existing `TrustedObserverService`. One
+`TrustedObserverFindings` aggregate projects `secret_detected`, sensitive-path and
+scan-completeness facts into both `payload.observed` and `ConnectorObservation` with
+`facts_source=connector_observed`. Raw content and matched credential values are
+never placed in actions, decisions, approvals, capabilities, execution records,
+audit metadata, results, logs, or errors. Only bounded paths, counts, credential
+category identifiers, completeness state, and SHA-256 digests survive observation.
+
+`policies/github.yaml` hard-blocks trusted credential detection and any incomplete
+content scan. API/malformed-state failures are structural preflight rejections.
+Binary data, unsupported encodings, and observer file/byte/line/match/time bounds
+produce `scan_truncated=true`, which is also a policy `BLOCK`; incomplete evidence
+is never interpreted as clean.
+
+The aggregate digest and observed head/base identity are part of
+`expected_remote`, hence the existing assessment fingerprint and single-use
+capability. Immediately before forwarding—even after an operator approval—the
+executor repeats the complete observation. A move from head SHA A to SHA B changes
+the fingerprint and raises `preflight_stale`; authorization for A is consumed and
+cannot authorize B. The merge endpoint is never called until this revalidation and
+all authorization checks succeed.
+
+Phase 1 PR observation detects the credential patterns supported by the trusted
+observer and selected structural GitHub risks. It is not general vulnerability
+analysis: it does not detect SQL injection, command injection, vulnerable
+dependencies/CVEs, semantic defects, or arbitrary software vulnerabilities.
+
 ## Production HTTP and SDK surface
 
 The application factory constructs `GitHubCredential`, `HttpxTransport`, and
@@ -320,6 +356,38 @@ from console/database/audit data, and exactly one transport close.
 creation and merging always use `GitHubGateway`. Credential isolation is
 guaranteed by the gateway; preventing arbitrary host-level network access requires
 deployment egress controls.
+
+## Real PR credential-block demo
+
+`examples/github_pr_security_real_demo.py` is a separate fail-closed proof against
+an operator-prepared public PR. It does not create or modify setup state. Prepare:
+
+- a public repository named exactly `voscus-github-pr-security-demo`;
+- description `Disposable public repository for the Voscus PR credential-block demo.`;
+- exactly the `voscus-github-pr-security-demo` topic;
+- an open same-repository PR to `main` changing only `examples/demo-config.txt`;
+- the documented nonfunctional AWS example access key in that file.
+
+Set the gateway token/allowlist/protected branches as usual, plus:
+
+```powershell
+$env:VOSCUS_SECURITY_DEMO_GITHUB_OWNER = "<owner>"
+$env:VOSCUS_SECURITY_DEMO_GITHUB_REPOSITORY = "voscus-github-pr-security-demo"
+$env:VOSCUS_SECURITY_DEMO_GITHUB_PULL_NUMBER = "<number>"
+$env:VOSCUS_GITHUB_ALLOWED_REPOSITORIES = "<owner>/voscus-github-pr-security-demo"
+$env:VOSCUS_GITHUB_PROTECTED_BRANCHES = "main"
+python examples/github_pr_security_real_demo.py
+```
+
+The script verifies the exact public disposable identity and then requires the
+operator to type `INSPECT AND BLOCK <owner>/<repo>#<number>`. It first performs a
+read-only policy preview so a missing/broken BLOCK rule can never turn the demo into
+an accidental merge. It then invokes the real gateway, requires `BLOCK` and
+`forwarded=false`, independently re-reads the PR as open/unmerged, verifies the
+audit chain, and scans all application tables for both the gateway token and planted
+example value. Output contains only the short head SHA, safe credential category,
+provenance, rule ID, decision, forwarding state, final PR state, and integrity
+results. It never prints the credential value or deletes/merges repository state.
 
 ### Cleanup
 

@@ -8,6 +8,8 @@ names, counts, and digests — never a matched secret value, raw line, raw file,
 diff.
 """
 
+# pylint: disable=mixed-line-endings
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -41,6 +43,7 @@ SCAN_STOP_REASONS = frozenset(
 _DIGEST_KEY = {
     "staged_diff": "git_diff_sha256",
     "file_write": "file_content_sha256",
+    "pull_request_content": "pull_request_content_sha256",
     "shell_command": "shell_command_sha256",
 }
 
@@ -50,6 +53,7 @@ class SourceKind(str, Enum):
 
     STAGED_DIFF = "staged_diff"
     FILE_WRITE = "file_write"
+    PULL_REQUEST_CONTENT = "pull_request_content"
     SHELL_COMMAND = "shell_command"
 
 
@@ -169,7 +173,7 @@ class TrustedObserverFindings:
                 force_push=self.force_push, history_rewrite=self.history_rewrite,
                 permission_signal=self.permission_signal,
             )
-        elif self.source_kind is SourceKind.FILE_WRITE:
+        elif self.source_kind in {SourceKind.FILE_WRITE, SourceKind.PULL_REQUEST_CONTENT}:
             observed.update(large_change=self.large_change)
         return observed
 
@@ -180,6 +184,8 @@ class TrustedObserverFindings:
         treated as fully safe. Only the engine-floor signals that are set are emitted.
         """
         kwargs: dict[str, Any] = {"files_changed_complete": not self.scan_truncated}
+        if self.source_kind is SourceKind.PULL_REQUEST_CONTENT:
+            kwargs["files_changed"] = self.target_files
         if self.secret_detected:
             kwargs["secrets_detected"] = True
             kwargs["critical"] = True
