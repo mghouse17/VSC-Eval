@@ -106,12 +106,12 @@ class Executions(Resource):
             json=payload,
             idempotency_key=require_idempotency_key(idempotency_key),
         )
-        return Execution.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(Execution, response)
 
     def get(self, execution_id: str) -> Execution:
         """Fetch an Execution — ``GET /executions/{id}`` (live route)."""
         response = self._transport.request("GET", f"/executions/{execution_id}")
-        return Execution.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(Execution, response)
 
     def authorize(self, execution_id: str, *, idempotency_key: str | None = None) -> Execution:
         """Authorize a PENDING execution (live route)."""
@@ -122,7 +122,7 @@ class Executions(Resource):
         response = self._transport.request(
             "POST", f"/executions/{execution_id}/lease", json={"lease_owner": lease_owner},
         )
-        return ExecutionLease.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(ExecutionLease, response)
 
     def heartbeat(self, lease: ExecutionLease) -> ExecutionLease:
         """Renew a live lease without changing its fencing token."""
@@ -130,7 +130,7 @@ class Executions(Resource):
             "POST", f"/executions/{lease.execution_id}/lease/heartbeat",
             json={"lease": lease.to_reference()},
         )
-        return ExecutionLease.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(ExecutionLease, response)
 
     def start(
         self, execution_id: str, *, lease: ExecutionLease,
@@ -326,7 +326,7 @@ class Executions(Resource):
             json={},
             idempotency_key=require_idempotency_key(idempotency_key),
         )
-        return Execution.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(Execution, response)
 
     def _transition(  # pylint: disable=too-many-arguments
         self,
@@ -349,4 +349,4 @@ class Executions(Resource):
             json=payload,
             idempotency_key=idempotency_key or generate_idempotency_key(),
         )
-        return Execution.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(Execution, response)

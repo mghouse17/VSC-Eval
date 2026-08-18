@@ -63,6 +63,13 @@ jobs:
   # proof into a successful skip.
   docker-containment:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    # After the Docker gate below, an unreachable daemon must FAIL these proofs
+    # rather than skip them. xfail_strict does not prevent a skip, so the guard
+    # in tests/docker_support.py reads this instead.
+    env:
+      VOSCUS_REQUIRE_DOCKER: "1"
 
     steps:
       - name: Checkout
@@ -84,12 +91,44 @@ jobs:
           docker info
           docker compose version
 
+      - name: Prepare Docker evidence directory
+        run: mkdir -p docker-evidence
+
       - name: Execute containment boundary proof
         run: >-
           pytest tests/test_containment_boundary.py
           -m docker
+          -o xfail_strict=true
           --basetemp=.pytest-tmp-docker-containment
+          --junitxml=docker-evidence/containment-boundary.xml
           -vv
+
+      # A separate step and a separate basetemp: this proof brings the whole
+      # stack up twice and cuts it twice, so its failures must stay attributable.
+      - name: Execute control-plane outage proof
+        run: >-
+          pytest tests/test_control_plane_outage.py
+          -m docker
+          -o xfail_strict=true
+          --basetemp=.pytest-tmp-docker-outage
+          --junitxml=docker-evidence/control-plane-outage.xml
+          -vv
+
+      - name: Collect outage probe evidence
+        if: always()
+        run: |
+          if [ -d .docker-evidence/control-plane-outage ]; then
+            cp -r .docker-evidence/control-plane-outage docker-evidence/outage-artifacts
+          fi
+
+      - name: Preserve Docker boundary evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-boundary-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: docker-evidence/
+          if-no-files-found: warn
+          retention-days: 30
 
   # This named check is the Phase 1 release record. Repository branch protection
   # must require it in addition to lint-test-build and docker-containment.

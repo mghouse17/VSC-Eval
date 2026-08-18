@@ -9,7 +9,7 @@ import pytest
 
 from tests.sdk.support import make_client
 from voscus_sdk import RunStatus, SessionStatus
-from voscus_sdk.exceptions import VoscusValidationError
+from voscus_sdk.exceptions import VoscusInvalidResponseError, VoscusValidationError
 
 
 def _session_body(status="active", completed_at=None):
@@ -124,11 +124,19 @@ def test_client_side_model_and_terminal_validation_happens_before_http():
 
 
 def test_unknown_server_lifecycle_status_fails_closed():
+    """A status the client does not recognise is an UNBELIEVABLE RESPONSE.
+
+    It still fails closed, but as VoscusInvalidResponseError rather than
+    VoscusValidationError: the fault is the server's, not the caller's, and the
+    outage contract requires a malformed response to be distinguishable from an
+    authoritative 400. VoscusValidationError stays reserved for request-side
+    problems (see the request-side assertions above).
+    """
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={**_session_body(), "status": "invented"})
 
     with make_client(handler) as client:
-        with pytest.raises(VoscusValidationError):
+        with pytest.raises(VoscusInvalidResponseError):
             client.sessions.get("session-id")
 
 

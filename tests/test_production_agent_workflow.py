@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +11,8 @@ import pytest
 from scripts import production_agent_workflow as workflow
 from voscus_sdk import (
     RunStatus, SessionStatus, VoscusApprovalPendingError, VoscusConflictError,
+    VoscusConnectionError, VoscusInvalidResponseError, VoscusPolicyNotLoadedError,
+    VoscusServiceUnavailableError, VoscusTimeoutError, VoscusTransportError,
 )
 
 
@@ -25,6 +28,9 @@ class FakeWorkflowClient:
     run_status = RunStatus.RUNNING
     session_status = SessionStatus.ACTIVE
     approval_outcome = "approved"
+    # Outage injection: the recorded stage name at which to raise, and what.
+    outage_stage: str | None = None
+    outage_error: BaseException | None = None
 
     def __init__(self, **_kwargs):
         self.filesystem = _Resource(self._filesystem)
@@ -41,6 +47,11 @@ class FakeWorkflowClient:
     @classmethod
     def _record(cls, stage, key):
         cls.calls.append((stage, key))
+        # Raise AFTER recording, so a test can prove the failing call was
+        # attempted and that nothing after it was.
+        if cls.outage_stage is not None and stage == cls.outage_stage:
+            assert cls.outage_error is not None
+            raise cls.outage_error
 
     def start_session(self, *, idempotency_key, **_kwargs):
         self._record("session", idempotency_key)
@@ -118,6 +129,8 @@ def workflow_environment(tmp_path, monkeypatch):
     FakeWorkflowClient.run_status = RunStatus.RUNNING
     FakeWorkflowClient.session_status = SessionStatus.ACTIVE
     FakeWorkflowClient.approval_outcome = "approved"
+    FakeWorkflowClient.outage_stage = None
+    FakeWorkflowClient.outage_error = None
 
 
 def test_workflow_pauses_then_resumes_with_stable_keys(monkeypatch, capsys):
@@ -188,3 +201,125 @@ def test_workflow_requires_exact_disposable_confirmation(monkeypatch):
     monkeypatch.setenv("VOSCUS_WORKFLOW_DISPOSABLE_CONFIRMATION", "yes")
     with pytest.raises(RuntimeError, match="explicitly authorize"):
         workflow.main()
+
+
+# ---------------------------------------------------------------------------
+# Control-plane outage: fail closed, exit 69, no downstream call
+# ---------------------------------------------------------------------------
+
+# (recorded stage, later stages that must NOT be attempted). The full ordered
+# pipeline is session -> run -> filesystem -> shell -> stage -> commit -> push
+# -> github -> run-complete -> session-complete.
+_PIPELINE = [
+    "session", "run", "filesystem", "shell", "stage", "commit", "push",
+    "github", "run-complete", "session-complete",
+]
+
+# A distinctive exception message, so a test can prove no category or event was
+# derived from str(exc).
+_SENTINEL = "leaky-exception-detail"
+
+
+def _stages():
+    return [stage for stage, _key in FakeWorkflowClient.calls]
+
+
+def _events(capsys):
+    return [
+        line for line in capsys.readouterr().out.splitlines() if line.strip()
+    ]
+
+
+@pytest.mark.parametrize(
+    "failing_stage",
+    ["session", "run", "filesystem", "shell", "stage", "commit", "push",
+     "github", "run-complete", "session-complete"],
+)
+def test_control_plane_outage_exits_69_and_stops_immediately(
+    failing_stage, monkeypatch, capsys
+):
+    """Every remote call, including lifecycle completion, fails closed.
+
+    Session and run creation sit outside the workflow's inner try, and the final
+    completions sit after it — so a handler placed anywhere but the outermost
+    scope would let those escape as a traceback.
+    """
+    # Both approvals from `shell` onward: every later stage is only reachable
+    # once the two escalating operations have been resolved.
+    if _PIPELINE.index(failing_stage) >= _PIPELINE.index("shell"):
+        monkeypatch.setenv("VOSCUS_SHELL_APPROVAL_ID", "shell-approval")
+        monkeypatch.setenv("VOSCUS_STAGE_APPROVAL_ID", "stage-approval")
+    FakeWorkflowClient.outage_stage = failing_stage
+    FakeWorkflowClient.outage_error = VoscusConnectionError(_SENTINEL)
+
+    assert workflow.main() == 69
+
+    stages = _stages()
+    assert stages[-1] == failing_stage, "the failing call must be the last attempted"
+    later = _PIPELINE[_PIPELINE.index(failing_stage) + 1:]
+    for stage in later:
+        assert stage not in stages, f"{stage} ran after the outage"
+
+    events = _events(capsys)
+    outage = [line for line in events if '"control_plane_unavailable"' in line]
+    assert len(outage) == 1, events
+    payload = json.loads(outage[0])
+    assert payload["stage"] == "control_plane_unavailable"
+    assert payload["category"] == "connection_error"
+    assert payload["operation"]
+    assert _SENTINEL not in outage[0], "the exception string leaked into the event"
+
+
+def test_outage_during_terminal_approval_cleanup_does_not_retry_completion(
+    monkeypatch, capsys
+):
+    """An outage while closing a rejected workflow must not attempt a second close."""
+    monkeypatch.setenv("VOSCUS_SHELL_APPROVAL_ID", "shell-approval")
+    FakeWorkflowClient.approval_outcome = "rejected"
+    FakeWorkflowClient.outage_stage = "run-complete"
+    FakeWorkflowClient.outage_error = VoscusServiceUnavailableError(
+        "gateway down", status_code=503, code="service_unavailable",
+    )
+
+    assert workflow.main() == 69
+
+    stages = _stages()
+    assert stages.count("run-complete") == 1
+    assert "session-complete" not in stages
+    payload = json.loads(
+        next(line for line in _events(capsys) if '"control_plane_unavailable"' in line)
+    )
+    assert payload["operation"] == "run-cancel"
+    assert payload["category"] == "service_unavailable"
+
+
+@pytest.mark.parametrize(
+    "error,expected",
+    [
+        (VoscusTimeoutError(_SENTINEL), "timeout"),
+        (VoscusConnectionError(_SENTINEL), "connection_error"),
+        (VoscusTransportError(_SENTINEL), "transport_error"),
+        (VoscusInvalidResponseError(_SENTINEL), "invalid_response"),
+        (
+            VoscusPolicyNotLoadedError(
+                _SENTINEL, status_code=503, code="policy_not_loaded"
+            ),
+            "policy_not_loaded",
+        ),
+        (
+            VoscusServiceUnavailableError(_SENTINEL, status_code=502),
+            "service_unavailable",
+        ),
+    ],
+)
+def test_every_outage_error_resolves_to_a_stable_category(error, expected):
+    """Including the BASE transport error, which a type-keyed dict would miss."""
+    assert isinstance(error, workflow._OUTAGE_ERRORS)  # pylint: disable=protected-access
+    category = workflow.outage_category(error)
+    assert category == expected
+    # Snake_case, never a class name: every exception class here is CamelCase,
+    # so an accidental type(exc).__name__ fallback could not survive this.
+    assert category == category.lower()
+    assert category != type(error).__name__.lower()
+    # And never derived from the exception message.
+    assert _SENTINEL not in category

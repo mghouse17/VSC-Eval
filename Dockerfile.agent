@@ -15,6 +15,7 @@ RUN pip install --no-cache-dir httpx==0.28.1
 COPY src/voscus_sdk /opt/voscus-sdk/voscus_sdk
 COPY scripts/containment_probe.py /opt/agent/containment_probe.py
 COPY scripts/production_agent_workflow.py /opt/agent/production_agent_workflow.py
+COPY scripts/control_plane_outage_probe.py /opt/agent/control_plane_outage_probe.py
 
 USER agent
 

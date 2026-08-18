@@ -1,0 +1,25 @@
+# Test-only network effect sink for the control-plane outage proof.
+#
+# It exists to prove a NEGATIVE: that no provider request was attempted during
+# an outage. It therefore carries no credential, no workspace, no .git, and no
+# Voscus server code — only the standard library and one script.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN addgroup --system sink && adduser --system --ingroup sink sink
+
+# Created and owned HERE, before the named volume is mounted: Docker seeds an
+# empty named volume from the image path, ownership included. Without this the
+# read-only-root container could not append its evidence.
+RUN mkdir -p /evidence && chown -R sink:sink /evidence
+
+COPY scripts/outage_effect_sink.py /opt/sink/outage_effect_sink.py
+
+USER sink
+
+# No HEALTHCHECK. Probing the listening port would append a connection record
+# and be indistinguishable from a real provider call; readiness is signalled by
+# /evidence/sink.ready instead.
+CMD ["python", "/opt/sink/outage_effect_sink.py"]

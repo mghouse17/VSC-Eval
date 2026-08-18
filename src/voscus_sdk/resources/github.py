@@ -33,4 +33,4 @@ class GitHubOperations(Resource):
             idempotency_key=idempotency_key or generate_idempotency_key(),
             project_id=scope,
         )
-        return GitHubGatewayResult.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(GitHubGatewayResult, response)

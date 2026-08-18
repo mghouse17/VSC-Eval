@@ -67,10 +67,13 @@ def test_broad_handlers_inside_loops_are_classified_not_ignored():
         ("voscus.reconcile", 230),
         ("voscus.reconcile", 283),
         ("voscus.reconcile", 323),
+        # Iterates DISTINCT outage surfaces, one attempt each; it advances to
+        # the next case rather than re-running the one that failed.
+        ("scripts.control_plane_outage_probe", 224),
     }
     assert all(verifier.NON_RETRY_HANDLERS.values()), "each needs a justification"
     offenders = verifier.find_loop_violations(index, classified={})
-    assert len(offenders) == 3, offenders
+    assert len(offenders) == 4, offenders
     assert all("unclassified" in item for item in offenders), offenders
 
 

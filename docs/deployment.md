@@ -208,6 +208,14 @@ health check.
 The check runs every 10s with a 5s command timeout (the HTTP request
 inside it uses a 3s timeout), 5 retries, and a 10s start period.
 
+**`/health` is not general readiness, and `/router-health` is not readiness at
+all.** `/router-health` reports only that nginx is running — it stays `200` with
+every backend stopped — and `/health` observes only the workspace-executor
+backend, not the provider gateway or Git transport. What each endpoint does and
+does not prove, and what a client must do when neither can be reached, is
+normative in **[Outage behavior](outage-behavior.md)**. The router's
+`proxy_next_upstream off` and per-route finite timeouts are specified there too.
+
 ## Runtime command
 
 ```text

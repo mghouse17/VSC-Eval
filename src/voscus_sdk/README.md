@@ -198,6 +198,26 @@ non-approved statuses, each carrying the `Approval`), and
 `VoscusApprovalWaitTimeoutError` (the client polling deadline — **not** a server
 expiry). Local session/run validation raises `VoscusValidationError`.
 
+### When Voscus cannot answer at all
+
+`VoscusInvalidResponseError` is raised when the server answers but the answer
+cannot be believed — a success status whose body is undecodable, or whose shape
+does not satisfy the model it claims to be, **including a list envelope that is
+absent or not a list**. A malformed collection therefore raises rather than
+returning `[]`: an empty list is indistinguishable from "nothing pending", and
+inferring it from an unparseable response is precisely the silent inference the
+outage contract forbids.
+
+It is deliberately **not** a `VoscusValidationError`. That class means *you* sent
+something invalid, and is what an authoritative `400` produces; this one means
+the server is broken. Treat it as an outage — the same way you treat
+`VoscusConnectionError`, `VoscusTimeoutError`, and `VoscusServiceUnavailableError`.
+
+Full rules — the complete fail-closed condition list, the bounded same-key retry
+contract, the difference between a provably-zero-effect pre-dispatch outage and
+an ambiguous post-dispatch one, and why `/router-health` is not readiness — are
+normative in [`docs/outage-behavior.md`](../../docs/outage-behavior.md).
+
 ### An approval is a single-use execution authorization
 
 An approval is **not a reusable permit**: it authorizes at most one Execution.

@@ -303,6 +303,13 @@ ingress, not this route.
 
 Every response — success or error — carries `request_id` in the JSON body.
 
+**When there is no response at all** — DNS failure, connection refusal, a
+connect/read timeout, a malformed body, or a `502`/`503`/`504` from the router —
+the client must fail closed. None of those may be read as ALLOW, WARN, approval,
+or success. The rules, the health-endpoint semantics (`/health` vs
+`/router-health`), and the retry contract are normative in
+**[Outage behavior](outage-behavior.md)**.
+
 ### Request-ID behavior
 
 Same convention as `/decisions`: `X-Request-ID` header is validated

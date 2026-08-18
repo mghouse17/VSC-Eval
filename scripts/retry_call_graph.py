@@ -209,6 +209,13 @@ NON_RETRY_HANDLERS: dict[tuple[str, int], str] = {
     ("voscus.reconcile", 230): "per-row sweep error collector; moves to the next row",
     ("voscus.reconcile", 283): "per-row evidence error collector; no re-execution",
     ("voscus.reconcile", 323): "per-row execution error collector; no re-execution",
+    # The outage probe iterates DISTINCT mutation surfaces, one attempt each,
+    # and records the outcome of every one. The loop advances to the next case;
+    # it never re-runs the case that just failed. Retries there are pinned off
+    # entirely (max_retries=0), which is what makes the surrounding Docker proof
+    # attributable per surface.
+    ("scripts.control_plane_outage_probe", 224):
+        "per-case outage outcome collector; moves to the next surface",
 }
 
 # Documents intent and catches removals. Discovery does not depend on it.

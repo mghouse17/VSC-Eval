@@ -1,0 +1,52 @@
+# Test-only overlay for the control-plane outage acceptance proof.
+#
+#   docker compose -f docker-compose.yml \
+#                  -f docker-compose.containment.yml \
+#                  -f tests/fixtures/docker-compose.outage.yml ...
+#
+# This file is NEVER part of a production deployment. It is kept out of
+# docker-compose.containment.yml on purpose: the containment suite asserts
+# security attributes across every service in the production overlay, and a test
+# double has no business satisfying — or diluting — those assertions.
+#
+# The sink claims the provider hostname on provider_egress so a mutation that
+# tried to leave the trust boundary would be recorded. Only api.github.com is
+# aliased: the outage test exercises `git stage`, which performs no network
+# request at all, so a zero counter for github.com would prove nothing. Git's
+# zero effect is proven by the raw .git manifest instead.
+
+services:
+  outage-effect-sink:
+    profiles: ["outage"]
+    build:
+      # Relative to the PROJECT directory (the repo root, set by the first -f
+      # file), NOT this file's directory — Compose resolves build contexts
+      # against the project. `../..` here resolved to the drive root and the
+      # build failed with "GetFileAttributesEx C:\tests".
+      context: .
+      dockerfile: tests/fixtures/Dockerfile.outage-sink
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    # Binding 443 with an EMPTY capability set. cap_drop: ALL removes
+    # CAP_NET_BIND_SERVICE, so the namespaced sysctl is lowered instead of
+    # granting the capability back — least privilege, and explicit rather than
+    # relying on an undocumented image default.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    pids_limit: 32
+    mem_limit: 128m
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    # provider_egress ONLY. The sink must be unreachable from the agent and from
+    # the control-plane mesh; it observes the provider boundary and nothing else.
+    networks:
+      provider_egress:
+        aliases:
+          - api.github.com
+    volumes:
+      - outage_evidence:/evidence
+    restart: "no"
+
+volumes:
+  outage_evidence:

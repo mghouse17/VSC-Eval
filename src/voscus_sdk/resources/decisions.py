@@ -98,7 +98,7 @@ class Decisions(Resource):
                 project_id if project_id is not None else self._config.default_project_id
             ),
         )
-        return EvaluationResponse.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(EvaluationResponse, response)
 
     def evaluate(self, action: Mapping[str, Any]) -> EvaluationResponse:
         """Preview-evaluate an action via ``POST /evaluate`` (nothing persisted).
@@ -108,7 +108,7 @@ class Decisions(Resource):
         """
         payload = {"action": _require_action(action)}
         response = self._transport.request("POST", "/evaluate", json=payload)
-        return EvaluationResponse.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(EvaluationResponse, response)
 
 
 def _require_action(action: Mapping[str, Any]) -> dict[str, Any]:

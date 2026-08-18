@@ -24,6 +24,7 @@ __all__ = [
     "VoscusTimeoutError",
     "VoscusAPIError",
     "VoscusAuthenticationError",
+    "VoscusInvalidResponseError",
     "VoscusValidationError",
     "VoscusPolicyNotLoadedError",
     "VoscusRateLimitError",
@@ -72,6 +73,22 @@ class VoscusConnectionError(VoscusTransportError):
 
 class VoscusTimeoutError(VoscusTransportError):
     """The request exceeded the configured timeout."""
+
+
+class VoscusInvalidResponseError(VoscusError):
+    """The server answered, but the answer could not be believed.
+
+    A malformed or incomplete SUCCESS response — undecodable JSON, or a body
+    whose shape does not satisfy the model it claims to be. Deliberately NOT a
+    :class:`VoscusValidationError`: that class means *the caller sent something
+    invalid* and is raised for authoritative ``400`` responses and local
+    request-side checks. Conflating the two would let a broken server look like
+    a caller mistake.
+
+    This is an OUTAGE condition. An unreadable response is not an ALLOW, a WARN,
+    an approval, or a success, and a caller must fail closed on it exactly as it
+    would on a connection refusal.
+    """
 
 
 # ---------------------------------------------------------------------------

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import hashlib
-import shutil
 import socket
 import subprocess
 from pathlib import Path
@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from scripts import containment_probe
+from tests.docker_support import require_docker
 
 _ROOT = Path(__file__).resolve().parent.parent
 _OVERLAY = _ROOT / "docker-compose.containment.yml"
@@ -288,22 +289,9 @@ def test_probe_rejects_direct_backend_reachability(monkeypatch):
         containment_probe._assert_no_backend_bypass()  # pylint: disable=protected-access
 
 
-def _docker_ready() -> bool:
-    if shutil.which("docker") is None:
-        return False
-    try:
-        result = subprocess.run(
-            ["docker", "info"], capture_output=True, timeout=30, check=False,
-            stdin=subprocess.DEVNULL,
-        )
-        return result.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-
-
 @pytest.mark.docker
-@pytest.mark.skipif(not _docker_ready(), reason="Docker daemon not reachable")
 def test_containment_compose_is_accepted_by_docker(tmp_path):
+    require_docker()
     secrets = {
         "VOSCUS_AGENT_KEYS_SECRET_FILE": (
             "contained-agent=sha256:"
@@ -337,8 +325,8 @@ def test_containment_compose_is_accepted_by_docker(tmp_path):
 
 
 @pytest.mark.docker
-@pytest.mark.skipif(not _docker_ready(), reason="Docker daemon not reachable")
 def test_contained_agent_runtime_proves_negative_authority(tmp_path):
+    require_docker()
     secrets = {
         "VOSCUS_AGENT_KEYS_SECRET_FILE": (
             "contained-agent=sha256:"
@@ -474,3 +462,174 @@ def test_contained_agent_runtime_proves_negative_authority(tmp_path):
         assert '"authenticated_sdk_workload": "verified"' in probe.stdout
     finally:
         run(["down", "-v", "--remove-orphans", "--rmi", "local"], timeout=180)
+
+
+# ---------------------------------------------------------------------------
+# Control-plane outage fixtures and probe (PR3)
+# ---------------------------------------------------------------------------
+
+_OUTAGE_OVERLAY = _ROOT / "tests" / "fixtures" / "docker-compose.outage.yml"
+_OUTAGE_SINK_DOCKERFILE = _ROOT / "tests" / "fixtures" / "Dockerfile.outage-sink"
+_OUTAGE_PROBE = _ROOT / "scripts" / "control_plane_outage_probe.py"
+_OUTAGE_SINK = _ROOT / "scripts" / "outage_effect_sink.py"
+
+
+def _outage_overlay() -> dict:
+    return yaml.load(_OUTAGE_OVERLAY.read_text(encoding="utf-8"), Loader=_ComposeLoader)
+
+
+def test_outage_probe_covers_every_mutation_surface():
+    """A silently dropped case would make the outage proof vacuous."""
+    source = _OUTAGE_PROBE.read_text(encoding="utf-8")
+    for case in (
+        "filesystem_write", "shell_run", "git_stage", "github_pull_request",
+        "raw_unknown_operation",
+    ):
+        assert f'"{case}"' in source, f"probe is missing the {case!r} case"
+    assert "future_unrecognized_mutation" in source
+    # The filesystem route validates `path` BEFORE dispatching on `operation`,
+    # so an unknown-operation payload without one never reaches the rejection
+    # this case exists to exercise.
+    assert "UNKNOWN_OPERATION_PATH" in source
+    assert "max_retries=0" in source
+
+
+def test_outage_probe_has_no_local_execution_path():
+    """The probe may only ask; it must be incapable of doing.
+
+    Parsed rather than substring-matched: the module docstring names the very
+    things it forbids, so a naive scan would flag its own prose.
+    """
+    tree = ast.parse(_OUTAGE_PROBE.read_text(encoding="utf-8"))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    forbidden = imported & {
+        "subprocess", "shutil", "socket", "pty", "ctypes", "multiprocessing", "voscus",
+    }
+    assert not forbidden, f"probe imports {sorted(forbidden)}"
+    assert "voscus_sdk" in imported, "the probe must reach Voscus through the SDK"
+
+    called = {
+        node.func.attr for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    # It reads its credential and nothing else; it never writes to disk.
+    assert "write_text" not in called and "write_bytes" not in called
+    assert "system" not in called and "popen" not in called
+
+
+def test_outage_sink_holds_no_credential_or_authority():
+    source = _OUTAGE_SINK.read_text(encoding="utf-8")
+    assert "VOSCUS_GITHUB_TOKEN" not in source
+    assert "run/secrets" not in source
+    sink = _outage_overlay()["services"]["outage-effect-sink"]
+    assert "secrets" not in sink
+    assert sink["volumes"] == ["outage_evidence:/evidence"]
+    assert sink["read_only"] is True
+    assert sink["cap_drop"] == ["ALL"]
+    assert "no-new-privileges:true" in sink["security_opt"]
+    # cap_drop: ALL removes CAP_NET_BIND_SERVICE, so the low port must be
+    # explained by a lowered namespaced sysctl rather than an image default.
+    assert sink["sysctls"]["net.ipv4.ip_unprivileged_port_start"] == "0"
+
+
+def test_outage_sink_is_provider_network_only_and_fixture_scoped():
+    sink = _outage_overlay()["services"]["outage-effect-sink"]
+    assert list(sink["networks"]) == ["provider_egress"], (
+        "the sink must be unreachable from the agent and the control-plane mesh"
+    )
+    assert sink["networks"]["provider_egress"]["aliases"] == ["api.github.com"]
+    assert sink["profiles"] == ["outage"]
+    # And it must never appear in a production compose file.
+    for path in (_ROOT / "docker-compose.yml", _OVERLAY):
+        assert "outage-effect-sink" not in path.read_text(encoding="utf-8")
+
+
+def test_outage_sink_build_context_is_the_project_root():
+    """Compose resolves build contexts against the PROJECT dir, not this file's.
+
+    A `../..` here climbs out of the repo entirely and the build dies with
+    "GetFileAttributesEx C:\\tests" — a failure that only appears once a daemon
+    is actually available, which is exactly why it is pinned statically.
+    """
+    build = _outage_overlay()["services"]["outage-effect-sink"]["build"]
+    assert build["context"] == "."
+    assert build["dockerfile"] == "tests/fixtures/Dockerfile.outage-sink"
+    assert (_ROOT / build["dockerfile"]).is_file()
+
+
+def test_outage_sink_image_prepares_its_evidence_mountpoint():
+    """Docker seeds an empty named volume from the image, ownership included."""
+    dockerfile = _OUTAGE_SINK_DOCKERFILE.read_text(encoding="utf-8")
+    assert "mkdir -p /evidence" in dockerfile
+    assert "chown -R sink:sink /evidence" in dockerfile
+    assert "USER sink" in dockerfile
+    # A TCP health check would append a connection record of its own. Match a
+    # DIRECTIVE line, not the word — the comment explains why it is absent.
+    directives = [
+        line.split(maxsplit=1)[0].upper()
+        for line in dockerfile.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert "HEALTHCHECK" not in directives
+    assert "COPY src/voscus " not in dockerfile
+
+
+def test_agent_image_gains_only_the_outage_probe():
+    dockerfile = _AGENT_DOCKERFILE.read_text(encoding="utf-8")
+    assert "COPY scripts/control_plane_outage_probe.py" in dockerfile
+    copies = [line for line in dockerfile.splitlines() if line.startswith("COPY ")]
+    assert copies == [
+        "COPY src/voscus_sdk /opt/voscus-sdk/voscus_sdk",
+        "COPY scripts/containment_probe.py /opt/agent/containment_probe.py",
+        "COPY scripts/production_agent_workflow.py /opt/agent/production_agent_workflow.py",
+        "COPY scripts/control_plane_outage_probe.py /opt/agent/control_plane_outage_probe.py",
+    ]
+
+
+def test_router_disables_upstream_retries_and_bounds_every_timeout():
+    config = _ROUTER_CONFIG.read_text(encoding="utf-8")
+    assert "proxy_next_upstream off;" in config
+    assert "proxy_connect_timeout 5s;" in config
+    assert "proxy_send_timeout 60s;" in config
+    assert "proxy_read_timeout 60s;" in config
+    # Sized ABOVE each backend's own budget: cutting a request off first would
+    # convert a completed mutation into a false UNKNOWN.
+    assert "proxy_read_timeout 930s;" in config      # shell max is 900s
+    assert "proxy_read_timeout 180s;" in config      # git command max is 120s
+    # Directives only: the explanatory comments necessarily use these words.
+    directives = [
+        line.strip() for line in config.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert not [line for line in directives if line.startswith("upstream ")], (
+        "an upstream group would let the router pick a second backend"
+    )
+    assert not [line for line in directives if "backup" in line], (
+        "a fallback upstream would mask an outage"
+    )
+    # A backend 503 carrying policy_not_loaded must stay distinguishable.
+    assert not [line for line in directives if line.startswith("error_page")]
+
+
+def test_outage_behavior_contract_is_documented_and_linked():
+    contract = _ROOT / "docs" / "outage-behavior.md"
+    text = contract.read_text(encoding="utf-8").lower()
+    for required in (
+        "fail closed", "router-health", "pre-dispatch", "unknown",
+        "single-use", "proxy_next_upstream off", "69",
+    ):
+        assert required in text, f"outage contract omits {required!r}"
+    for source in (
+        _ROOT / "docs" / "deployment.md",
+        _ROOT / "docs" / "agent-runtime.md",
+        _ROOT / "docs" / "api.md",
+        _ROOT / "src" / "voscus_sdk" / "README.md",
+    ):
+        assert "outage-behavior.md" in source.read_text(encoding="utf-8"), (
+            f"{source.name} does not link the outage contract"
+        )

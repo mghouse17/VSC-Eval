@@ -149,6 +149,12 @@ The connectors' own structural-rejection errors (workspace escape, blocked
 credential read, unsupported shell behavior, single-use/stale capability
 violations, …) continue to propagate unchanged.
 
+These describe an authoritative **answer**. When Voscus cannot answer at all —
+the control plane is unreachable, times out, or returns an unusable response —
+the governing rules are normative in **[Outage behavior](outage-behavior.md)**:
+every mutation fails closed, nothing executes locally or reaches a provider
+directly, and no approved work resumes merely because connectivity returned.
+
 ## Demo
 
 ```

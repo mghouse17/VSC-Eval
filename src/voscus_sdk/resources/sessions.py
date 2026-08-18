@@ -27,13 +27,13 @@ class SessionsResource(Resource):
             idempotency_key=idempotency_key or generate_idempotency_key(),
             project_id=self._scope(project_id),
         )
-        return Session.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(Session, response)
 
     def get(self, session_id: str, *, project_id: str | None = None) -> Session:
         response = self._transport.request(
             "GET", f"/sessions/{session_id}", project_id=self._scope(project_id),
         )
-        return Session.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(Session, response)
 
     def complete(  # pylint: disable=too-many-arguments
         self, session: Session, *, status: SessionStatus = SessionStatus.COMPLETED,
@@ -52,7 +52,7 @@ class SessionsResource(Resource):
             idempotency_key=idempotency_key or generate_idempotency_key(),
             project_id=self._scope(project_id),
         )
-        return Session.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(Session, response)
 
     def _scope(self, project_id: str | None) -> str | None:
         return project_id if project_id is not None else self._config.default_project_id
