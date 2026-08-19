@@ -7,34 +7,34 @@
 #
 # Later patterns win in CODEOWNERS, so the broad defaults come first.
 
-*                                       @mghouse17
+*                                       @mghouse17 @Saadullah-2004
 
 # CI and the release gates it publishes
-/.github/                               @mghouse17
-/.github/workflows/                     @mghouse17
+/.github/                               @mghouse17 @Saadullah-2004
+/.github/workflows/                     @mghouse17 @Saadullah-2004
 
 # Deployment topology and the agent router
-/docker-compose.yml                     @mghouse17
-/docker-compose.containment.yml         @mghouse17
-/Dockerfile                             @mghouse17
-/Dockerfile.agent                       @mghouse17
-/containment/                           @mghouse17
+/docker-compose.yml                     @mghouse17 @Saadullah-2004
+/docker-compose.containment.yml         @mghouse17 @Saadullah-2004
+/Dockerfile                             @mghouse17 @Saadullah-2004
+/Dockerfile.agent                       @mghouse17 @Saadullah-2004
+/containment/                           @mghouse17 @Saadullah-2004
 
 # Machine-readable enforcement contracts
-/config/                                @mghouse17
+/config/                                @mghouse17 @Saadullah-2004
 
 # Enforcement, evidence and attestation tooling
-/scripts/containment_evidence.py        @mghouse17
-/scripts/containment_probe.py           @mghouse17
-/scripts/validate_phase1_containment.py @mghouse17
-/scripts/release_evidence_manifest.py   @mghouse17
-/scripts/verify_repository_rules.py     @mghouse17
-/scripts/verify_image_immutability.py   @mghouse17
-/scripts/verify_admission_policy.py     @mghouse17
-/scripts/verify_deployment_controls.py  @mghouse17
-/scripts/deployment_attestation.py      @mghouse17
-/scripts/deployment_release_binding.py  @mghouse17
+/scripts/containment_evidence.py        @mghouse17 @Saadullah-2004
+/scripts/containment_probe.py           @mghouse17 @Saadullah-2004
+/scripts/validate_phase1_containment.py @mghouse17 @Saadullah-2004
+/scripts/release_evidence_manifest.py   @mghouse17 @Saadullah-2004
+/scripts/verify_repository_rules.py     @mghouse17 @Saadullah-2004
+/scripts/verify_image_immutability.py   @mghouse17 @Saadullah-2004
+/scripts/verify_admission_policy.py     @mghouse17 @Saadullah-2004
+/scripts/verify_deployment_controls.py  @mghouse17 @Saadullah-2004
+/scripts/deployment_attestation.py      @mghouse17 @Saadullah-2004
+/scripts/deployment_release_binding.py  @mghouse17 @Saadullah-2004
 
 # Policy and schema evolution
-/policies/                              @mghouse17
-/src/voscus/db/migrations/              @mghouse17
+/policies/                              @mghouse17 @Saadullah-2004
+/src/voscus/db/migrations/              @mghouse17 @Saadullah-2004
