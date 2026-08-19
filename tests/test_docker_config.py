@@ -145,6 +145,12 @@ def test_container_smoke_defers_voscus_imports_until_after_environment_setup():
     assert not any(module == "voscus" or module.startswith("voscus.") for module in imports)
 
 
+def test_container_smoke_posts_are_idempotency_keyed():
+    """Both mutating smoke requests must exercise the production API contract."""
+    source = _CONTAINER_SMOKE.read_text(encoding="utf-8")
+    assert source.count('"Idempotency-Key": "container-smoke-') == 2
+
+
 # ---------------------------------------------------------------------------
 # Dockerfile (static)
 # ---------------------------------------------------------------------------

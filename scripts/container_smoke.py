@@ -117,7 +117,10 @@ def check_decision_and_execution_routes(db_path: str) -> None:
     resp = client.post(
         "/decisions",
         json=body,
-        headers={"Authorization": "Bearer smoke-key"},
+        headers={
+            "Authorization": "Bearer smoke-key",
+            "Idempotency-Key": "container-smoke-decision-v1",
+        },
     )
     assert resp.status_code == 200, (resp.status_code, resp.get_data(as_text=True))
     decision = resp.get_json()
@@ -132,7 +135,10 @@ def check_decision_and_execution_routes(db_path: str) -> None:
             "executor_type": "container_smoke",
             "executor_id": "smoke",
         },
-        headers={"Authorization": "Bearer smoke-key"},
+        headers={
+            "Authorization": "Bearer smoke-key",
+            "Idempotency-Key": "container-smoke-execution-v1",
+        },
     )
     assert created.status_code in (200, 201), (
         created.status_code,
