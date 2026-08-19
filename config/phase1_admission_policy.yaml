@@ -1,0 +1,46 @@
+# Phase 1 admission policy.
+#
+# DATA. scripts/verify_admission_policy.py enforces it, and deliberately does NOT
+# restate the topology rules: services, roles, networks, mounts, secrets, ports,
+# privileged/host-namespace/read-only/cap-drop/no-new-privileges and credential
+# placement all come from scripts/validate_phase1_containment.py, which is the
+# single canonical declaration. Duplicating them here would create two contracts
+# that can disagree.
+#
+# What lives here is only what that validator does not cover.
+#
+# HONEST BOUNDARY: validating Compose output proves what THIS topology declares.
+# It cannot prove that a production orchestrator admits only conforming
+# workloads -- that requires an admission controller in the cluster, which does
+# not exist for this deployment. `orchestrator_enforced` below is reported
+# `unavailable`, never verified, until such a controller exists and is tested.
+version: 1
+
+# The deployment is only a Phase 1 deployment when the containment overlay is
+# part of it. The base file alone is the local/development topology and is
+# nonconforming by construction.
+required_compose_files:
+  - docker-compose.yml
+  - docker-compose.containment.yml
+required_compose_profile: containment
+
+# Phase 1 is single-writer end to end: create_app hard-fails on VOSCUS_WORKERS>1
+# and the SQLite substrate assumes one writer per role. A second replica of any
+# backend is a second concurrent writer against one database file, so this is a
+# correctness rule as much as an admission rule -- and it is checked against the
+# RUNNING containers, because a declared replica count and an actual one are
+# different facts.
+expected_replicas: 1
+
+# The only agent workload a Phase 1 deployment may run. `voscus-production-agent`
+# is profile-gated to `production-workflow` and is an opt-in release rehearsal,
+# never part of the enforcement topology.
+approved_agent_workloads:
+  - voscus-agent-sandbox
+forbidden_agent_workloads:
+  - voscus-production-agent
+
+# Gates this repository cannot establish. Recorded so their absence is explicit
+# rather than implied away by a passing Compose check.
+externally_enforced_gates:
+  - orchestrator_admission_control

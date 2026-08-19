@@ -199,17 +199,69 @@ live, and `tests/docker_support.py`, which is what makes both suites non-skippab
 
 ---
 
-## 8. External gates — NOT complete
+## 8. Two completion levels
 
-Repository code cannot prove these. They are listed so their absence is recorded rather than implied
-away, and none of them is claimed as done:
+Phase 1 has **two** completion states, and conflating them is the failure this
+section exists to prevent. Repository work being green says nothing about whether
+the thing that got deployed is the thing that was reviewed.
 
-- **Branch protection** requiring the three checks above — a repository setting, not a file.
-- **Signed / attested images** and verification at deploy time.
-- **Admission control** preventing a nonconforming deployment from starting in a cluster.
-- **Host-level egress control** for the provider network.
-- **Secret material provisioning and rotation** — the deployment requires file-backed secrets but
-  cannot verify how they were generated or how often they change.
+### Repository-ready
 
-Until these exist, the Phase 1 enforcement claim holds for the **supported deployment as configured
-in this repository**, not for an arbitrary production environment.
+Code, tests, Docker containment and release evidence are green, and every
+governance contract is machine-readable with a fail-closed verifier:
+
+| Contract | Verifier |
+| --- | --- |
+| `config/phase1_action_surface.yaml` | `tests/test_action_surface_contract.py` |
+| `config/phase1_repository_rules.yaml` | `scripts/verify_repository_rules.py` |
+| `config/phase1_admission_policy.yaml` | `scripts/verify_admission_policy.py` |
+| image immutability + signatures | `scripts/verify_image_immutability.py` |
+| network and secret controls | `scripts/verify_deployment_controls.py` |
+| deployment attestation | `scripts/deployment_attestation.py` |
+| release binding | `scripts/deployment_release_binding.py` |
+
+### Deployment-verified
+
+Every gate below is `verified` against the **real** deployment, and a
+`phase1-release` binding exists. Until then the binding is typed
+`repository-readiness` and carries `deployment_verified: false` — never omitted,
+so absence cannot be mistaken for verification.
+
+| Gate | Status here | Why |
+| --- | --- | --- |
+| Repository rules | **unavailable** | Both `/rulesets` and `/branches/*/protection` return `403 — Upgrade to GitHub Pro or make this repository public`. The token holds `admin: true`, so this is a **plan** limitation, not permissions. |
+| Required checks enforced without bypass | **unavailable** | Same 403. The three checks (`lint-test-build`, `docker-containment`, `phase1-release-evidence`) do run on `master`, but no rule enforces them. |
+| Immutable production images | **failed** | The only registry image is `nginx:1.27-alpine`, a mutable tag; the three backends are Compose-built with no published digest. A `RepoDigests` entry whose repository is a Compose project name is not a published artifact. |
+| Image signatures | **unavailable** | No `cosign`, `notation` or `syft` is installed. A well-formed receipt cannot substitute for verification. |
+| Orchestrator admission control | **unavailable** | No admission controller exists. A Compose document cannot establish that a cluster admits only conforming workloads. |
+| Destination egress, cloud metadata, SSH agent, secret store | **unavailable** | Properties of the deployment platform. Docker network membership does **not** establish any of them. |
+| Post-deployment attestation | **local only** | The attestation runs against the local Compose stack and derives the `local-containment` profile, which has a structural ceiling: it can never produce `deployment_verified: true`. |
+
+**The Phase 1 exit criterion is therefore NOT fully complete.** The enforcement
+boundary is proven in this repository; it has not been proven in a production
+deployment, and no document here claims otherwise.
+
+### Evidence layering
+
+The three documents reference one another in **one direction only**, because a
+mutual reference is unsatisfiable — hashing either document would change the
+other:
+
+```
+release-evidence-manifest.json    (repository-level; NEVER rewritten after deployment)
+        v  referenced by hash
+deployment-attestation.json       (deployment-level; profile derived from evidence)
+        v  both referenced by hash
+deployment-release-binding.json   (the final record; may be signed)
+```
+
+### Remaining external prerequisites
+
+None of these can be satisfied from this repository, and none is claimed:
+
+- Branch protection or a ruleset on `master` — requires GitHub Pro or a public
+  repository.
+- A registry publishing digest-pinned images, and a signer.
+- An orchestrator that enforces the admission policy.
+- Host- or platform-level egress control, and a secret store with rotation.
+- Pushing commit `4849377`, which is currently local-only.

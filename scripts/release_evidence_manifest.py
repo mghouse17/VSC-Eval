@@ -84,7 +84,10 @@ REQUIRED_GITHUB_CRASH_CASES = frozenset(
 # -3: the Docker evidence set is now bound artifact by artifact, with
 # cross-checks between them, so a manifest from before this change attests to
 # strictly less and must not be readable as evidence for this contract.
-TEST_CONTRACT_VERSION = "2026.08-phase1-bound-docker-evidence-3"
+# -4: PR5 adds governance, image-immutability, admission and attestation
+# contracts to the hashed source set. An older manifest attests to a
+# strictly smaller configuration and must not be read as evidence for this one.
+TEST_CONTRACT_VERSION = "2026.08-phase1-governance-and-attestation-4"
 
 # The contract hash must cover the harness as well as the matrix module: almost
 # all of the behaviour under test lives in the support module, so hashing only
@@ -128,6 +131,20 @@ ENFORCEMENT_SOURCES = (
     "containment/nginx.conf",
     "Dockerfile",
     "Dockerfile.agent",
+    # Governance and deployment attestation (PR5)
+    "config/phase1_repository_rules.yaml",
+    "config/phase1_admission_policy.yaml",
+    ".github/CODEOWNERS",
+    "scripts/verify_repository_rules.py",
+    "scripts/verify_image_immutability.py",
+    "scripts/verify_admission_policy.py",
+    "scripts/verify_deployment_controls.py",
+    "scripts/deployment_attestation.py",
+    "scripts/deployment_release_binding.py",
+    "tests/test_repository_rules.py",
+    "tests/test_image_immutability.py",
+    "tests/test_admission_policy.py",
+    "tests/test_deployment_attestation.py",
     # Tooling
     "scripts/validate_phase1_containment.py",
     "scripts/release_evidence_manifest.py",

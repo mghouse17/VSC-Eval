@@ -1004,8 +1004,20 @@ def test_phase1_enforcement_contract_is_documented_and_linked():
     ):
         assert required in text, f"the contract omits {required!r}"
 
-    # What is proven live, and what is explicitly NOT complete.
-    for required in ("docker inspect", "external gates", "not complete"):
+    # What is proven live, and what is explicitly NOT complete. PR5 replaced the
+    # flat "external gates" list with a two-level completion table, so the
+    # assertions moved with it rather than being dropped.
+    for required in (
+        "docker inspect",
+        "repository-ready",
+        "deployment-verified",
+        "not fully complete",
+        "unavailable",
+        # The layering that replaced the impossible mutual reference.
+        "release-evidence-manifest.json",
+        "deployment-attestation.json",
+        "deployment-release-binding.json",
+    ):
         assert required in text, f"the contract omits {required!r}"
 
     for check in ("lint-test-build", "docker-containment", "phase1-release-evidence"):

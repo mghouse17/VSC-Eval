@@ -328,10 +328,10 @@ authenticated SDK/negative-authority boundary proof with a required Docker daemo
 
 ## Branch Protection
 
-Configure `main` branch protection in GitHub:
+Configure `master` branch protection in GitHub (`master` is this repository's default branch; there is no `main`):
 
 1. Go to `Settings > Branches > Branch protection rules`.
-2. Add a rule for `main`.
+2. Add a rule for `master`.
 3. Enable `Require a pull request before merging`.
 4. Enable `Require status checks to pass before merging`.
 5. Select **all three** CI jobs: `lint-test-build`, `docker-containment`, and
