@@ -1,0 +1,210 @@
+# Phase 1 action surface — the machine-readable enforcement contract.
+#
+# This file is DATA, not documentation. `tests/test_action_surface_contract.py`
+# and `tests/test_router_contract.py` read it and fail when it disagrees with
+# the code, so it cannot drift silently. The normative prose lives in
+# docs/phase1-enforcement-contract.md; this file is what the tests enforce.
+#
+# Two independent things are declared:
+#
+#   mutations — every external mutation an untrusted agent can initiate, grouped
+#               by family. Each family names the canonical Python enum that owns
+#               its vocabulary; the contract test asserts the enum, the route's
+#               dispatch registry, and this list are the same set.
+#
+#   routes    — every (HTTP method, Flask rule) pair the application registers,
+#               with its trust classification and whether containment/nginx.conf
+#               exposes it to the agent network. Identity is the PAIR: several
+#               rules carry two methods of genuinely different kinds (GET
+#               /executions/<id> is a read; PATCH /executions/<id> is a
+#               control-plane mutation), so a rule-keyed catalog would give one
+#               classification to two different operations.
+version: 1
+
+# ---------------------------------------------------------------------------
+# External mutations — 16 total (5 filesystem, 1 shell, 3 Git, 7 GitHub)
+# ---------------------------------------------------------------------------
+mutations:
+  filesystem:
+    surface: {method: POST, rule: /filesystem/operations}
+    enum: voscus.guarded_files.models.FilesystemOperation
+    dispatch: voscus.routes.guarded_operations.FILESYSTEM_DISPATCH
+    # `read` is the only non-mutating operation in the entire Phase 1 surface.
+    non_mutating: [read]
+    operations: [write, delete, mkdir, rename, move]
+  shell:
+    surface: {method: POST, rule: /shell/operations}
+    enum: voscus.guarded_shell.models.ShellOperation
+    dispatch: voscus.routes.guarded_operations.SHELL_DISPATCH
+    non_mutating: []
+    # One governed mutation. Voscus does not mediate the syscalls of an
+    # authorized shell process — see the contract's scope bounds.
+    operations: [run]
+  git:
+    surface: {method: POST, rule: /git/operations}
+    enum: voscus.guarded_git.models.GitOperation
+    dispatch: voscus.routes.guarded_operations.GIT_DISPATCH
+    non_mutating: []
+    operations: [stage, commit, push]
+  github:
+    surface: {method: POST, rule: /github/operations}
+    enum: voscus.github_gateway.models.GitHubOperation
+    dispatch: voscus.routes.github_gateway._BUILDERS
+    non_mutating: []
+    operations:
+      - create_pull_request
+      - update_pull_request
+      - merge_pull_request
+      - delete_branch
+      - update_repository_content
+      - trigger_workflow
+      - create_release
+
+# ---------------------------------------------------------------------------
+# Router locations that serve no Flask route
+# ---------------------------------------------------------------------------
+# `/router-health` is answered by nginx itself (`return 200`). It exists so the
+# agent can distinguish "the router is up, the backend is not" from a total
+# outage — PR3 depends on it. It has no backend and therefore no catalog route,
+# so the both-directions location comparison must know about it explicitly.
+router_only_locations:
+  - "= /router-health"
+
+# The terminal default-deny location. Anything not allowlisted above it is 404.
+router_default_deny_location: "location / { return 404; }"
+
+# ---------------------------------------------------------------------------
+# Route classification — every (method, rule) pair, 33 in the `all` role
+# ---------------------------------------------------------------------------
+# classification:
+#   agent_external_mutation — a typed surface through which the agent mutates
+#                             the workspace, the Git repository, or GitHub.
+#   agent_control_plane     — governance API the agent itself calls (evaluate,
+#                             decide, lease, transition, lifecycle, health).
+#   operator_only           — requires an operator credential. Reachable through
+#                             the router, but the credential is the boundary.
+#   trusted_admin           — control-plane administration. Never agent-exposed.
+#   webhook_ingress         — authenticated by HMAC signature, not by API key.
+#
+# roles: which VOSCUS_SERVICE_ROLE values register the route.
+# router_exposed / router_location: see containment/nginx.conf.
+routes:
+  # --- health ---------------------------------------------------------------
+  - {method: GET, rule: "/", classification: agent_control_plane,
+     roles: [provider_gateway, workspace_executor, git_transport_executor],
+     router_exposed: false,
+     note: "A service index. Nothing needs it through the router."}
+  - {method: GET, rule: /health, classification: agent_control_plane,
+     roles: [provider_gateway, workspace_executor, git_transport_executor],
+     router_exposed: true, router_location: "= /health",
+     note: "PR3's outage proof and the containment probe both call this."}
+  - {method: GET, rule: /health/live, classification: agent_control_plane,
+     roles: [provider_gateway, workspace_executor, git_transport_executor],
+     router_exposed: false,
+     note: "Container liveness, for the orchestrator. `= /router-health` is the
+            agent-visible liveness signal."}
+
+  # --- typed mutation surfaces ---------------------------------------------
+  - {method: POST, rule: /filesystem/operations,
+     classification: agent_external_mutation, roles: [workspace_executor],
+     router_exposed: true, router_location: "= /filesystem/operations"}
+  - {method: POST, rule: /shell/operations,
+     classification: agent_external_mutation, roles: [workspace_executor],
+     router_exposed: true, router_location: "= /shell/operations"}
+  - {method: POST, rule: /git/operations,
+     classification: agent_external_mutation, roles: [git_transport_executor],
+     router_exposed: true, router_location: "= /git/operations"}
+  - {method: POST, rule: /github/operations,
+     classification: agent_external_mutation, roles: [provider_gateway],
+     router_exposed: true, router_location: "= /github/operations"}
+
+  # --- agent control plane --------------------------------------------------
+  - {method: POST, rule: /evaluate, classification: agent_control_plane,
+     roles: [workspace_executor], router_exposed: true,
+     router_location: "= /evaluate"}
+  - {method: POST, rule: /decisions, classification: agent_control_plane,
+     roles: [workspace_executor], router_exposed: true,
+     router_location: "= /decisions"}
+  - {method: POST, rule: "/actions/<action_id>/executions",
+     classification: agent_control_plane, roles: [workspace_executor],
+     router_exposed: true, router_location: "^~ /actions/"}
+  - {method: GET, rule: "/executions/<execution_id>",
+     classification: agent_control_plane, roles: [workspace_executor],
+     router_exposed: true, router_location: "^~ /executions/"}
+  - {method: PATCH, rule: "/executions/<execution_id>",
+     classification: agent_control_plane, roles: [workspace_executor],
+     router_exposed: true, router_location: "^~ /executions/"}
+  - {method: POST, rule: "/executions/<execution_id>/lease",
+     classification: agent_control_plane, roles: [workspace_executor],
+     router_exposed: true, router_location: "^~ /executions/"}
+  - {method: POST, rule: "/executions/<execution_id>/lease/heartbeat",
+     classification: agent_control_plane, roles: [workspace_executor],
+     router_exposed: true, router_location: "^~ /executions/"}
+  - {method: POST, rule: "/executions/<execution_id>/retry",
+     classification: agent_control_plane, roles: [workspace_executor],
+     router_exposed: true, router_location: "^~ /executions/"}
+  - {method: POST, rule: /sessions, classification: agent_control_plane,
+     roles: [workspace_executor], router_exposed: true,
+     router_location: "= /sessions"}
+  - {method: GET, rule: "/sessions/<session_id>",
+     classification: agent_control_plane, roles: [workspace_executor],
+     router_exposed: true, router_location: "^~ /sessions/"}
+  - {method: PATCH, rule: "/sessions/<session_id>",
+     classification: agent_control_plane, roles: [workspace_executor],
+     router_exposed: true, router_location: "^~ /sessions/"}
+  - {method: POST, rule: "/sessions/<session_id>/runs",
+     classification: agent_control_plane, roles: [workspace_executor],
+     router_exposed: true, router_location: "^~ /sessions/"}
+  - {method: GET, rule: "/runs/<run_id>", classification: agent_control_plane,
+     roles: [workspace_executor], router_exposed: true,
+     router_location: "^~ /runs/"}
+  - {method: PATCH, rule: "/runs/<run_id>", classification: agent_control_plane,
+     roles: [workspace_executor], router_exposed: true,
+     router_location: "^~ /runs/"}
+
+  # --- operator-credentialed ------------------------------------------------
+  # These share the router with the agent by design: the agent can reach any
+  # port nginx listens on, so port separation would buy nothing. The boundary is
+  # the operator credential, and a test asserts the agent's key is rejected on
+  # every one of them.
+  - {method: GET, rule: /approvals, classification: operator_only,
+     roles: [provider_gateway], router_exposed: true,
+     router_location: "= /approvals"}
+  - {method: GET, rule: "/approvals/<approval_id>", classification: operator_only,
+     roles: [provider_gateway], router_exposed: true,
+     router_location: "^~ /approvals/"}
+  - {method: POST, rule: "/approvals/<approval_id>/approve",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /approvals/"}
+  - {method: POST, rule: "/approvals/<approval_id>/reject",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /approvals/"}
+  - {method: POST, rule: "/approvals/<approval_id>/cancel",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /approvals/"}
+  - {method: GET, rule: /recovery/operations, classification: operator_only,
+     roles: [provider_gateway], router_exposed: true,
+     router_location: "^~ /recovery/"}
+  - {method: GET, rule: "/recovery/operations/<reference>",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /recovery/"}
+  - {method: GET, rule: "/recovery/operations/<reference>/evidence",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /recovery/"}
+  - {method: POST, rule: "/recovery/operations/<reference>/reconcile",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /recovery/"}
+  - {method: POST, rule: "/recovery/operations/<reference>/resolve",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /recovery/"}
+
+  # --- never agent-exposed --------------------------------------------------
+  - {method: POST, rule: /admin/reload-policy, classification: trusted_admin,
+     roles: [workspace_executor], router_exposed: false,
+     note: "Was agent-reachable through the old catch-all. Operators now reload
+            with `docker compose exec` — see docs/deployment.md."}
+  - {method: POST, rule: /webhooks/github, classification: webhook_ingress,
+     roles: [provider_gateway], router_exposed: false,
+     note: "The router publishes to 127.0.0.1 only, so GitHub cannot deliver
+            here regardless. Exposing it would widen the agent-reachable
+            surface to buy nothing."}

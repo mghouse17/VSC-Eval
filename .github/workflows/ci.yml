@@ -95,6 +95,7 @@ jobs:
         run: mkdir -p docker-evidence
 
       - name: Execute containment boundary proof
+        id: containment_proof
         run: >-
           pytest tests/test_containment_boundary.py
           -m docker
@@ -121,13 +122,40 @@ jobs:
             cp -r .docker-evidence/control-plane-outage docker-evidence/outage-artifacts
           fi
 
+      # The containment proof writes its OWN effective topology, validated
+      # before redaction against the very stack it started. Regenerating one here
+      # from placeholder secrets would attest to a configuration nothing ran.
+      - name: Collect containment evidence
+        if: ${{ always() && steps.containment_proof.outcome == 'success' }}
+        run: cp -r .docker-evidence/containment/. docker-evidence/
+
+      # Built by the evidence helper, never by shell string assembly: two JSON
+      # documents concatenated into one file is not a JSON document.
+      - name: Record toolchain and run binding
+        if: ${{ always() && steps.containment_proof.outcome == 'success' }}
+        run: |
+          python scripts/containment_evidence.py capture-toolchain             --output docker-evidence/toolchain.json
+          python scripts/containment_evidence.py record-binding             --commit "${{ github.sha }}"             --run-id "${{ github.run_id }}"             --run-attempt "${{ github.run_attempt }}"             --output docker-evidence/binding.json
+
+      # Fail closed. Keyed to the containment step's OWN outcome and wrapped in
+      # always(), so a later outage failure cannot silently skip it -- a bare
+      # `steps.x.outcome == 'success'` still inherits Actions' implicit
+      # success() and would be skipped after any earlier failure.
+      - name: Verify the containment evidence set is complete
+        if: ${{ always() && steps.containment_proof.outcome == 'success' }}
+        run: >-
+          python scripts/containment_evidence.py verify
+          --directory docker-evidence
+
       - name: Preserve Docker boundary evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: docker-boundary-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: docker-evidence/
-          if-no-files-found: warn
+          # Required evidence. A missing upload must fail the job, not warn:
+          # the release job below cannot bind proofs it never receives.
+          if-no-files-found: error
           retention-days: 30
 
   # This named check is the Phase 1 release record. Repository branch protection
@@ -196,12 +224,39 @@ jobs:
           --basetemp=.pytest-tmp-release-github-crash
           --junitxml=release-evidence/github-crash-matrix.xml
 
+      # The SAME run and the SAME attempt. Binding to an artifact from any other
+      # run would let a green manifest cite a proof that never ran against this
+      # commit -- which is precisely the gap the manifest exists to close.
+      - name: Download the same-run Docker boundary evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-boundary-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: docker-evidence
+
+      # Re-verified here, not trusted. The Docker job produced these; this job
+      # is what binds them, and a file that merely sits beside the manifest is
+      # bound to nothing.
+      - name: Verify the downloaded evidence set before binding it
+        run: >-
+          python scripts/containment_evidence.py verify
+          --directory docker-evidence
+
       - name: Validate and bind release evidence manifest
         run: >-
           python scripts/release_evidence_manifest.py
           --junit release-evidence/0[1-6]-*.xml
           --adversarial-junit release-evidence/adversarial-matrix.xml
           --github-crash-junit release-evidence/github-crash-matrix.xml
+          --containment-junit docker-evidence/containment-boundary.xml
+          --outage-junit docker-evidence/control-plane-outage.xml
+          --effective-topology docker-evidence/effective-topology.json
+          --topology-validation docker-evidence/topology-validation.json
+          --runtime-attestation docker-evidence/runtime-attestation.json
+          --containment-probe docker-evidence/probe-initial.json
+          --containment-probe docker-evidence/probe-approved.json
+          --image-identity docker-evidence/image-identity.json
+          --toolchain docker-evidence/toolchain.json
+          --evidence-binding docker-evidence/binding.json
           --output release-evidence/manifest.json
           --commit "${{ github.sha }}"
           --repository "${{ github.repository }}"

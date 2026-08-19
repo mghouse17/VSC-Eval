@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+from enum import Enum
 from typing import Any
 
 from flask import Blueprint, current_app, jsonify, request
@@ -18,9 +19,16 @@ from voscus.db.lifecycle_service import (
 )
 from voscus.db.operation_ledger import ReservedScopeError, normalize_project_scope
 from voscus.guarded_files.errors import GuardedFilesystemError
+from voscus.guarded_files.models import FilesystemOperation
 from voscus.guarded_git.errors import GuardedGitError
+from voscus.guarded_git.models import GitOperation
 from voscus.guarded_shell.errors import GuardedShellError
-from voscus.guarded_shell.models import NetworkDeclaration, StdinMode, StdinPolicy
+from voscus.guarded_shell.models import (
+    NetworkDeclaration,
+    ShellOperation,
+    StdinMode,
+    StdinPolicy,
+)
 from voscus.routes.support import (
     check_agent_api_key,
     inject_request_id,
@@ -170,50 +178,99 @@ def _error(exc: Exception, request_id: str):
     return request_id_error(400, "invalid_request", "Request fields failed validation", request_id)
 
 
+_LINKAGE_FIELDS: frozenset[str] = frozenset({"session_id", "run_id"})
+
+
+def _coerce_operation(data: dict[str, Any], enum: type[Enum]) -> Any:
+    """Resolve the request's ``operation`` to its canonical enum member.
+
+    The enum constructor is the boundary's only vocabulary. Dispatch is then a
+    registry keyed by that member, so ``tests/test_action_surface_contract.py``
+    can assert the registry's keys equal the enum exactly — a family gaining a
+    member without a handler fails a test rather than surfacing as a runtime
+    KeyError in production.
+    """
+    raw = _string(data, "operation")
+    try:
+        return enum(raw)
+    except ValueError as exc:
+        raise _BadRequest("operation is not supported") from exc
+
+
+def _fs_read(facade, data, path, common):
+    _only(data, {"operation", "path", "approval_id"} | _LINKAGE_FIELDS)
+    return facade.read(path, **common)
+
+
+def _fs_write(facade, data, path, common):
+    _only(data, {
+        "operation", "path", "content_base64", "overwrite",
+        "create_parents", "approval_id",
+    } | _LINKAGE_FIELDS)
+    encoded = _string(data, "content_base64")
+    try:
+        content = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise _BadRequest("content_base64 must be valid base64") from exc
+    return facade.write(path, content, overwrite=_boolean(data, "overwrite"),
+                        create_parents=_boolean(data, "create_parents"), **common)
+
+
+def _fs_delete(facade, data, path, common):
+    _only(data, {"operation", "path", "recursive", "approval_id"} | _LINKAGE_FIELDS)
+    return facade.delete(path, recursive=_boolean(data, "recursive"), **common)
+
+
+def _fs_mkdir(facade, data, path, common):
+    _only(data, {"operation", "path", "create_parents", "approval_id"} | _LINKAGE_FIELDS)
+    return facade.mkdir(path, create_parents=_boolean(data, "create_parents"), **common)
+
+
+def _fs_rename(facade, data, path, common):
+    _only(data, {
+        "operation", "path", "destination", "overwrite", "create_parents", "approval_id",
+    } | _LINKAGE_FIELDS)
+    return facade.rename(
+        path, _string(data, "destination"), overwrite=_boolean(data, "overwrite"),
+        create_parents=_boolean(data, "create_parents"), **common,
+    )
+
+
+def _fs_move(facade, data, path, common):
+    _only(data, {
+        "operation", "path", "destination", "overwrite", "create_parents",
+        "recursive", "approval_id",
+    } | _LINKAGE_FIELDS)
+    return facade.move(
+        path, _string(data, "destination"), overwrite=_boolean(data, "overwrite"),
+        create_parents=_boolean(data, "create_parents"),
+        recursive=_boolean(data, "recursive"), **common,
+    )
+
+
+# Keyed by the canonical enum, never by a string literal. The contract test
+# asserts these keys equal set(FilesystemOperation).
+FILESYSTEM_DISPATCH: dict[FilesystemOperation, Any] = {
+    FilesystemOperation.READ: _fs_read,
+    FilesystemOperation.WRITE: _fs_write,
+    FilesystemOperation.DELETE: _fs_delete,
+    FilesystemOperation.MKDIR: _fs_mkdir,
+    FilesystemOperation.RENAME: _fs_rename,
+    FilesystemOperation.MOVE: _fs_move,
+}
+
+
 def _filesystem_call(
     facade: Any, data: dict[str, Any], actor: ActorIdentity, key: str,
     runtime_context: RuntimeContext,
 ):
-    operation = _string(data, "operation")
+    operation = _coerce_operation(data, FilesystemOperation)
     common = {
         "actor": actor, "operation_key": key, "approval_id": _approval(data),
         "runtime_context": runtime_context,
     }
-    linkage = {"session_id", "run_id"}
     path = _string(data, "path")
-    if operation == "read":
-        _only(data, {"operation", "path", "approval_id"} | linkage)
-        return facade.read(path, **common)
-    if operation == "write":
-        _only(data, {
-            "operation", "path", "content_base64", "overwrite",
-            "create_parents", "approval_id",
-        } | linkage)
-        encoded = _string(data, "content_base64")
-        try:
-            content = base64.b64decode(encoded, validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise _BadRequest("content_base64 must be valid base64") from exc
-        return facade.write(path, content, overwrite=_boolean(data, "overwrite"),
-                            create_parents=_boolean(data, "create_parents"), **common)
-    if operation == "delete":
-        _only(data, {"operation", "path", "recursive", "approval_id"} | linkage)
-        return facade.delete(path, recursive=_boolean(data, "recursive"), **common)
-    if operation == "mkdir":
-        _only(data, {"operation", "path", "create_parents", "approval_id"} | linkage)
-        return facade.mkdir(path, create_parents=_boolean(data, "create_parents"), **common)
-    if operation in {"rename", "move"}:
-        allowed = {"operation", "path", "destination", "overwrite", "create_parents", "approval_id"}
-        allowed |= linkage
-        if operation == "move":
-            allowed.add("recursive")
-        _only(data, allowed)
-        kwargs = {"overwrite": _boolean(data, "overwrite"),
-                  "create_parents": _boolean(data, "create_parents"), **common}
-        if operation == "move":
-            kwargs["recursive"] = _boolean(data, "recursive")
-        return getattr(facade, operation)(path, _string(data, "destination"), **kwargs)
-    raise _BadRequest("operation is not supported")
+    return FILESYSTEM_DISPATCH[operation](facade, data, path, common)
 
 
 @guarded_filesystem_blueprint.post("/filesystem/operations")
@@ -233,7 +290,7 @@ def execute_filesystem_operation():
         assert runtime_context is not None
         result = _filesystem_call(facade, data, actor, key, runtime_context)
         body = result.to_dict()
-        if data["operation"] == "read":
+        if data["operation"] == FilesystemOperation.READ.value:
             content = result.content
             raw = (
                 content.encode(result.encoding or "utf-8")
@@ -272,8 +329,42 @@ def _stdin(data: dict[str, Any]) -> StdinPolicy:
                        secret=_boolean(raw, "secret"))
 
 
+def _shell_run(  # pylint: disable=too-many-locals
+    facade: Any, data: dict[str, Any], actor: ActorIdentity, key: str,
+    runtime_context: RuntimeContext,
+):
+    environment = data.get("environment")
+    if environment is not None and (not isinstance(environment, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in environment.items())):
+        raise _BadRequest("environment must be a string-to-string object")
+    network = data.get("declared_network", {})
+    network_fields = {"required", "hosts", "ports", "protocols"}
+    if not isinstance(network, dict) or set(network) - network_fields:
+        raise _BadRequest("declared_network must be a supported object")
+    ports = network.get("ports", [])
+    valid_ports = isinstance(ports, list) and all(
+        isinstance(port, int) and not isinstance(port, bool) for port in ports
+    )
+    if not valid_ports:
+        raise _BadRequest("declared_network.ports must be a list of integers")
+    return facade.run(
+        _string(data, "executable"), _strings(data, "arguments"), actor=actor,
+        operation_key=key, working_directory=data.get("working_directory", "."),
+        environment=environment, timeout_seconds=data.get("timeout_seconds"),
+        declared_paths=_strings(data, "declared_paths"),
+        declared_network=NetworkDeclaration(
+            required=_boolean(network, "required"), hosts=_strings(network, "hosts"),
+            ports=tuple(ports), protocols=_strings(network, "protocols")),
+        stdin_policy=_stdin(data), approval_id=_approval(data),
+        runtime_context=runtime_context,
+    )
+
+
+SHELL_DISPATCH: dict[ShellOperation, Any] = {ShellOperation.RUN: _shell_run}
+
+
 @guarded_shell_blueprint.post("/shell/operations")
-def execute_shell_operation():  # pylint: disable=too-many-locals
+def execute_shell_operation():
     request_id, facade, actor, key, error = _context(
         "VOSCUS_GUARDED_SHELL", "shell_executor_unavailable"
     )
@@ -291,36 +382,44 @@ def execute_shell_operation():  # pylint: disable=too-many-locals
         if error is not None:
             return error
         assert runtime_context is not None
-        if _string(data, "operation") != "run":
-            raise _BadRequest("operation is not supported")
-        environment = data.get("environment")
-        if environment is not None and (not isinstance(environment, dict) or not all(
-                isinstance(k, str) and isinstance(v, str) for k, v in environment.items())):
-            raise _BadRequest("environment must be a string-to-string object")
-        network = data.get("declared_network", {})
-        network_fields = {"required", "hosts", "ports", "protocols"}
-        if not isinstance(network, dict) or set(network) - network_fields:
-            raise _BadRequest("declared_network must be a supported object")
-        ports = network.get("ports", [])
-        valid_ports = isinstance(ports, list) and all(
-            isinstance(port, int) and not isinstance(port, bool) for port in ports
-        )
-        if not valid_ports:
-            raise _BadRequest("declared_network.ports must be a list of integers")
-        result = facade.run(
-            _string(data, "executable"), _strings(data, "arguments"), actor=actor,
-            operation_key=key, working_directory=data.get("working_directory", "."),
-            environment=environment, timeout_seconds=data.get("timeout_seconds"),
-            declared_paths=_strings(data, "declared_paths"),
-            declared_network=NetworkDeclaration(
-                required=_boolean(network, "required"), hosts=_strings(network, "hosts"),
-                ports=tuple(ports), protocols=_strings(network, "protocols")),
-            stdin_policy=_stdin(data), approval_id=_approval(data),
-            runtime_context=runtime_context,
-        )
+        operation = _coerce_operation(data, ShellOperation)
+        result = SHELL_DISPATCH[operation](facade, data, actor, key, runtime_context)
     except (GuardedShellError, ApprovalAuthorizationError, _BadRequest, ValueError) as exc:
         return _error(exc, request_id)
     return jsonify({**result.to_dict(), "request_id": request_id}), 200
+
+
+def _git_commit(facade, data, common):
+    _only(data, {"operation", "message", "amend", "approval_id"} | _LINKAGE_FIELDS)
+    return facade.commit(_string(data, "message"), amend=_boolean(data, "amend"), **common)
+
+
+def _git_stage(facade, data, common):
+    _only(data, {"operation", "paths", "approval_id"} | _LINKAGE_FIELDS)
+    return facade.stage(_strings(data, "paths"), **common)
+
+
+def _git_push(facade, data, common):
+    _only(data, {
+        "operation", "remote", "source_ref", "destination_ref", "force",
+        "force_with_lease", "caller_expected_remote_oid", "set_upstream", "approval_id",
+    } | _LINKAGE_FIELDS)
+    return facade.push(
+        _string(data, "remote"), _string(data, "source_ref"),
+        _string(data, "destination_ref"), force=_boolean(data, "force"),
+        force_with_lease=_boolean(data, "force_with_lease"),
+        caller_expected_remote_oid=_string(
+            data, "caller_expected_remote_oid", required=False
+        ),
+        set_upstream=_boolean(data, "set_upstream"), **common,
+    )
+
+
+GIT_DISPATCH: dict[GitOperation, Any] = {
+    GitOperation.COMMIT: _git_commit,
+    GitOperation.STAGE: _git_stage,
+    GitOperation.PUSH: _git_push,
+}
 
 
 @guarded_git_blueprint.post("/git/operations")
@@ -334,7 +433,7 @@ def execute_git_operation():
     if error is not None:
         return error
     try:
-        operation = _string(data, "operation")
+        operation = _coerce_operation(data, GitOperation)
         runtime_context, error = _runtime_context(data, actor, request_id)
         if error is not None:
             return error
@@ -343,32 +442,7 @@ def execute_git_operation():
             "actor": actor, "operation_key": key, "approval_id": _approval(data),
             "runtime_context": runtime_context,
         }
-        linkage = {"session_id", "run_id"}
-        if operation == "commit":
-            _only(data, {"operation", "message", "amend", "approval_id"} | linkage)
-            result = facade.commit(
-                _string(data, "message"), amend=_boolean(data, "amend"), **common
-            )
-        elif operation == "stage":
-            _only(data, {"operation", "paths", "approval_id"} | linkage)
-            result = facade.stage(_strings(data, "paths"), **common)
-        elif operation == "push":
-            _only(data, {
-                "operation", "remote", "source_ref", "destination_ref", "force",
-                "force_with_lease", "caller_expected_remote_oid", "set_upstream",
-                "approval_id",
-            } | linkage)
-            result = facade.push(
-                _string(data, "remote"), _string(data, "source_ref"),
-                _string(data, "destination_ref"), force=_boolean(data, "force"),
-                force_with_lease=_boolean(data, "force_with_lease"),
-                caller_expected_remote_oid=_string(
-                    data, "caller_expected_remote_oid", required=False
-                ),
-                set_upstream=_boolean(data, "set_upstream"), **common,
-            )
-        else:
-            raise _BadRequest("operation is not supported")
+        result = GIT_DISPATCH[operation](facade, data, common)
     except (GuardedGitError, ApprovalAuthorizationError, _BadRequest, ValueError) as exc:
         return _error(exc, request_id)
     return jsonify({**result.to_dict(), "request_id": request_id}), 200

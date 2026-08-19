@@ -1,7 +1,7 @@
 """Application factory for Voscus Core."""
 
 import atexit
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 from flask import Flask, g
@@ -74,12 +74,127 @@ def _service_role(app: Flask) -> str:
     return role
 
 
+# --- Phase 1 enforcement ------------------------------------------------------
+# The supported deployment, stated as data. See docs/phase1-enforcement-contract.md
+# and docker-compose.containment.yml, from which these tables are derived.
+#
+# Validation is PER ROLE, against required and forbidden sets. A global "every
+# secret present must be file-backed" rule would happily accept a correctly
+# file-backed GitHub token held by the workspace executor -- which is precisely
+# the credential separation this deployment exists to create.
+_PHASE1_REQUIRED_SECRETS: dict[str, frozenset[str]] = {
+    "workspace_executor": frozenset({
+        "VOSCUS_AGENT_KEYS", "VOSCUS_OPERATOR_KEYS", "VOSCUS_SHELL_HMAC_KEY",
+    }),
+    "provider_gateway": frozenset({
+        "VOSCUS_AGENT_KEYS", "VOSCUS_OPERATOR_KEYS", "VOSCUS_GITHUB_TOKEN",
+    }),
+    "git_transport_executor": frozenset({"VOSCUS_AGENT_KEYS"}),
+}
+
+_PHASE1_FORBIDDEN_SECRETS: dict[str, frozenset[str]] = {
+    "workspace_executor": frozenset({"VOSCUS_GITHUB_TOKEN", "VOSCUS_ADMIN_KEY"}),
+    "provider_gateway": frozenset({"VOSCUS_SHELL_HMAC_KEY", "VOSCUS_ADMIN_KEY"}),
+    "git_transport_executor": frozenset({
+        "VOSCUS_GITHUB_TOKEN", "VOSCUS_SHELL_HMAC_KEY", "VOSCUS_OPERATOR_KEYS",
+        "VOSCUS_ADMIN_KEY",
+    }),
+}
+
+# The Git HTTPS token is checked differently because it is handled differently:
+# config.py never loads its VALUE, only the path to its Docker secret, so the
+# token never enters this process at all. There is consequently no provenance
+# entry to inspect, and inventing one would mean describing a record that does
+# not exist. What can be required is that the path is configured and absolute,
+# which is what makes the credential file-backed by construction.
+_PHASE1_REQUIRED_SECRET_FILES: dict[str, frozenset[str]] = {
+    "workspace_executor": frozenset(),
+    "provider_gateway": frozenset(),
+    "git_transport_executor": frozenset({"VOSCUS_GIT_HTTPS_TOKEN_FILE"}),
+}
+
+
+def _configured_secret(app: Flask, setting: str) -> bool:
+    """Whether a secret setting holds anything at all.
+
+    Credential settings are heterogeneous: VOSCUS_AGENT_KEYS and
+    VOSCUS_OPERATOR_KEYS are parsed dicts while the rest are strings. Both empty
+    forms are falsy, so one predicate covers them.
+    """
+    return bool(app.config.get(setting))
+
+
+def _enforce_phase1(app: Flask, role: str) -> None:
+    """Refuse to start anything that is not the supported Phase 1 deployment.
+
+    Opt-in through ``VOSCUS_PHASE1_ENFORCEMENT``. Ordinary development leaves it
+    off and is nonconforming by definition, rather than production-safe by
+    default.
+
+    ``_service_role`` has already rejected invalid roles, reusable admin keys on
+    split roles, and non-SHA-256 verifiers; those refusals are not repeated here.
+    What this adds is the part a monolith cannot satisfy: one role per process,
+    every credential file-backed, and each role holding its own secrets and no
+    one else's.
+    """
+    if role == "all":
+        raise RuntimeError(
+            "VOSCUS_PHASE1_ENFORCEMENT requires a split VOSCUS_SERVICE_ROLE; "
+            "role=all is the development monolith"
+        )
+
+    provenance = app.config.get("VOSCUS_SECRET_PROVENANCE") or {}
+
+    # A secret read from the process environment is visible in `docker inspect`,
+    # in the deployer's shell history, and to anything that can read /proc. The
+    # supported deployment supplies every one of them through a secret file.
+    env_backed = sorted(
+        setting for setting, origin in provenance.items() if origin != "file"
+    )
+    if env_backed:
+        raise RuntimeError(
+            "VOSCUS_PHASE1_ENFORCEMENT requires file-backed secrets; these were "
+            f"supplied through the environment: {', '.join(env_backed)}"
+        )
+
+    for setting in sorted(_PHASE1_REQUIRED_SECRETS[role]):
+        if not _configured_secret(app, setting):
+            raise RuntimeError(f"{role} requires {setting} under Phase 1 enforcement")
+        # Absent provenance is a FAILURE, not an absence. A value that reached
+        # the configuration without passing through the loader has an origin
+        # nothing here can vouch for, and "unknown" must not read as "fine".
+        if provenance.get(setting) != "file":
+            raise RuntimeError(
+                f"{role} requires file-backed provenance for {setting} under "
+                "Phase 1 enforcement"
+            )
+
+    for setting in sorted(_PHASE1_FORBIDDEN_SECRETS[role]):
+        if _configured_secret(app, setting):
+            raise RuntimeError(
+                f"{role} must not hold {setting} under Phase 1 enforcement"
+            )
+
+    for setting in sorted(_PHASE1_REQUIRED_SECRET_FILES[role]):
+        configured = app.config.get(setting)
+        if not configured:
+            raise RuntimeError(f"{role} requires {setting} under Phase 1 enforcement")
+        # PurePosixPath, not Path: the supported deployment is a Linux
+        # container, and `Path.is_absolute()` is evaluated against the HOST
+        # flavour -- so on Windows a perfectly good /run/secrets/... path would
+        # read as relative and this check would refuse a conforming deployment.
+        if not PurePosixPath(str(configured)).is_absolute():
+            raise RuntimeError(f"{setting} must be an absolute path")
+
+
 def create_app(  # pylint: disable=too-many-statements,too-many-branches
     config_object: type[Config] = Config,
 ) -> Flask:
     app = Flask(__name__)
     app.config.from_object(config_object)
     service_role = _service_role(app)
+    if app.config.get("VOSCUS_PHASE1_ENFORCEMENT"):
+        _enforce_phase1(app, service_role)
 
     workers = app.config.get("VOSCUS_WORKERS", 1)
     if workers < 1:

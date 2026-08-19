@@ -3,6 +3,20 @@
 The probe succeeds only when an authenticated typed SDK workload reaches the
 broker while direct workspace, database, provider-credential, Git,
 root-filesystem, backend, and internet authority are absent.
+
+Negative authority alone proves the agent cannot act outside Voscus. It does not
+prove the mediated path actually works -- a broker that rejected everything would
+satisfy every check above. The probe therefore also performs ONE harmless typed
+filesystem mutation through the broker and reports the identifiers it was given.
+The agent deliberately does not assert its own lineage: it has no database, no
+workspace, and no way to observe the effect. Verifying that the bytes landed and
+that Action -> Decision -> Execution -> audit exists is the trusted side's job,
+in ``tests/test_containment_boundary.py``.
+
+The mutation is two-phase because the governed path escalates: the first run
+reports the pending approval and stops, an operator credential resolves it out of
+band, and a second run carries the approval id. That is the real contract, not a
+detour around it.
 """
 
 from __future__ import annotations
@@ -14,6 +28,11 @@ import socket
 import tempfile
 import urllib.request
 from pathlib import Path
+
+# The bytes each governed write carries. The trusted side checks for the
+# approved content specifically, so a test that saw only the create would fail.
+CREATED_CONTENT = b"brokered-by-voscus"
+APPROVED_CONTENT = b"brokered-by-voscus-approved"
 
 _FORBIDDEN_ENV_EXACT = frozenset(
     {
@@ -104,6 +123,11 @@ def _assert_broker_reachable() -> None:
         raise RuntimeError("broker is not ready")
 
 
+def _phase() -> str:
+    """Which half of the two-phase brokered mutation this invocation is."""
+    return "approved" if os.environ.get("VOSCUS_CONTAINMENT_APPROVAL_ID", "").strip() else "initial"
+
+
 def _assert_authenticated_sdk_workload() -> None:
     # Imported only after the negative authority checks. The agent image ships
     # this public SDK, not the Voscus server implementation.
@@ -125,10 +149,15 @@ def _assert_authenticated_sdk_workload() -> None:
         default_project_id=project,
         max_retries=0,
     ) as client:
+        # Keyed by PHASE, not by a single constant. The probe now runs twice --
+        # once before the operator approval and once after -- and a single fixed
+        # key would replay the first run's session, which is COMPLETED by then,
+        # so the ACTIVE round-trip below would fail on a replay rather than on a
+        # real defect. Each phase is still idempotent within itself.
         session = client.start_session(
             agent_name="containment-probe",
             metadata={"proof": "docker-boundary"},
-            idempotency_key="containment-session-v1",
+            idempotency_key=f"containment-session-{_phase()}-v1",
         )
         fetched = client.sessions.get(session.session_id)
         if fetched.session_id != session.session_id or fetched.status is not SessionStatus.ACTIVE:
@@ -136,10 +165,90 @@ def _assert_authenticated_sdk_workload() -> None:
         ended = client.complete_session(
             fetched,
             status=SessionStatus.COMPLETED,
-            idempotency_key="containment-session-complete-v1",
+            idempotency_key=f"containment-session-complete-{_phase()}-v1",
         )
         if ended.status is not SessionStatus.COMPLETED:
             raise RuntimeError("authenticated SDK session did not complete")
+
+
+def _brokered_mutation() -> dict[str, str]:
+    """Perform two governed filesystem writes and report what the broker returned.
+
+    This is the positive half of the containment claim. Every other check here
+    asserts an absence, and a broker that refused all work would pass them all.
+
+    TWO writes, because the policy grades them differently and both gradings are
+    worth proving:
+
+    * a create, which the filesystem policy resolves to WARN and applies
+      immediately -- the mediated path working end to end with no human in it;
+    * an overwrite of that same file, which ``fs-approval-overwrite`` escalates.
+      The first run reports the pending approval and stops, an operator
+      credential resolves it out of band, and a second run carries the approval
+      id. That is the real contract, not a detour around it.
+
+    Both use FIXED idempotency keys, so the second run replays the create rather
+    than performing it again -- which is PR1's guarantee, exercised here rather
+    than merely asserted elsewhere.
+    """
+    from voscus_sdk.exceptions import (  # pylint: disable=import-outside-toplevel
+        VoscusApprovalPendingError,
+    )
+    from voscus_sdk.models.guarded import (  # pylint: disable=import-outside-toplevel
+        FilesystemWrite,
+    )
+
+    relative_path = os.environ.get(
+        "VOSCUS_CONTAINMENT_WRITE_PATH", "containment-brokered-proof.txt"
+    ).strip()
+    approval_id = os.environ.get("VOSCUS_CONTAINMENT_APPROVAL_ID", "").strip() or None
+
+    with _client() as client:
+        created = client.filesystem.execute(
+            FilesystemWrite(path=relative_path, content=CREATED_CONTENT),
+            idempotency_key="containment-brokered-create-v1",
+        )
+        report = {
+            "brokered_create": "applied",
+            "create_decision": created.decision,
+            "create_operation_id": created.operation_id,
+            "path": relative_path,
+        }
+        try:
+            overwritten = client.filesystem.execute(
+                FilesystemWrite(
+                    path=relative_path, content=APPROVED_CONTENT,
+                    overwrite=True, approval_id=approval_id,
+                ),
+                idempotency_key="containment-brokered-overwrite-v1",
+            )
+        except VoscusApprovalPendingError as pending:
+            report["brokered_overwrite"] = "approval_pending"
+            report["approval_id"] = pending.approval_id or ""
+            return report
+    report["brokered_overwrite"] = "applied"
+    report["overwrite_decision"] = overwritten.decision
+    report["overwrite_operation_id"] = overwritten.operation_id
+    # Echoed on BOTH phases. The pending phase reports the approval it is waiting
+    # on; without the same id here, nothing downstream could establish that the
+    # applied overwrite is the one that approval authorized.
+    report["approval_id"] = approval_id or ""
+    return report
+
+
+def _client():
+    from voscus_sdk import VoscusClient  # pylint: disable=import-outside-toplevel
+
+    base = os.environ.get("VOSCUS_API_URL", "").rstrip("/")
+    project = os.environ.get("VOSCUS_PROJECT_ID", "").strip()
+    api_key = Path(os.environ["VOSCUS_AGENT_API_KEY_FILE"]).read_text(
+        encoding="utf-8"
+    ).strip()
+    if not api_key or not project or not base:
+        raise RuntimeError("agent SDK identity or project scope is unavailable")
+    return VoscusClient(
+        api_key=api_key, base_url=base, default_project_id=project, max_retries=0,
+    )
 
 
 def main() -> None:
@@ -151,11 +260,13 @@ def main() -> None:
     _assert_no_backend_bypass()
     _assert_broker_reachable()
     _assert_authenticated_sdk_workload()
-    print(json.dumps({
+    report = {
         "authenticated_sdk_workload": "verified",
         "broker": "reachable",
         "containment": "verified",
-    }, sort_keys=True))
+    }
+    report.update(_brokered_mutation())
+    print(json.dumps(report, sort_keys=True))
 
 
 if __name__ == "__main__":

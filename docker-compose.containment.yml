@@ -18,6 +18,11 @@ services:
       - voscus_git_metadata:/workspace/.git:ro
     environment:
       VOSCUS_SERVICE_ROLE: workspace_executor
+      # Phase 1 enforcement is ACTIVE here. This overlay is what makes the
+      # deployment conforming: create_app refuses to start unless this role
+      # holds exactly its own file-backed credentials. The base file leaves
+      # it unset and is nonconforming by construction.
+      VOSCUS_PHASE1_ENFORCEMENT: "true"
       VOSCUS_ADMIN_KEY: ""
       VOSCUS_AGENT_KEYS: ""
       # Blanked for the same reason as the keys above: this service takes its
@@ -53,6 +58,11 @@ services:
       - provider_egress
     environment:
       VOSCUS_SERVICE_ROLE: provider_gateway
+      # Phase 1 enforcement is ACTIVE here. This overlay is what makes the
+      # deployment conforming: create_app refuses to start unless this role
+      # holds exactly its own file-backed credentials. The base file leaves
+      # it unset and is nonconforming by construction.
+      VOSCUS_PHASE1_ENFORCEMENT: "true"
       VOSCUS_DB_PATH: /app/data/voscus.db
       VOSCUS_POLICY_PATH: /app/policies/default.yaml
       VOSCUS_GITHUB_POLICY_PATH: /app/policies/github.yaml
@@ -106,6 +116,11 @@ services:
       - provider_egress
     environment:
       VOSCUS_SERVICE_ROLE: git_transport_executor
+      # Phase 1 enforcement is ACTIVE here. This overlay is what makes the
+      # deployment conforming: create_app refuses to start unless this role
+      # holds exactly its own file-backed credentials. The base file leaves
+      # it unset and is nonconforming by construction.
+      VOSCUS_PHASE1_ENFORCEMENT: "true"
       VOSCUS_DB_PATH: /app/data/voscus.db
       VOSCUS_POLICY_PATH: /app/policies/default.yaml
       VOSCUS_WORKSPACE_ROOT: /workspace

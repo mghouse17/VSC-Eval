@@ -34,6 +34,7 @@ from voscus.github_gateway.models import (
     CreatePullRequest,
     CreateRelease,
     DeleteBranch,
+    GitHubOperation,
     MergePullRequest,
     TriggerWorkflow,
     UpdatePullRequest,
@@ -199,14 +200,16 @@ def _create_release(data: dict[str, Any]):
     )
 
 
-_BUILDERS: dict[str, Callable[[dict[str, Any]], Any]] = {
-    "create_pull_request": _create_pull,
-    "update_pull_request": _update_pull,
-    "merge_pull_request": _merge_pull,
-    "delete_branch": _delete_branch,
-    "update_repository_content": _update_content,
-    "trigger_workflow": _trigger_workflow,
-    "create_release": _create_release,
+# Keyed by the canonical enum, never by a string literal. The Phase 1 action
+# contract test asserts these keys equal set(GitHubOperation) exactly.
+_BUILDERS: dict[GitHubOperation, Callable[[dict[str, Any]], Any]] = {
+    GitHubOperation.CREATE_PULL_REQUEST: _create_pull,
+    GitHubOperation.UPDATE_PULL_REQUEST: _update_pull,
+    GitHubOperation.MERGE_PULL_REQUEST: _merge_pull,
+    GitHubOperation.DELETE_BRANCH: _delete_branch,
+    GitHubOperation.UPDATE_REPOSITORY_CONTENT: _update_content,
+    GitHubOperation.TRIGGER_WORKFLOW: _trigger_workflow,
+    GitHubOperation.CREATE_RELEASE: _create_release,
 }
 
 
@@ -301,9 +304,12 @@ def execute_github_operation():  # pylint: disable=too-many-return-statements,to
         return inject_request_id(loaded.error, request_id)
     data = loaded.data
     assert data is not None
-    operation = data.get("operation")
-    builder = _BUILDERS.get(operation) if isinstance(operation, str) else None
-    if builder is None:
+    # The enum constructor is the boundary's only vocabulary: an operation this
+    # gateway does not define never reaches a builder. A KeyError would mean a
+    # defined member with no builder, which the contract test makes impossible.
+    try:
+        builder = _BUILDERS[GitHubOperation(data.get("operation"))]
+    except ValueError:
         return request_id_error(
             400, "unsupported_operation", "GitHub operation is not supported", request_id,
         )
