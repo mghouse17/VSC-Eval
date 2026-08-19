@@ -26,16 +26,34 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from dataclasses import dataclass
 from typing import Any, Callable
+from uuid import uuid4
 
 from flask import Blueprint, current_app, jsonify, request
 from werkzeug.exceptions import RequestEntityTooLarge
 
+from voscus.approvals.authorization import (
+    ApprovalAlreadyConsumedError,
+    ApprovalAuthorizationError,
+    ApprovalBindingMismatchError,
+    ApprovalCancelledForAuthorizationError,
+    ApprovalCapabilityUnrecoverableError,
+    ApprovalConditionsUnsupportedError,
+    ApprovalExpiredForAuthorizationError,
+    ApprovalNotAuthorizableError,
+    ApprovalPolicyMismatchError,
+    ApprovalProvenanceError,
+    ApprovalRejectedForAuthorizationError,
+    ApprovalSupersededError,
+)
 from voscus.db import domain_store
+from voscus.db.execution_authorization import authorize_execution_atomically
 from voscus.db.errors import (
     ApprovalExpiredError,
     ApprovalRequiredError,
     ExecutionDeadlineExceededError,
+    ExecutionAttemptConflictError,
     ExecutionLeaseBusyError,
     ExecutionLeaseFencedError,
     ExecutionNotAuthorizedError,
@@ -50,7 +68,9 @@ from voscus.db.errors import (
 from voscus.db.execution_service import ExecutionLease, ExecutionService
 from voscus.db.store import DatabaseError
 from voscus.domain_model.action import Action
+from voscus.domain_model.enums import AuthorizationDisposition
 from voscus.domain_model.execution import ExecutionValidationError
+from voscus.domain_model.relationships import authorization_disposition
 from voscus.routes.support import (
     check_agent_api_key,
     error_response,
@@ -86,6 +106,8 @@ _SERVICE_ERROR_MAP: tuple[tuple[type[Exception], int, str, str], ...] = (
      "Possibly dispatched work cannot be reclaimed."),
     (ExecutionStaleStateError, 409, "stale_execution_state",
      "The execution state changed before the transition was applied."),
+    (ExecutionAttemptConflictError, 409, "execution_attempt_conflict",
+     "The logical execution attempt already exists."),
     (ExecutionNotFoundError, 404, "execution_not_found", "Execution not found."),
     (IdempotencyConflictError, 409, "idempotency_conflict",
      "The idempotency key maps to a different request."),
@@ -101,6 +123,38 @@ _SERVICE_ERROR_MAP: tuple[tuple[type[Exception], int, str, str], ...] = (
      "The requested transition is not allowed from the execution's current state."),
 )
 
+# Approval-authorization failures. An approval is a SINGLE-USE execution
+# authorization: once it has authorized one Execution it can never authorize
+# another, and every other way it can fail to authorize is stated here rather
+# than collapsed into one code. Same ordering rule as above — most specific
+# first, matched by TYPE only.
+_APPROVAL_ERROR_MAP: tuple[tuple[type[Exception], int, str, str], ...] = (
+    (ApprovalAlreadyConsumedError, 409, "approval_already_consumed",
+     "This approval has already authorized an execution."),
+    (ApprovalSupersededError, 409, "approval_superseded",
+     "This approval was superseded and can no longer authorize an execution."),
+    (ApprovalPolicyMismatchError, 409, "approval_stale_policy",
+     "The policy changed since this approval was granted."),
+    (ApprovalConditionsUnsupportedError, 409, "approval_conditions_unsupported",
+     "This approval carries conditions that cannot be verified."),
+    (ApprovalProvenanceError, 403, "approval_provenance_unverified",
+     "This approval lacks authenticated reviewer provenance."),
+    (ApprovalCapabilityUnrecoverableError, 409, "approval_capability_unrecoverable",
+     "This approval was spent on an execution that has already moved on."),
+    (ApprovalBindingMismatchError, 409, "approval_binding_mismatch",
+     "This approval does not authorize this execution's decision or action."),
+    (ApprovalExpiredForAuthorizationError, 409, "approval_expired",
+     "The approval authorizing this execution has expired."),
+    (ApprovalRejectedForAuthorizationError, 409, "approval_rejected",
+     "This approval was rejected."),
+    (ApprovalCancelledForAuthorizationError, 409, "approval_cancelled",
+     "This approval was cancelled."),
+    (ApprovalNotAuthorizableError, 409, "approval_not_approved",
+     "An approved approval is required to authorize this execution."),
+    (ApprovalAuthorizationError, 409, "approval_not_authorizable",
+     "This approval cannot authorize an execution."),
+)
+
 
 @executions_blueprint.errorhandler(RequestEntityTooLarge)
 def _handle_request_entity_too_large(_: RequestEntityTooLarge):
@@ -114,6 +168,60 @@ class _BadRequest(Exception):
     def __init__(self, message: str) -> None:
         super().__init__(message)
         self.message = message
+
+
+class _PolicyUnavailable(Exception):
+    """No active policy version is available to bind an approval against."""
+
+
+def _active_policy_version() -> str:
+    """The policy version an approval must have been granted under.
+
+    Resolved LAZILY, by the two verbs that spend or reuse an approval, never
+    eagerly for the whole request. Reporting a completed, failed, cancelled or
+    timed-out execution must keep working through a policy-provider outage —
+    those transitions bind no authority, and refusing them would strand work
+    that already ran.
+
+    Fails closed for the verbs that do need it: an approval whose policy binding
+    cannot be checked must not authorize anything.
+    """
+    provider = current_app.config.get("VOSCUS_POLICY_PROVIDER")
+    if provider is None:
+        raise _PolicyUnavailable("no policy provider is configured")
+    version = provider.get().policy_version
+    if not version:
+        raise _PolicyUnavailable("the active policy has no version")
+    return version
+
+
+def _retry_binds_an_approval(conn: sqlite3.Connection, previous: Any) -> bool:
+    """Whether retrying ``previous`` reuses an Approval, and so needs a policy.
+
+    Derived from the parent Decision's disposition through the canonical
+    ``authorization_disposition`` mapping — never from the presence of an
+    ``approval_id``, which is a proxy rather than the rule.
+
+    A missing Decision returns False deliberately: ``create_retry`` is the
+    authority and already raises ``reauthorization_required`` for a Decision it
+    cannot resolve. Pre-empting that with a policy error here would report the
+    wrong cause.
+    """
+    decision = domain_store.load_decision(conn, previous.decision_id)
+    if decision is None:
+        return False
+    return authorization_disposition(decision) is AuthorizationDisposition.ESCALATE
+
+
+@dataclass(frozen=True, slots=True)
+class _TransitionCtx:
+    """Everything a transition handler may use. No handler reads the request."""
+
+    svc: ExecutionService
+    execution_id: str
+    data: dict[str, Any]
+    request_id: str
+    principal_id: str
 
 
 # ---------------------------------------------------------------------------
@@ -252,9 +360,17 @@ def _validate_create_linkage(  # pylint: disable=too-many-return-statements,too-
     return None, project_id
 
 
-def _idempotency_key() -> str | None:
-    key = request.headers.get(IDEMPOTENCY_KEY_HEADER)
-    return key.strip() if key and key.strip() else None
+def _required_idempotency_key(request_id: str):
+    key = request.headers.get(IDEMPOTENCY_KEY_HEADER, "").strip()
+    if not key:
+        return None, request_id_error(
+            400, "idempotency_key_required", "Idempotency-Key is required", request_id,
+        )
+    if len(key) > 256 or not key.isascii() or not key.isprintable():
+        return None, request_id_error(
+            400, "invalid_idempotency_key", "Idempotency-Key is invalid", request_id,
+        )
+    return key, None
 
 
 def _serialize(execution: Any, request_id: str) -> dict[str, Any]:
@@ -306,83 +422,117 @@ def _map_service_error(exc: Exception, request_id: str):
     return None
 
 
+def _map_approval_error(exc: Exception, request_id: str):
+    for exc_type, status, code, message in _APPROVAL_ERROR_MAP:
+        if isinstance(exc, exc_type):
+            return request_id_error(status, code, message, request_id)
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Per-verb transition handlers (validate request shape, then call the service)
 # ---------------------------------------------------------------------------
 
 
-def _do_authorize(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
-    _check_allowed(data, ())
-    return svc.authorize_execution(eid, request_id=rid)
+def _do_authorize(ctx: _TransitionCtx):
+    """PENDING -> AUTHORIZED, spending the approval when the Decision ESCALATEs.
+
+    Still a thin adapter: the service owns the disposition rules, the approval
+    validation ladder, the single-use consumption and the transaction. The route
+    only supplies what only it knows — the active policy version, the
+    authenticated principal, and an identifier for this authorization.
+
+    The recorded identifier is deliberately NOT a ``cap_`` capability id: this
+    API mints no bearer token, and naming one in the audit trail would claim
+    authority that was never issued.
+    """
+    _check_allowed(ctx.data, ())
+    return authorize_execution_atomically(
+        ctx.svc.connection,
+        execution_id=ctx.execution_id,
+        active_policy_version=_active_policy_version(),
+        capability_id=f"api_authorization_{uuid4()}",
+        actor=ctx.principal_id,
+        request_id=ctx.request_id,
+    ).execution
 
 
-def _do_start(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
-    _check_allowed(data, ("lease",))
-    return svc.start_execution(
-        eid, request_id=rid, lease=_lease_from_data(svc, eid, data)
+def _do_start(ctx: _TransitionCtx):
+    _check_allowed(ctx.data, ("lease",))
+    return ctx.svc.start_execution(
+        ctx.execution_id, request_id=ctx.request_id,
+        lease=_lease_from_data(ctx.svc, ctx.execution_id, ctx.data),
     )
 
 
-def _do_complete(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
-    _check_allowed(data, (
+def _do_complete(ctx: _TransitionCtx):
+    _check_allowed(ctx.data, (
         "succeeded", "result_summary", "result_reference", "observed_effects", "lease",
     ))
-    _check_succeeded(data, expected=True)
-    return svc.complete_execution(
-        eid,
-        result_summary=_opt_str(data, "result_summary"),
-        result_reference=_opt_str(data, "result_reference"),
-        observed_effects=_opt_obj(data, "observed_effects"),
-        request_id=rid,
-        lease=_lease_from_data(svc, eid, data),
+    _check_succeeded(ctx.data, expected=True)
+    return ctx.svc.complete_execution(
+        ctx.execution_id,
+        result_summary=_opt_str(ctx.data, "result_summary"),
+        result_reference=_opt_str(ctx.data, "result_reference"),
+        observed_effects=_opt_obj(ctx.data, "observed_effects"),
+        request_id=ctx.request_id,
+        lease=_lease_from_data(ctx.svc, ctx.execution_id, ctx.data),
     )
 
 
-def _do_fail(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
-    _check_allowed(data, (
+def _do_fail(ctx: _TransitionCtx):
+    _check_allowed(ctx.data, (
         "succeeded", "failure_code", "failure_summary", "observed_effects", "lease",
     ))
-    _check_succeeded(data, expected=False)
-    return svc.fail_execution(
-        eid,
-        failure_code=_req_str(data, "failure_code"),
-        failure_summary=_opt_str(data, "failure_summary"),
-        observed_effects=_opt_obj(data, "observed_effects"),
-        request_id=rid,
-        lease=_lease_from_data(svc, eid, data) if "lease" in data else None,
+    _check_succeeded(ctx.data, expected=False)
+    return ctx.svc.fail_execution(
+        ctx.execution_id,
+        failure_code=_req_str(ctx.data, "failure_code"),
+        failure_summary=_opt_str(ctx.data, "failure_summary"),
+        observed_effects=_opt_obj(ctx.data, "observed_effects"),
+        request_id=ctx.request_id,
+        lease=(
+            _lease_from_data(ctx.svc, ctx.execution_id, ctx.data)
+            if "lease" in ctx.data else None
+        ),
     )
 
 
-def _do_cancel(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
-    _check_allowed(data, ("cancellation_reason",))
-    reason = _opt_str(data, "cancellation_reason") or "cancellation_requested"
-    return svc.cancel_execution(eid, reason=reason, request_id=rid)
-
-
-def _do_confirm_cancelled(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
-    _check_allowed(data, ("cancellation_reason", "lease"))
-    reason = _opt_str(data, "cancellation_reason") or "executor_confirmed"
-    return svc.confirm_execution_cancelled(
-        eid, reason=reason, confirmed_by_executor=True, request_id=rid,
-        lease=_lease_from_data(svc, eid, data),
+def _do_cancel(ctx: _TransitionCtx):
+    _check_allowed(ctx.data, ("cancellation_reason",))
+    reason = _opt_str(ctx.data, "cancellation_reason") or "cancellation_requested"
+    return ctx.svc.cancel_execution(
+        ctx.execution_id, reason=reason, request_id=ctx.request_id
     )
 
 
-def _do_mark_timed_out(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
-    _check_allowed(data, ("lease",))
-    return svc.mark_execution_timed_out(
-        eid, request_id=rid, lease=_lease_from_data(svc, eid, data)
+def _do_confirm_cancelled(ctx: _TransitionCtx):
+    _check_allowed(ctx.data, ("cancellation_reason", "lease"))
+    reason = _opt_str(ctx.data, "cancellation_reason") or "executor_confirmed"
+    return ctx.svc.confirm_execution_cancelled(
+        ctx.execution_id, reason=reason, confirmed_by_executor=True,
+        request_id=ctx.request_id,
+        lease=_lease_from_data(ctx.svc, ctx.execution_id, ctx.data),
     )
 
 
-def _do_mark_unknown(svc: ExecutionService, eid: str, data: dict[str, Any], rid: str):
-    _check_allowed(data, ("lease",))
-    return svc.mark_execution_unknown(
-        eid, request_id=rid, lease=_lease_from_data(svc, eid, data)
+def _do_mark_timed_out(ctx: _TransitionCtx):
+    _check_allowed(ctx.data, ("lease",))
+    return ctx.svc.mark_execution_timed_out(
+        ctx.execution_id, request_id=ctx.request_id,
+        lease=_lease_from_data(ctx.svc, ctx.execution_id, ctx.data),
     )
 
 
-_Transition = Callable[[ExecutionService, str, dict[str, Any], str], Any]
+def _do_mark_unknown(ctx: _TransitionCtx):
+    _check_allowed(ctx.data, ("lease",))
+    return ctx.svc.mark_execution_unknown(
+        ctx.execution_id, request_id=ctx.request_id,
+        lease=_lease_from_data(ctx.svc, ctx.execution_id, ctx.data),
+    )
+
+
+_Transition = Callable[[_TransitionCtx], Any]
 _TRANSITIONS: dict[str, _Transition] = {
     "authorize": _do_authorize,
     "start": _do_start,
@@ -414,6 +564,11 @@ def create_execution_route(action_id: str):  # pylint: disable=too-many-return-s
     if auth.error is not None:
         return inject_request_id(auth.error, request_id)
     assert auth.principal is not None
+
+    idempotency_key, key_error = _required_idempotency_key(request_id)
+    if key_error is not None:
+        return key_error
+    assert idempotency_key is not None
 
     req = load_json_object_request(required_fields=_CREATE_REQUIRED_FIELDS)
     if req.error is not None:
@@ -457,11 +612,11 @@ def create_execution_route(action_id: str):  # pylint: disable=too-many-return-s
             executor_type=executor_type, executor_id=executor_id,
             request_id=request_id, approval_id=approval_id,
             project_id=resolved_project, metadata=metadata,
-            idempotency_key=_idempotency_key(), actor=auth.principal.id,
+            idempotency_key=idempotency_key, actor=auth.principal.id,
         )
     except ExecutionValidationError:
         return request_id_error(400, "invalid_request", "Request is not valid", request_id)
-    except IdempotencyConflictError as exc:
+    except (IdempotencyConflictError, ExecutionAttemptConflictError) as exc:
         return _map_service_error(exc, request_id)
     except (DatabaseError, sqlite3.Error):
         _log.error("voscus.executions.create_persistence_error", extra={"request_id": request_id})
@@ -522,11 +677,30 @@ def transition_execution_route(execution_id: str):
             )
 
     try:
-        updated = _TRANSITIONS[transition](svc, execution_id, data, request_id)
+        updated = _TRANSITIONS[transition](
+            _TransitionCtx(
+                svc=svc, execution_id=execution_id, data=data,
+                request_id=request_id, principal_id=auth.principal.id,
+            )
+        )
     except _BadRequest as exc:
         return request_id_error(400, "invalid_request", exc.message, request_id)
+    except _PolicyUnavailable:
+        return request_id_error(
+            503, "policy_not_loaded",
+            "No active policy is available to authorize against", request_id,
+        )
     except ExecutionValidationError:
         return request_id_error(400, "invalid_request", "Request is not valid", request_id)
+    except ApprovalAuthorizationError as exc:
+        mapped = _map_approval_error(exc, request_id)
+        if mapped is not None:
+            return mapped
+        _log.error(
+            "voscus.executions.unmapped_approval_error",
+            extra={"request_id": request_id, "exception_type": type(exc).__name__},
+        )
+        return request_id_error(500, "internal_error", "An internal error occurred", request_id)
     except (ExecutionServiceError, ExecutionTransitionError) as exc:
         mapped = _map_service_error(exc, request_id)
         if mapped is not None:
@@ -651,6 +825,11 @@ def retry_execution_route(execution_id: str):
         return inject_request_id(auth.error, request_id)
     assert auth.principal is not None
 
+    idempotency_key, key_error = _required_idempotency_key(request_id)
+    if key_error is not None:
+        return key_error
+    assert idempotency_key is not None
+
     req = load_json_object_request(required_fields=())
     if req.error is not None:
         return inject_request_id(req.error, request_id)
@@ -664,13 +843,6 @@ def retry_execution_route(execution_id: str):
         metadata = _opt_obj(data, "metadata")
     except _BadRequest as exc:
         return request_id_error(400, "invalid_request", exc.message, request_id)
-    idempotency_key = _idempotency_key()
-    if idempotency_key is None:
-        return request_id_error(
-            400, "idempotency_key_required",
-            "Idempotency-Key is required for execution retry", request_id,
-        )
-
     svc, svc_err = _service(request_id)
     if svc_err is not None:
         return svc_err
@@ -687,9 +859,23 @@ def retry_execution_route(execution_id: str):
         return owner_err
 
     try:
+        # An ESCALATE retry may only reuse an Approval that is still fully
+        # authorizable AND UNSPENT, so the policy binding has to be checked —
+        # but ONLY then. An ALLOW/WARN retry binds no Approval and
+        # create_retry ignores the version for it, so resolving the provider
+        # first would turn a policy outage into an outage for ordinary retries.
         retry = svc.create_retry(
             execution_id, request_id=request_id, idempotency_key=idempotency_key,
             metadata=metadata, actor=auth.principal.id,
+            active_policy_version=(
+                _active_policy_version()
+                if _retry_binds_an_approval(svc.connection, previous) else None
+            ),
+        )
+    except _PolicyUnavailable:
+        return request_id_error(
+            503, "policy_not_loaded",
+            "No active policy is available to authorize against", request_id,
         )
     except ExecutionValidationError:
         return request_id_error(400, "invalid_request", "Request is not valid", request_id)

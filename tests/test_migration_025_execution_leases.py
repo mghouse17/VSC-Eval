@@ -36,6 +36,7 @@ def test_migration_025_preserves_execution_and_adds_lease_columns(tmp_path):
     execution = ExecutionService(conn).create_execution(
         action_id=action_id, decision_id=decision_id,
         executor_type="test", executor_id="worker", request_id="exec-seed",
+        idempotency_key="idem-migration-025",
     )
 
     assert apply_migrations(conn, only_025) == ["025_execution_leases"]

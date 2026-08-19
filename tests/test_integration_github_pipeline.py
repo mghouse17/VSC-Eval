@@ -85,7 +85,10 @@ def _http_app():
     return app.test_client(), app.config["VOSCUS_DB_SERVICE"].connection
 
 
-_HEADERS = {"X-Voscus-API-Key": "test-key"}
+_HEADERS = {
+    "X-Voscus-API-Key": "test-key",
+    "Idempotency-Key": "idem-integration-github-pipeline",
+}
 
 
 # ---------------------------------------------------------------------------

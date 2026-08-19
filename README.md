@@ -46,9 +46,13 @@ expectation intentionally.
 docker compose up --build
 ```
 
-That command is the local/development topology. The Phase 1 containment boundary
-uses the production overlay, which isolates the agent from the workspace,
-database, provider credentials, Git binary, and direct provider egress:
+That command is the local/development topology and is **nonconforming** by
+construction: it leaves `VOSCUS_PHASE1_ENFORCEMENT` unset. The Phase 1
+containment boundary uses the production overlay, which is what *activates*
+enforcement on each split backend — `create_app` there refuses to start unless
+every credential is file-backed and held by the one role entitled to it — and
+which isolates the agent from the workspace, database, provider credentials, Git
+binary, and direct provider egress:
 
 ```powershell
 docker compose -f docker-compose.yml -f docker-compose.containment.yml `
@@ -67,6 +71,14 @@ docker compose run --rm voscus python -m voscus approvals list
 See [docs/deployment.md](docs/deployment.md) for containment secret files,
 configuration, volumes, backup, upgrade steps, CLI write-safety rules, and
 limitations.
+
+**What the enforcement boundary claims, and where it stops**, is normative in
+[docs/phase1-enforcement-contract.md](docs/phase1-enforcement-contract.md): the
+16 typed external mutations, the default-deny router, the per-role startup
+refusals under `VOSCUS_PHASE1_ENFORCEMENT`, what the live Docker proof does and
+does not establish, and the external gates that are recorded as **not
+complete**. Ordinary local development is deliberately outside that boundary and
+is labelled *nonconforming* rather than treated as production-safe.
 
 > Voscus currently requires single-worker deployment, enforced at startup:
 > `gunicorn.conf.py` pins `workers = 1` and its `on_starting` hook aborts the
@@ -278,6 +290,9 @@ and examples.
 |   |                          #   audit hash chain
 |   `-- routes/                # health, decisions, evaluate, admin, webhooks/github
 |-- policies/                  # default.yaml (shipped) + examples.yaml
+|-- config/                    # phase1_action_surface.yaml (the machine-readable
+|                              #   enforcement contract; tests read it)
+|-- containment/nginx.conf     # default-deny agent router
 |-- schemas/action.schema.json
 |-- docs/                      # api, cli, database, deployment, testing, ...
 |-- tests/                     # ~1500 tests, flat layout; test_integration_*.py,
@@ -313,11 +328,18 @@ authenticated SDK/negative-authority boundary proof with a required Docker daemo
 
 ## Branch Protection
 
-Configure `main` branch protection in GitHub:
+Configure `master` branch protection in GitHub (`master` is this repository's default branch; there is no `main`):
 
 1. Go to `Settings > Branches > Branch protection rules`.
-2. Add a rule for `main`.
+2. Add a rule for `master`.
 3. Enable `Require a pull request before merging`.
 4. Enable `Require status checks to pass before merging`.
-5. Select the CI job named `lint-test-build`.
+5. Select **all three** CI jobs: `lint-test-build`, `docker-containment`, and
+   `phase1-release-evidence`. Requiring only the first would let a change that
+   breaks the containment boundary or the release evidence merge cleanly — see
+   [docs/phase1-enforcement-contract.md](docs/phase1-enforcement-contract.md).
 6. Enable `Do not allow bypassing the above settings`.
+
+Branch protection is a repository setting, not a file in this repository, so
+nothing here can prove it is configured. It is recorded as an external gate in
+the enforcement contract and is **not** claimed as complete.

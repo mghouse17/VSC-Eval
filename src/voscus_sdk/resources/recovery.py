@@ -21,19 +21,14 @@ class RecoveryOperations(Resource):
         response = self._transport.request(
             "GET", f"/recovery/operations?{query}", project_id=self._scope(project_id),
         )
-        body = response.body if isinstance(response.body, Mapping) else {}
-        items = body.get("operations", [])
-        if not isinstance(items, list):
-            items = []
-        meta = self._meta(response)
-        return [RecoveryOperation.from_response(item, meta=meta) for item in items]
+        return self._parse_list(RecoveryOperation, response, envelope="operations")
 
     def get(self, operation_ref: str, *, project_id: str | None = None) -> RecoveryOperation:
         response = self._transport.request(
             "GET", f"/recovery/operations/{operation_ref}",
             project_id=self._scope(project_id),
         )
-        return RecoveryOperation.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(RecoveryOperation, response)
 
     def reconcile(self, operation_ref: str, *, idempotency_key: str | None = None,
                   project_id: str | None = None) -> RecoveryOperation:
@@ -42,7 +37,7 @@ class RecoveryOperations(Resource):
             idempotency_key=idempotency_key or generate_idempotency_key(),
             project_id=self._scope(project_id),
         )
-        return RecoveryOperation.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(RecoveryOperation, response)
 
     def observe_evidence(
         self, operation_ref: str, *, project_id: str | None = None,
@@ -52,9 +47,7 @@ class RecoveryOperations(Resource):
             "GET", f"/recovery/operations/{operation_ref}/evidence",
             project_id=self._scope(project_id),
         )
-        return RecoveryEvidenceObservation.from_response(
-            response.body, meta=self._meta(response),
-        )
+        return self._parse_model(RecoveryEvidenceObservation, response)
 
     def resolve(  # pylint: disable=too-many-arguments
         self, operation_ref: str, *, outcome: str, reason: str,
@@ -67,7 +60,7 @@ class RecoveryOperations(Resource):
             idempotency_key=idempotency_key or generate_idempotency_key(),
             project_id=self._scope(project_id),
         )
-        return RecoveryOperation.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(RecoveryOperation, response)
 
     def _scope(self, project_id: str | None) -> str | None:
         return project_id if project_id is not None else self._config.default_project_id

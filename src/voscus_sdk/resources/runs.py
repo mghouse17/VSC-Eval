@@ -31,13 +31,13 @@ class RunsResource(Resource):
             idempotency_key=idempotency_key or generate_idempotency_key(),
             project_id=self._scope(project_id),
         )
-        return Run.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(Run, response)
 
     def get(self, run_id: str, *, project_id: str | None = None) -> Run:
         response = self._transport.request(
             "GET", f"/runs/{run_id}", project_id=self._scope(project_id),
         )
-        return Run.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(Run, response)
 
     def complete(  # pylint: disable=too-many-arguments
         self, run: Run, *, status: RunStatus, summary: str | None = None,
@@ -55,7 +55,7 @@ class RunsResource(Resource):
             idempotency_key=idempotency_key or generate_idempotency_key(),
             project_id=self._scope(project_id),
         )
-        return Run.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(Run, response)
 
     def _scope(self, project_id: str | None) -> str | None:
         return project_id if project_id is not None else self._config.default_project_id

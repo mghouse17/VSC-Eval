@@ -70,7 +70,13 @@ def _default_policy_app():
 
 def _post_decision(client, **overrides):
     body = {"action": make_action_dict(agent_id="test-agent", **overrides)}
-    return client.post("/decisions", json=body, headers={"X-Voscus-API-Key": "test-key"})
+    return client.post(
+        "/decisions", json=body,
+        headers={
+            "X-Voscus-API-Key": "test-key",
+            "Idempotency-Key": "idem-golden-decision",
+        },
+    )
 
 
 def test_default_policy_blocks_global_permission_grant():

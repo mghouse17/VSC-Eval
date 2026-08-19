@@ -1,4 +1,25 @@
-"""Composition-role isolation for workspace and credentialed provider services."""
+"""Composition-role isolation for workspace and credentialed provider services.
+
+Each role's route set is pinned **exactly**, as an independently hand-written
+frozenset of ``(method, rule)`` pairs. Two properties of that phrasing are
+load-bearing:
+
+*Exact*, because an inclusion/exclusion spot check cannot see a route it was
+never told to look for — the whole failure mode here is a route nobody thought
+about being registered on a role that should not serve it.
+
+*Hand-written*, because a set generated from the running ``url_map`` would be
+self-approving: register a new route on the provider gateway and the expectation
+would regenerate around it and pass. Adding a route must cost a human edit here.
+The sets are also stated separately from ``config/phase1_action_surface.yaml``
+for the same reason — the catalog is checked against ``url_map`` elsewhere, so a
+frozenset derived from the catalog would be a third copy of one source, not an
+independent statement.
+
+Identity is the ``(method, rule)`` pair: ``/sessions/<session_id>``,
+``/runs/<run_id>`` and ``/executions/<execution_id>`` each carry both a read and
+a control-plane mutation, and a rule-keyed set would collapse them into one.
+"""
 
 from __future__ import annotations
 
@@ -40,36 +61,108 @@ class ProviderRoleConfig(_BaseConfig):
     VOSCUS_GITHUB_ALLOWED_REPOSITORIES = "owner/repository"
 
 
-def _rules(app) -> set[str]:
-    return {rule.rule for rule in app.url_map.iter_rules()}
+# Health is registered unconditionally, so every role serves these three.
+HEALTH_ROUTES: frozenset[tuple[str, str]] = frozenset({
+    ("GET", "/"),
+    ("GET", "/health"),
+    ("GET", "/health/live"),
+})
+
+WORKSPACE_EXECUTOR_ROUTES: frozenset[tuple[str, str]] = HEALTH_ROUTES | frozenset({
+    ("POST", "/filesystem/operations"),
+    ("POST", "/shell/operations"),
+    ("POST", "/evaluate"),
+    ("POST", "/decisions"),
+    ("POST", "/admin/reload-policy"),
+    ("POST", "/actions/<action_id>/executions"),
+    ("GET", "/executions/<execution_id>"),
+    ("PATCH", "/executions/<execution_id>"),
+    ("POST", "/executions/<execution_id>/lease"),
+    ("POST", "/executions/<execution_id>/lease/heartbeat"),
+    ("POST", "/executions/<execution_id>/retry"),
+    ("POST", "/sessions"),
+    ("GET", "/sessions/<session_id>"),
+    ("PATCH", "/sessions/<session_id>"),
+    ("POST", "/sessions/<session_id>/runs"),
+    ("GET", "/runs/<run_id>"),
+    ("PATCH", "/runs/<run_id>"),
+})
+
+PROVIDER_GATEWAY_ROUTES: frozenset[tuple[str, str]] = HEALTH_ROUTES | frozenset({
+    ("POST", "/github/operations"),
+    ("POST", "/webhooks/github"),
+    ("GET", "/approvals"),
+    ("GET", "/approvals/<approval_id>"),
+    ("POST", "/approvals/<approval_id>/approve"),
+    ("POST", "/approvals/<approval_id>/reject"),
+    ("POST", "/approvals/<approval_id>/cancel"),
+    ("GET", "/recovery/operations"),
+    ("GET", "/recovery/operations/<reference>"),
+    ("GET", "/recovery/operations/<reference>/evidence"),
+    ("POST", "/recovery/operations/<reference>/reconcile"),
+    ("POST", "/recovery/operations/<reference>/resolve"),
+})
+
+GIT_TRANSPORT_ROUTES: frozenset[tuple[str, str]] = HEALTH_ROUTES | frozenset({
+    ("POST", "/git/operations"),
+})
 
 
-def test_workspace_role_exposes_no_provider_or_recovery_routes():
+def _routes(app) -> set[tuple[str, str]]:
+    """Every ``(method, rule)`` the app serves, excluding Flask's own ``static``.
+
+    Excluded by **endpoint name**: a rule pattern could be reproduced by a real
+    route, an endpoint name could not be reproduced by accident. A second
+    implicit rule appearing would fail the exact comparisons below rather than
+    being quietly tolerated.
+    """
+    return {
+        (method, rule.rule)
+        for rule in app.url_map.iter_rules() if rule.endpoint != "static"
+        for method in set(rule.methods or ()) - {"HEAD", "OPTIONS"}
+    }
+
+
+def test_workspace_role_serves_exactly_its_declared_routes():
     app = create_app(WorkspaceRoleConfig)
-    rules = _rules(app)
-    assert "/filesystem/operations" in rules
-    assert "/shell/operations" in rules
-    assert "/git/operations" not in rules
-    assert "/admin/reload-policy" in rules
-    assert "/github/operations" not in rules
-    assert "/recovery/operations" not in rules
-    assert "/approvals" not in rules
+    assert _routes(app) == WORKSPACE_EXECUTOR_ROUTES
     assert app.config.get("VOSCUS_GITHUB_GATEWAY") is None
 
 
-def test_provider_role_exposes_only_provider_recovery_and_health_surfaces():
+def test_provider_role_serves_exactly_its_declared_routes():
     app = create_app(ProviderRoleConfig)
-    rules = _rules(app)
-    assert "/health" in rules
-    assert "/github/operations" in rules
-    assert "/recovery/operations" in rules
-    assert "/approvals" in rules
-    assert "/filesystem/operations" not in rules
-    assert "/shell/operations" not in rules
-    assert "/git/operations" not in rules
-    assert "/decisions" not in rules
-    assert "/admin/reload-policy" not in rules
+    assert _routes(app) == PROVIDER_GATEWAY_ROUTES
     assert app.config.get("VOSCUS_GITHUB_GATEWAY") is not None
+
+
+def test_no_role_serves_a_route_belonging_to_another_executor():
+    """The three sets partition the mutation surface; only health is shared.
+
+    Stated as its own property so that a *simultaneous* edit to two frozensets —
+    the one way the exact comparisons above could both be satisfied by a widened
+    role — still fails.
+    """
+    exclusive = (
+        WORKSPACE_EXECUTOR_ROUTES - HEALTH_ROUTES,
+        PROVIDER_GATEWAY_ROUTES - HEALTH_ROUTES,
+        GIT_TRANSPORT_ROUTES - HEALTH_ROUTES,
+    )
+    for index, first in enumerate(exclusive):
+        for second in exclusive[index + 1:]:
+            assert not first & second
+
+    mutation_surfaces = {
+        ("POST", "/filesystem/operations"): WORKSPACE_EXECUTOR_ROUTES,
+        ("POST", "/shell/operations"): WORKSPACE_EXECUTOR_ROUTES,
+        ("POST", "/git/operations"): GIT_TRANSPORT_ROUTES,
+        ("POST", "/github/operations"): PROVIDER_GATEWAY_ROUTES,
+    }
+    for surface, owner in mutation_surfaces.items():
+        holders = [
+            role for role in (WORKSPACE_EXECUTOR_ROUTES, PROVIDER_GATEWAY_ROUTES,
+                              GIT_TRANSPORT_ROUTES) if surface in role
+        ]
+        assert holders == [owner], f"{surface} is served by more than its own role"
 
 
 def test_workspace_role_rejects_provider_credentials():
@@ -80,20 +173,14 @@ def test_workspace_role_rejects_provider_credentials():
         create_app(InvalidWorkspaceConfig)
 
 
-def test_git_transport_role_exposes_only_git_and_health(tmp_path):
+def test_git_transport_role_serves_exactly_its_declared_routes(tmp_path):
     class GitTransportConfig(_BaseConfig):
         VOSCUS_SERVICE_ROLE = "git_transport_executor"
         VOSCUS_WORKSPACE_ROOT = str(tmp_path)
         VOSCUS_GITHUB_TOKEN = None
 
     app = create_app(GitTransportConfig)
-    rules = _rules(app)
-    assert "/health" in rules
-    assert "/git/operations" in rules
-    assert "/filesystem/operations" not in rules
-    assert "/shell/operations" not in rules
-    assert "/github/operations" not in rules
-    assert "/approvals" not in rules
+    assert _routes(app) == GIT_TRANSPORT_ROUTES
     assert isinstance(app.config.get("VOSCUS_GUARDED_GIT"), GuardedGit)
 
 

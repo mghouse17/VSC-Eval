@@ -3,9 +3,26 @@
 import os
 import re
 from pathlib import Path
+from types import MappingProxyType
+from typing import Mapping
 
 _MAX_SECRET_FILE_BYTES = 65_536
 _SHA256_KEY_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+# How each secret that carried a value was supplied: "file" (NAME_FILE) or "env"
+# (NAME). Populated by ``_secret_from_env`` during class-body evaluation and
+# snapshotted into ``Config.VOSCUS_SECRET_PROVENANCE`` at the end of it.
+#
+# There are deliberately only TWO states. An earlier design also recorded an
+# "ambiguous" one for a simultaneous NAME and NAME_FILE, which cannot exist:
+# ``_secret_from_env`` raises immediately in that case, so class-body evaluation
+# aborts and no record could ever be read. A state recorded after the exception
+# that already killed construction would prove nothing.
+#
+# A secret that is absent is simply absent from this map — it has no provenance,
+# because there is no value whose origin could be described. Enforcement treats a
+# *required* secret missing from the map as a failure, never as "fine".
+_SECRET_PROVENANCE: dict[str, str] = {}
 
 
 def is_sha256_credential_verifier(value: object) -> bool:
@@ -32,6 +49,8 @@ def _secret_from_env(name: str) -> str | None:
     if direct and direct.strip() and file_name and file_name.strip():
         raise ValueError(f"Configure only one of {name} or {name}_FILE")
     if not file_name or not file_name.strip():
+        if direct:
+            _SECRET_PROVENANCE[name] = "env"
         return direct
 
     path = Path(file_name.strip())
@@ -47,6 +66,8 @@ def _secret_from_env(name: str) -> str | None:
         raise ValueError(f"{name}_FILE could not be read") from exc
     if "\x00" in value:
         raise ValueError(f"{name}_FILE contains an invalid value")
+    if value:
+        _SECRET_PROVENANCE[name] = "file"
     return value
 
 
@@ -380,4 +401,27 @@ class Config:
     )
     VOSCUS_OBSERVER_LARGE_DELETION_LINES: int = _int_from_env(
         "VOSCUS_OBSERVER_LARGE_DELETION_LINES", 100
+    )
+
+    # --- Phase 1 enforcement gate ----------------------------------------------
+    # Opt-in. When true, ``create_app`` refuses to start any configuration that is
+    # not the supported Phase 1 containment deployment. See
+    # docs/phase1-enforcement-contract.md. Ordinary local development leaves this
+    # false and is labelled NONCONFORMING — never silently treated as production.
+    #
+    # ``VOSCUS_ENV`` stays a label and is deliberately NOT consulted: one gate,
+    # not two overlapping notions of "is this production".
+    VOSCUS_PHASE1_ENFORCEMENT: bool = _bool_from_env("VOSCUS_PHASE1_ENFORCEMENT", False)
+
+    # Snapshot of how each secret above was supplied. Declared LAST in the class
+    # body on purpose: every ``_secret_from_env`` call must already have run, or
+    # the later ones would be missing from the record.
+    #
+    # It is a copy behind a read-only proxy, so neither a later import nor one
+    # resolved application's configuration can alter another's — which matters
+    # because the test suite builds many apps in one process. Subclasses that set
+    # secrets directly (as the whole test corpus does) inherit an empty map and
+    # are unaffected until they opt into enforcement.
+    VOSCUS_SECRET_PROVENANCE: Mapping[str, str] = MappingProxyType(
+        dict(_SECRET_PROVENANCE)
     )

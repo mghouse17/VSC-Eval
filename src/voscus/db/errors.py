@@ -29,6 +29,7 @@ __all__ = [
     "ApprovalExpiredError",
     "ReauthorizationRequiredError",
     "IdempotencyConflictError",
+    "ExecutionAttemptConflictError",
     "ExecutionLeaseError",
     "ExecutionLeaseBusyError",
     "ExecutionLeaseFencedError",
@@ -136,6 +137,12 @@ class IdempotencyConflictError(ExecutionServiceError):
     from a materially different request (different request fingerprint)."""
 
     code = "idempotency_conflict"
+
+
+class ExecutionAttemptConflictError(ExecutionServiceError):
+    """A Decision root or retry parent already has its one permitted attempt."""
+
+    code = "execution_attempt_conflict"
 
 
 class ExecutionLeaseError(ExecutionServiceError):

@@ -41,7 +41,11 @@ def _block_payload():
 
 
 def _headers(**extra):
-    return {"X-Voscus-API-Key": "test-key", **extra}
+    return {
+        "X-Voscus-API-Key": "test-key",
+        "Idempotency-Key": f"idem-{uuid.uuid4()}",
+        **extra,
+    }
 
 
 # ---------------------------------------------------------------------------

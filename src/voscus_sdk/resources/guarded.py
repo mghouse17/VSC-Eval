@@ -31,7 +31,7 @@ class _GuardedResource(Resource):
             "POST", path, json=payload,
             idempotency_key=idempotency_key or generate_idempotency_key(), project_id=scope,
         )
-        return parser(response.body, meta=self._meta(response))
+        return self._parse(response, lambda body, meta: parser(body, meta=meta))
 
 
 class FilesystemOperations(_GuardedResource):

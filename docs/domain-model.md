@@ -703,6 +703,42 @@ explicitly transitioned it to `EXPIRED` yet (`Approval.is_expired_as_of`).
 `authorize_execution` (§14) checks this directly, so a stale `PENDING`/
 `APPROVED` row can never silently authorize an Execution after its deadline.
 
+### An Approval is a SINGLE-USE execution authorization
+
+**An Approval is not a reusable permit.** It authorizes **at most one**
+Execution, ever — across the HTTP API, the shipped SDK, `AgentRuntime`, the
+GitHub gateway, and the guarded filesystem/shell/Git executors alike. Spending
+it is part of authorizing an Execution, not a separate bookkeeping step:
+consumption and `PENDING -> AUTHORIZED` commit in one transaction, or neither
+happens.
+
+The persistence columns behind this live on `escalations` (§12.3) and are not
+surfaced on the `Approval` value object, because they describe the
+*authorization event* rather than the reviewer's response:
+`authorization_consumed_at`, `authorization_execution_id`,
+`authorization_capability_id`, and `authorization_superseded_at`. Code deciding
+whether an Approval may still authorize must therefore consult
+`voscus.approvals.authorization` (or `ExecutionService.create_retry`, which
+does), never a reconstructed `Approval` alone.
+
+Consequences worth stating plainly:
+
+- a **second** Execution presenting the same Approval is refused with
+  `approval_already_consumed` and stays `PENDING`;
+- a **retry** of an ESCALATE Execution whose parent reached `AUTHORIZED` needs a
+  **new Decision and a new Approval** — the parent spent the original. Re-evaluate
+  the Action and create a new *root* Execution under the new Decision rather than
+  attaching the fresh Approval to the old retry lineage;
+- a pre-authorization cancellation leaves the Approval unspent, so it may still
+  authorize exactly one Execution;
+- authorizations made through the HTTP API record an `api_authorization_<uuid>`
+  marker, not a `cap_<uuid>` connector capability. That API mints no bearer
+  token, and such a marker can never be re-minted into one — the crash-window
+  capability recovery refuses any identifier without the `cap_` prefix.
+
+Migration 030 enforces the same invariant in SQLite, so it holds even against
+direct SQL (see `docs/database.md`).
+
 ### An Approval only authorizes its exact Decision/Action
 
 `validate_approval_matches_decision` (and `authorize_execution`) reject an
@@ -773,7 +809,8 @@ Execution row); approved-but-expired-before-dispatch (`start_execution`
 transitions to `CANCELLED`); attempted-and-failed (`failed`); timed out
 (`timed_out`); unknown connector outcome (`unknown` — **never** recorded as
 `succeeded`); success (`succeeded`); and duplicate-execution prevention via the
-`(project_id, idempotency_key)` composite partial-unique index.
+the required idempotency key plus one-root-per-Decision and linear-retry
+constraints.
 
 ### Field table
 
@@ -794,7 +831,7 @@ when the corresponding state is entered."
 | `executor_id` | string | yes | — | Identifier of the specific executor/connector. | no | low |
 | `request_id` | string | yes | — | Traceability id (printable ASCII, ≤128); never an idempotency key. | no | low |
 | `request_fingerprint` | string | yes | server-computed | SHA-256 over the canonical semantic request fields. Never a caller input. | no | low |
-| `idempotency_key` | string\|null | no | `null` | Uniqueness scope `(project_id, idempotency_key)`. | no | low |
+| `idempotency_key` | string\|null | yes for new rows | required | Printable ASCII, maximum 256 characters. Physical nullability exists only for legacy rows; uniqueness scope `(project_id, idempotency_key)`. | no | low |
 | `retry_of_execution_id` | string\|null | no | `null` | Set when this retries an earlier FAILED/CANCELLED execution. | no | low |
 | `attempt_number` | int (≥1) | yes | `1` | Incremented per retry. | no | low |
 | `authorized_at` | datetime\|null | no | `null` | Set at AUTHORIZED. | state-set | low |
@@ -828,7 +865,7 @@ when the corresponding state is entered."
   "executor_id": "github-1",
   "request_id": "req-9a1c",
   "request_fingerprint": "8f14e45fceea167a5a36dedd4bea2543...",
-  "idempotency_key": null,
+  "idempotency_key": "idem_019f885a-821f-76cc-a084-19ea89e0fdc7",
   "retry_of_execution_id": null,
   "attempt_number": 1,
   "authorized_at": "2026-07-22T12:05:58+00:00",

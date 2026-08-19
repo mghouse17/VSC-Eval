@@ -20,8 +20,18 @@ docker compose down            # stop and remove the container
 ```
 
 The base Compose file is a local administration/development topology. It does
-not claim to contain an untrusted agent. Phase 1 enforcement deployments must
-also load `docker-compose.containment.yml` as described below.
+not claim to contain an untrusted agent, and it leaves `VOSCUS_PHASE1_ENFORCEMENT`
+unset, so it is **nonconforming** by construction rather than by oversight.
+
+Phase 1 enforcement deployments must also load `docker-compose.containment.yml`,
+which sets `VOSCUS_PHASE1_ENFORCEMENT: "true"` on `voscus`,
+`voscus-provider-gateway` and `voscus-git-transport`. That is what turns the gate
+on: those services then refuse to start unless each holds exactly its own
+file-backed credentials. It is deliberately **not** set on the router (nginx),
+the agent sandbox (SDK only), or the reconciler (which runs outside `create_app`,
+so the flag would be inert) — and
+`scripts/validate_phase1_containment.py` rejects the topology if it appears
+there, or if it is missing, empty or false on the three backends.
 
 ## Phase 1 containment boundary
 
@@ -150,6 +160,25 @@ for 90 days as `phase1-release-evidence-<run>-<attempt>`. Repository branch
 protection must require the named `phase1-release-evidence` check alongside the
 existing two jobs; defining a job in YAML cannot change that GitHub setting.
 
+The three required checks are `lint-test-build`, `docker-containment`, and
+`phase1-release-evidence`. What the enforcement boundary claims, where it stops,
+and which external gates are **not** complete are normative in
+**[Phase 1 enforcement contract](phase1-enforcement-contract.md)**.
+
+### Reloading policy
+
+`POST /admin/reload-policy` is **no longer reachable through the router**: the
+router is default-deny and that route is classified `trusted_admin`. It was
+previously exposed to the sandboxed agent through the catch-all `location /`.
+Operators reload policy from the host instead:
+
+```bash
+docker compose exec voscus   python -c "import urllib.request; urllib.request.urlopen(urllib.request.Request(
+  'http://127.0.0.1:5000/admin/reload-policy', data=b'{}',
+  headers={'Content-Type': 'application/json',
+           'X-Voscus-Admin-Key': '<operator-credential>'}, method='POST'))"
+```
+
 For a larger real agent workload, build from `Dockerfile.agent` or replace that
 service's command without adding networks, mounts, capabilities, or secrets.
 
@@ -207,6 +236,14 @@ health check.
 
 The check runs every 10s with a 5s command timeout (the HTTP request
 inside it uses a 3s timeout), 5 retries, and a 10s start period.
+
+**`/health` is not general readiness, and `/router-health` is not readiness at
+all.** `/router-health` reports only that nginx is running — it stays `200` with
+every backend stopped — and `/health` observes only the workspace-executor
+backend, not the provider gateway or Git transport. What each endpoint does and
+does not prove, and what a client must do when neither can be reached, is
+normative in **[Outage behavior](outage-behavior.md)**. The router's
+`proxy_next_upstream off` and per-route finite timeouts are specified there too.
 
 ## Runtime command
 

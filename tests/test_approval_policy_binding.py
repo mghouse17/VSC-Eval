@@ -24,6 +24,7 @@ from voscus.approvals.authorization import (
     consume_approval_for_execution,
     verify_approval_is_authorizable,
 )
+from voscus.db.execution_authorization import consume_and_authorize
 from voscus.db.execution_service import ExecutionService
 from voscus.db.store import connect_db, initialize_db
 from voscus.db.txn import owned_transaction
@@ -77,26 +78,29 @@ def _escalated(conn: sqlite3.Connection, *, policy_version: str | None = _POLICY
 
 def _claim_execution(conn: sqlite3.Connection, action_id: str, decision_id: str,
                      approval_id: str) -> str:
+    """Create the PENDING row only.
+
+    Authorizing it is now inseparable from consuming the approval — migration
+    030 refuses the status change unless the approval is already bound — so the
+    transition belongs to _consume, not here.
+    """
     service = ExecutionService(conn)
-    execution = service.create_execution_checked(
+    return service.create_execution_checked(
         action_id=action_id, decision_id=decision_id, approval_id=approval_id,
         executor_type="test", executor_id="test", request_id="req_policy",
-    ).execution
-    service.authorize_execution(execution.execution_id, actor=APPROVER_ID,
-                                request_id="req_policy")
-    return execution.execution_id
+        idempotency_key="idem-policy-binding",
+    ).execution.execution_id
 
 
 def _consume(conn, ids, *, active_policy_version):
     action_id, decision_id, approval_id = ids
     execution_id = _claim_execution(conn, action_id, decision_id, approval_id)
     with owned_transaction(conn):
-        return consume_approval_for_execution(
-            conn, approval_id=approval_id, decision_id=decision_id,
-            action_id=action_id, capability_id="cap_test",
-            execution_id=execution_id,
+        return consume_and_authorize(
+            conn, execution_id=execution_id, capability_id="cap_test",
+            actor=APPROVER_ID, request_id="req_policy",
             active_policy_version=active_policy_version,
-        )
+        ).consumed
 
 
 # ---------------------------------------------------------------------------

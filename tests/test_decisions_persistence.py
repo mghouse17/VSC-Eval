@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import uuid
 from unittest.mock import patch
 
 import pytest
@@ -51,7 +52,10 @@ def _approval_payload():
 
 
 def _headers():
-    return {"X-Voscus-API-Key": "test-key"}
+    return {
+        "X-Voscus-API-Key": "test-key",
+        "Idempotency-Key": f"idem-{uuid.uuid4()}",
+    }
 
 
 # ── Basic persistence ─────────────────────────────────────────────────────────

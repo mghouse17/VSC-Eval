@@ -267,7 +267,7 @@ atomically with its audit event.
 | `executor_id` | TEXT NOT NULL | executor-supplied binding |
 | `request_id` | TEXT NOT NULL | traceability only (never an idempotency key) |
 | `request_fingerprint` | TEXT NOT NULL | server-computed; backs idempotency dedup |
-| `idempotency_key` | TEXT | nullable; scoped uniqueness (see below) |
+| `idempotency_key` | TEXT | physically nullable for legacy rows; required and non-blank for every new row |
 | `retry_of_execution_id` | TEXT FK→executions | nullable; retry lineage (self-reference) |
 | `attempt_number` | INTEGER | DEFAULT 1; CHECK `>= 1` |
 | `authorized_at` / `started_at` / `completed_at` | TEXT | nullable lifecycle timestamps (ISO 8601 UTC) |
@@ -287,8 +287,49 @@ atomically with its audit event.
 **Idempotency uniqueness** is scoped to `(project_id, idempotency_key)` via the
 partial-unique index `idx_executions_project_idempotency_key ON
 (COALESCE(project_id, ''), idempotency_key) WHERE idempotency_key IS NOT NULL` —
-NULL keys are not indexed, and `project_id` is COALESCE'd to `''` because SQLite
-treats NULLs as distinct in a UNIQUE index.
+`project_id` is COALESCE'd to `''` because SQLite treats NULLs as distinct in a
+UNIQUE index. Migration 029 retains historical NULL-key rows for compatibility,
+but `executions_require_idempotency_key` rejects every new NULL or blank key.
+The same migration adds one-root-per-Decision and one-child-per-retry-parent
+partial-unique indexes so different keys cannot fork a logical attempt.
+
+**Single-use authorization (migration 030).** An Approval is a single-use
+execution authorization, not a reusable permit: it may authorize at most one
+Execution. The service consumes the approval and applies `PENDING -> AUTHORIZED`
+in one transaction; migration `030_single_use_execution_authorization.sql` is the
+defense underneath it and adds four triggers:
+
+| Trigger | Guards |
+|---|---|
+| `executions_escalate_authorization_requires_consumed_approval_insert` | inserting a row already `authorized`/`executing` |
+| `executions_escalate_authorization_requires_consumed_approval_update` | *entering* `authorized` or `executing` |
+| `executions_binding_is_immutable_after_pending` | rewriting `action_id`/`decision_id`/`approval_id` after `PENDING` |
+| `escalations_consumed_authorization_is_immutable` | any change to a consumed approval row |
+
+The first two require the Execution's Approval to name that Execution
+(`authorization_execution_id`) with `authorization_consumed_at` set. **ESCALATE
+is derived from `decisions.decision`, never from the presence of `approval_id`** —
+keying on the column would be a proxy an `UPDATE ... SET approval_id = NULL`
+could satisfy. They cover `executing` as well as `authorized` so a direct
+`PENDING -> EXECUTING` update cannot slip past, and they fire only when the
+status actually changes, so lease claims, heartbeats, and reconciliation
+timestamps on an already-running row are unaffected.
+
+The fourth freezes a consumed approval outright rather than pinning only
+`authorization_execution_id`, because clearing `authorization_consumed_at` first
+and then re-pointing the row is otherwise the obvious bypass. Nothing legitimate
+writes a consumed row: `resolve_approval` and `expire_escalation_if_due` both
+require `status = 'pending'` (a consumed approval is `approved`), and
+`supersede_approval` skips consumed rows explicitly.
+
+**Migration precondition.** 030 refuses to apply while any **live** ESCALATE
+Execution (`authorized` or `executing`) lacks that binding — the pre-030 HTTP
+path could authorize one without recording a consumption, and such a row can
+still lease, start, and dispatch. The assertion aborts inside the transaction, so
+the runner rolls back and records no schema version. Resolve or cancel those
+Executions before upgrading; deciding which approval each one actually spent is
+an operator's call, not a migration's. Terminal Executions cannot act again and
+are retained untouched.
 
 **Audit events.** Execution lifecycle events are appended to `audit_log`
 (`event_type` widened by migration `009_audit_execution_events.sql`):
@@ -327,6 +368,8 @@ treats NULLs as distinct in a UNIQUE index.
 | `idx_executions_request_id` | executions | request_id |
 | `idx_executions_retry_of` | executions | retry_of_execution_id |
 | `idx_executions_project_idempotency_key` | executions | `COALESCE(project_id,'')`, idempotency_key (partial UNIQUE) |
+| `idx_executions_one_root_per_decision` | executions | decision_id where retry parent is NULL (partial UNIQUE) |
+| `idx_executions_one_child_per_retry` | executions | retry_of_execution_id where non-NULL (partial UNIQUE) |
 
 ---
 

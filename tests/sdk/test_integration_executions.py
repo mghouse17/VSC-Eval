@@ -113,7 +113,10 @@ def test_create_and_get_roundtrip(live_server):
     base_url, db_path = live_server
     action_id, decision_id = _seed(db_path)
     with _client(base_url) as client:
-        created = client.executions.create(action_id, _create_request(decision_id))
+        created = client.executions.create(
+            action_id, _create_request(decision_id),
+            idempotency_key="idem-create-get",
+        )
         assert created.status is ExecutionStatus.PENDING
         fetched = client.executions.get(created.execution_id)
     assert fetched.execution_id == created.execution_id
@@ -127,6 +130,7 @@ def test_report_started_reaches_executing(live_server):
         execution = client.report_execution_started(
             action_id=action_id, decision_id=decision_id,
             executor_type="claude_code", executor_id="tool-1",
+            idempotency_key="idem-report-started",
         )
     assert execution.status is ExecutionStatus.EXECUTING
     assert execution.started_at is not None
@@ -139,6 +143,7 @@ def test_report_result_succeeded(live_server):
         execution = client.report_execution_started(
             action_id=action_id, decision_id=decision_id,
             executor_type="claude_code", executor_id="tool-1",
+            idempotency_key="idem-report-success",
         )
         final = client.report_execution_result(
             execution.execution_id, status=ExecutionStatus.SUCCEEDED,
@@ -156,6 +161,7 @@ def test_report_result_failed(live_server):
         execution = client.report_execution_started(
             action_id=action_id, decision_id=decision_id,
             executor_type="claude_code", executor_id="tool-1",
+            idempotency_key="idem-report-failure",
         )
         final = client.report_execution_result(
             execution.execution_id, status=ExecutionStatus.FAILED,
@@ -172,6 +178,7 @@ def test_terminal_transition_conflict(live_server):
         execution = client.report_execution_started(
             action_id=action_id, decision_id=decision_id,
             executor_type="claude_code", executor_id="tool-1",
+            idempotency_key="idem-terminal-conflict",
         )
         client.report_execution_result(
             execution.execution_id, status=ExecutionStatus.SUCCEEDED,
@@ -236,7 +243,10 @@ def test_repeat_transition_surfaces_conflict(live_server):
     base_url, db_path = live_server
     action_id, decision_id = _seed(db_path)
     with _client(base_url) as client:
-        execution = client.executions.create(action_id, _create_request(decision_id))
+        execution = client.executions.create(
+            action_id, _create_request(decision_id),
+            idempotency_key="idem-repeat-transition",
+        )
         client.executions.authorize(execution.execution_id)
         with pytest.raises((VoscusConflictError, VoscusExecutionTransitionError)):
             client.executions.authorize(execution.execution_id)

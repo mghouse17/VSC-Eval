@@ -24,12 +24,15 @@ __all__ = [
     "VoscusTimeoutError",
     "VoscusAPIError",
     "VoscusAuthenticationError",
+    "VoscusInvalidResponseError",
     "VoscusValidationError",
     "VoscusPolicyNotLoadedError",
     "VoscusRateLimitError",
     "VoscusNotFoundError",
     "VoscusConflictError",
     "VoscusApprovalPendingError",
+    "VoscusApprovalAlreadyConsumedError",
+    "VoscusApprovalNotAuthorizableError",
     "VoscusIdempotencyConflictError",
     "VoscusExecutionTransitionError",
     "VoscusExecutionLeaseError",
@@ -70,6 +73,22 @@ class VoscusConnectionError(VoscusTransportError):
 
 class VoscusTimeoutError(VoscusTransportError):
     """The request exceeded the configured timeout."""
+
+
+class VoscusInvalidResponseError(VoscusError):
+    """The server answered, but the answer could not be believed.
+
+    A malformed or incomplete SUCCESS response — undecodable JSON, or a body
+    whose shape does not satisfy the model it claims to be. Deliberately NOT a
+    :class:`VoscusValidationError`: that class means *the caller sent something
+    invalid* and is raised for authoritative ``400`` responses and local
+    request-side checks. Conflating the two would let a broken server look like
+    a caller mistake.
+
+    This is an OUTAGE condition. An unreadable response is not an ALLOW, a WARN,
+    an approval, or a success, and a caller must fail closed on it exactly as it
+    would on a connection refusal.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -167,9 +186,37 @@ class VoscusApprovalPendingError(VoscusConflictError):
         self.decision_id = decision_id
 
 
+class VoscusApprovalAlreadyConsumedError(VoscusConflictError):
+    """409 ``approval_already_consumed`` — the approval already authorized an
+    Execution.
+
+    An approval is a SINGLE-USE execution authorization, not a reusable permit.
+    Retrying will never succeed: the losing Execution stays PENDING and a new
+    Decision + Approval are required. Never retried by the SDK.
+    """
+
+
+class VoscusApprovalNotAuthorizableError(VoscusConflictError):
+    """The approval cannot authorize an execution, for a reason other than reuse.
+
+    Covers ``approval_superseded``, ``approval_stale_policy``,
+    ``approval_conditions_unsupported``, ``approval_provenance_unverified``,
+    ``approval_binding_mismatch``, ``approval_capability_unrecoverable``,
+    ``approval_rejected``, ``approval_cancelled``, ``approval_not_approved`` and
+    ``approval_not_authorizable``. Distinct from
+    :class:`VoscusAuthenticationError`: the API key was accepted — it is the
+    *approval* that fails to authorize, so re-authenticating cannot help.
+    """
+
+
 class VoscusIdempotencyConflictError(VoscusConflictError):
     """409 ``idempotency_conflict`` — the idempotency key was reused for a
     materially different request. Never retried by the SDK."""
+
+
+class VoscusExecutionAttemptConflictError(VoscusConflictError):
+    """409 ``execution_attempt_conflict`` -- the Decision already has its root
+    attempt, or the retry parent already has its one child. Never retried."""
 
 
 class VoscusExecutionTransitionError(VoscusAPIError):
@@ -270,11 +317,27 @@ class VoscusApprovalWaitTimeoutError(VoscusApprovalError):
 _CODE_OVERRIDES: dict[str, type[VoscusAPIError]] = {
     "invalid_execution_transition": VoscusExecutionTransitionError,
     "idempotency_conflict": VoscusIdempotencyConflictError,
+    "execution_attempt_conflict": VoscusExecutionAttemptConflictError,
     "conflicting_auth": VoscusValidationError,
     "execution_lease_busy": VoscusExecutionLeaseError,
     "execution_lease_fenced": VoscusExecutionLeaseError,
     "execution_deadline_exceeded": VoscusExecutionLeaseError,
     "execution_outcome_unknown": VoscusExecutionLeaseError,
+    # Approval-authorization failures. Mapped by CODE, which is why
+    # approval_provenance_unverified reaches VoscusApprovalNotAuthorizableError
+    # instead of falling through to VoscusAuthenticationError on its 403: the
+    # API key was accepted, and it is the approval that cannot authorize.
+    "approval_already_consumed": VoscusApprovalAlreadyConsumedError,
+    "approval_superseded": VoscusApprovalNotAuthorizableError,
+    "approval_stale_policy": VoscusApprovalNotAuthorizableError,
+    "approval_conditions_unsupported": VoscusApprovalNotAuthorizableError,
+    "approval_provenance_unverified": VoscusApprovalNotAuthorizableError,
+    "approval_binding_mismatch": VoscusApprovalNotAuthorizableError,
+    "approval_capability_unrecoverable": VoscusApprovalNotAuthorizableError,
+    "approval_rejected": VoscusApprovalNotAuthorizableError,
+    "approval_cancelled": VoscusApprovalNotAuthorizableError,
+    "approval_not_approved": VoscusApprovalNotAuthorizableError,
+    "approval_not_authorizable": VoscusApprovalNotAuthorizableError,
 }
 
 _AUTH_CODES = frozenset(

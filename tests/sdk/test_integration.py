@@ -139,7 +139,9 @@ def test_evaluate_bearer_auth_end_to_end(live_base_url):
 def test_create_persists_and_echoes_request_id(live_base_url):
     action = make_action_dict(agent_id=AGENT_ID)
     with _client(live_base_url) as client:
-        result = client.decisions.create(action)
+        result = client.decisions.create(
+            action, idempotency_key="e2e-create-decision"
+        )
     assert isinstance(result.decision, DecisionOutcome)
     assert result.request_id
     # The Bearer header the SDK sent authenticated end-to-end (200, not 401/403).
@@ -151,7 +153,9 @@ def test_create_returns_persisted_ids_over_http(live_base_url):
     the decision -> execution handoff without any out-of-band lookup."""
     action = make_action_dict(agent_id=AGENT_ID)
     with _client(live_base_url) as client:
-        result = client.decisions.create(action)
+        result = client.decisions.create(
+            action, idempotency_key="e2e-decision-handoff"
+        )
         # Both ids are present and usable to create an execution.
         assert result.action_id
         assert result.decision_id
@@ -161,6 +165,7 @@ def test_create_returns_persisted_ids_over_http(live_base_url):
                 executor_type="claude_code", executor_id="e2e-tool",
                 decision_id=result.decision_id,
             ),
+            idempotency_key="e2e-execution-handoff",
         )
     assert execution.action_id == result.action_id
     assert execution.decision_id == result.decision_id

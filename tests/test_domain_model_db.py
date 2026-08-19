@@ -174,6 +174,9 @@ def test_action_decision_approval_execution_full_pipeline(conn, svc):
         project_id=project.project_id, session_id=session.session_id, run_id=run.run_id,
         executor_type="connector", executor_id="github-1", request_id="exec-req-1",
         request_fingerprint=fingerprint, status=ExecutionStatus.SUCCEEDED,
+        # Required since migration 029: every new Execution is durably
+        # idempotent, so a direct insert must carry a key too.
+        idempotency_key="idem-full-pipeline",
         started_at=now, completed_at=now,
     )
     with conn:

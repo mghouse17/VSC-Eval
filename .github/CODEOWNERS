@@ -1,0 +1,40 @@
+# Code owners for security-sensitive Phase 1 surfaces.
+#
+# Listed in config/phase1_repository_rules.yaml, which is verified against the
+# exported repository rules. This file is inert until branch protection can
+# actually require code-owner review -- which this repository's plan does not
+# currently permit (see the note in that contract).
+#
+# Later patterns win in CODEOWNERS, so the broad defaults come first.
+
+*                                       @mghouse17
+
+# CI and the release gates it publishes
+/.github/                               @mghouse17
+/.github/workflows/                     @mghouse17
+
+# Deployment topology and the agent router
+/docker-compose.yml                     @mghouse17
+/docker-compose.containment.yml         @mghouse17
+/Dockerfile                             @mghouse17
+/Dockerfile.agent                       @mghouse17
+/containment/                           @mghouse17
+
+# Machine-readable enforcement contracts
+/config/                                @mghouse17
+
+# Enforcement, evidence and attestation tooling
+/scripts/containment_evidence.py        @mghouse17
+/scripts/containment_probe.py           @mghouse17
+/scripts/validate_phase1_containment.py @mghouse17
+/scripts/release_evidence_manifest.py   @mghouse17
+/scripts/verify_repository_rules.py     @mghouse17
+/scripts/verify_image_immutability.py   @mghouse17
+/scripts/verify_admission_policy.py     @mghouse17
+/scripts/verify_deployment_controls.py  @mghouse17
+/scripts/deployment_attestation.py      @mghouse17
+/scripts/deployment_release_binding.py  @mghouse17
+
+# Policy and schema evolution
+/policies/                              @mghouse17
+/src/voscus/db/migrations/              @mghouse17

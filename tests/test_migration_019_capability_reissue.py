@@ -81,6 +81,7 @@ def _pre019(tmp_path):
         ExecutionService(conn).create_execution_checked(
             action_id=action_id, decision_id=decision_id, approval_id=None,
             executor_type="test", executor_id="test", request_id="req_019",
+            idempotency_key="idem-migration-019-old",
         )
     conn.commit()
     yield conn
@@ -151,6 +152,7 @@ def test_the_new_event_type_is_rejected_before_019_and_accepted_after(pre019):
         execution_id = ExecutionService(pre019).create_execution_checked(
             action_id=action_id, decision_id=decision_id, approval_id=escalation_id,
             executor_type="test", executor_id="test", request_id="req_new",
+            idempotency_key="idem-migration-019-new",
         ).execution.execution_id
     pre019.commit()
 

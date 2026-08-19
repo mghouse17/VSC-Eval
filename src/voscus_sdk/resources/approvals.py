@@ -96,17 +96,12 @@ class Approvals(Resource):
             params["limit"] = str(limit)
         path = "/approvals" + _query(params)
         response = self._transport.request("GET", path)
-        meta = self._meta(response)
-        body = response.body
-        items = body.get("approvals") if isinstance(body, Mapping) else body
-        if not isinstance(items, (list, tuple)):
-            items = []
-        return [Approval.from_response(item, meta=meta) for item in items]
+        return self._parse_list(Approval, response, envelope="approvals")
 
     def get(self, approval_id: str) -> Approval:
         """Fetch one approval — ``GET /approvals/{id}`` (future server route)."""
         response = self._transport.request("GET", f"/approvals/{approval_id}")
-        return Approval.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(Approval, response)
 
     def wait(
         self,
@@ -231,7 +226,7 @@ class Approvals(Resource):
             json=payload,
             idempotency_key=idempotency_key or generate_idempotency_key(),
         )
-        return Approval.from_response(response.body, meta=self._meta(response))
+        return self._parse_model(Approval, response)
 
 
 def _query(params: Mapping[str, str]) -> str:

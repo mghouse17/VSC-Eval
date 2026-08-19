@@ -18,13 +18,69 @@ from voscus_sdk import (
     GitPush, GitStage, RunStatus, SessionStatus, ShellRun,
     VoscusApprovalCancelledError, VoscusApprovalExpiredError,
     VoscusApprovalPendingError, VoscusApprovalRejectedError, VoscusClient,
-    VoscusConflictError,
+    VoscusConflictError, VoscusConnectionError, VoscusInvalidResponseError,
+    VoscusPolicyNotLoadedError, VoscusServiceUnavailableError, VoscusTimeoutError,
+    VoscusTransportError,
 )
 
 DISPOSABLE_REPOSITORY = "voscus-production-agent-workflow-demo"
 DISPOSABLE_BRANCH = "codex/production-agent-workflow"
 DISPOSABLE_CONFIRMATION = "RUN DISPOSABLE GITHUB WORKFLOW"
 WORKFLOW_PATH = "workflow_change.py"
+
+# EX_UNAVAILABLE (sysexits.h). Distinct from 2 (invariant failure), 3 (terminal
+# approval) and 75 (approval pending) so an operator can tell "Voscus could not
+# answer" from "Voscus answered no".
+EXIT_CONTROL_PLANE_UNAVAILABLE = 69
+
+# No authoritative response was obtained. Every one of these fails the workflow
+# closed: none of them may be read as ALLOW, WARN, approval, or success.
+#
+# VoscusPolicyNotLoadedError is included deliberately. It is NOT a
+# VoscusServiceUnavailableError (map_error routes 503 + policy_not_loaded to its
+# own class), so omitting it would leave a control-plane failure escaping as an
+# untyped traceback. Its distinct category keeps it separable downstream.
+_OUTAGE_ERRORS = (
+    VoscusTransportError,
+    VoscusServiceUnavailableError,
+    VoscusPolicyNotLoadedError,
+    VoscusInvalidResponseError,
+)
+
+# Ordered, matched with isinstance, most-specific-first, and terminated by the
+# BASE transport error. A dict keyed by exact type would leave a direct
+# VoscusTransportError — or any transport subclass added later — with no
+# category, and the fallback must never be a class name: reason codes are a
+# published vocabulary, and an exception rename must not silently change one.
+_OUTAGE_CATEGORIES: tuple[tuple[type[BaseException], str], ...] = (
+    (VoscusTimeoutError, "timeout"),
+    (VoscusConnectionError, "connection_error"),
+    (VoscusPolicyNotLoadedError, "policy_not_loaded"),
+    (VoscusInvalidResponseError, "invalid_response"),
+    (VoscusServiceUnavailableError, "service_unavailable"),
+    (VoscusTransportError, "transport_error"),
+)
+
+
+def outage_category(exc: BaseException) -> str:
+    """The stable category for an outage failure. Never a class name."""
+    for error_type, category in _OUTAGE_CATEGORIES:
+        if isinstance(exc, error_type):
+            return category
+    return "control_plane_unavailable"
+
+
+class _Stage:
+    """The remote call currently in flight.
+
+    Every SDK call is preceded by an assignment, so the outermost outage handler
+    can name the exact stage without re-deriving it from a traceback.
+    """
+
+    __slots__ = ("name",)
+
+    def __init__(self) -> None:
+        self.name = "startup"
 
 
 def _required(name: str) -> str:
@@ -90,7 +146,29 @@ def _execute_or_pause(stage: str, approval_id: str | None, call):
         ) from exc
 
 
-def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
+def main() -> int:
+    """Run the workflow, failing closed on any control-plane outage.
+
+    The handler is OUTERMOST on purpose. Session and run creation happen before
+    the workflow's inner try, and the terminal-approval recovery path itself
+    calls complete_run/complete_session — so an outage during cleanup would
+    otherwise escape as a traceback or provoke a second completion attempt.
+    """
+    stage = _Stage()
+    try:
+        return _run_workflow(stage)
+    except _OUTAGE_ERRORS as exc:
+        # Exactly one event, carrying only the stage and a closed-vocabulary
+        # category. No str(exc), no request body, no response, no credential.
+        _checkpoint(
+            "control_plane_unavailable",
+            operation=stage.name,
+            category=outage_category(exc),
+        )
+        return EXIT_CONTROL_PLANE_UNAVAILABLE
+
+
+def _run_workflow(stage: _Stage) -> int:  # pylint: disable=too-many-locals,too-many-statements
     base_url = _required("VOSCUS_API_URL")
     project = _required("VOSCUS_PROJECT_ID")
     key_file = Path(_required("VOSCUS_AGENT_API_KEY_FILE"))
@@ -109,10 +187,12 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
 
     with VoscusClient(api_key=agent_key, base_url=base_url,
                       default_project_id=project, max_retries=1) as client:
+        stage.name = "session-create"
         session = client.start_session(
             agent_name="production-agent", metadata={"workflow": "production-agent-v1"},
             idempotency_key=f"{prefix}:session",
         )
+        stage.name = "run-create"
         run = client.start_run(
             session=session, objective="edit, verify, stage, commit, push, and open PR",
             metadata={"workflow": "production-agent-v1"},
@@ -120,6 +200,7 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
         )
         if run.status is RunStatus.SUCCEEDED:
             if session.status is SessionStatus.ACTIVE:
+                stage.name = "session-complete"
                 session = client.complete_session(
                     session, status=SessionStatus.COMPLETED,
                     idempotency_key=f"{prefix}:session-complete",
@@ -136,10 +217,12 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
         resumed_run = run_meta is not None and run_meta.status_code == 200
         linkage = {"session_id": session.session_id, "run_id": run.run_id}
         try:
+            stage.name = "filesystem-write"
             written = client.filesystem.execute(
                 FilesystemWrite(path=path, content=content, create_parents=True),
                 idempotency_key=f"{prefix}:write", **linkage,
             )
+            stage.name = "filesystem-replay"
             replay = client.filesystem.execute(
                 FilesystemWrite(path=path, content=content, create_parents=True),
                 idempotency_key=f"{prefix}:write", **linkage,
@@ -147,6 +230,7 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
             if replay.operation_id != written.operation_id:
                 raise RuntimeError("filesystem replay did not return the original operation")
             if not resumed_run:
+                stage.name = "filesystem-read"
                 read = client.filesystem.execute(
                     FilesystemRead(path=path), idempotency_key=f"{prefix}:read",
                     **linkage,
@@ -155,6 +239,7 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
                     raise RuntimeError("guarded read did not confirm the exact written bytes")
 
             shell_approval = _approval_id("VOSCUS_SHELL_APPROVAL_ID")
+            stage.name = "shell"
             shell = _execute_or_pause("shell", shell_approval, lambda: (
                 client.shell.execute(
                     ShellRun(
@@ -167,21 +252,25 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
                 raise RuntimeError("guarded verification command failed")
 
             stage_approval = _approval_id("VOSCUS_STAGE_APPROVAL_ID")
+            stage.name = "stage"
             staged = _execute_or_pause("stage", stage_approval, lambda: (
                 client.git.execute(
                     GitStage(paths=(path,), approval_id=stage_approval),
                     idempotency_key=f"{prefix}:stage", **linkage,
                 )
             ))
+            stage.name = "commit"
             committed = client.git.execute(
                 GitCommit(message="Add contained production workflow change"),
                 idempotency_key=f"{prefix}:commit", **linkage,
             )
+            stage.name = "push"
             pushed = client.git.execute(
                 GitPush(remote="origin", source_ref=branch,
                         destination_ref=f"refs/heads/{branch}", set_upstream=True),
                 idempotency_key=f"{prefix}:push", **linkage,
             )
+            stage.name = "github"
             pull_request = client.github.execute(
                 CreatePullRequest(
                     owner=owner, repository=repository,
@@ -194,11 +283,13 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
             if pull_request.execution_status != "succeeded":
                 raise RuntimeError("GitHub operation requires authenticated recovery")
         except _TERMINAL_APPROVAL_ERRORS as exc:
+            stage.name = "run-cancel"
             completed_run = client.complete_run(
                 run, status=RunStatus.CANCELLED,
                 summary="workflow stopped by terminal approval",
                 idempotency_key=f"{prefix}:run-cancel",
             )
+            stage.name = "session-complete"
             completed_session = client.complete_session(
                 session, status=SessionStatus.COMPLETED,
                 idempotency_key=f"{prefix}:session-complete",
@@ -211,11 +302,13 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
                 session_id=completed_session.session_id, run_id=completed_run.run_id,
             )
             return 3
+        stage.name = "run-complete"
         completed_run = client.complete_run(
             run, status=RunStatus.SUCCEEDED,
             summary="guarded edit/test/stage/commit/push/PR completed",
             idempotency_key=f"{prefix}:run-complete",
         )
+        stage.name = "session-complete"
         completed_session = client.complete_session(
             session, status=SessionStatus.COMPLETED,
             idempotency_key=f"{prefix}:session-complete",

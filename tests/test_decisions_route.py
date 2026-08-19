@@ -1,6 +1,7 @@
 """Tests for the authenticated decision endpoint."""
 
 import logging
+import uuid
 
 import pytest
 
@@ -39,7 +40,10 @@ def _valid_payload(**overrides):
 
 
 def _headers(api_key: str = "test-key"):
-    return {"X-Voscus-API-Key": api_key}
+    return {
+        "X-Voscus-API-Key": api_key,
+        "Idempotency-Key": f"idem-{uuid.uuid4()}",
+    }
 
 
 def test_decisions_endpoint_returns_decision_for_valid_request():

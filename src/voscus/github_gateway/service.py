@@ -31,10 +31,10 @@ from voscus.approvals.authorization import (
     ApprovalPolicyMismatchError,
     ConsumedApproval,
     assert_action_matches_approved,
-    consume_approval_for_execution,
     recover_consumed_approval,
 )
 from voscus.capabilities import ActorIdentity
+from voscus.db.execution_authorization import consume_and_authorize
 from voscus.db.execution_service import ExecutionLease, ExecutionService
 from voscus.db.domain_store import (
     link_action_hierarchy,
@@ -547,12 +547,13 @@ class GitHubGateway:  # pylint: disable=too-many-instance-attributes
     ) -> tuple[str, GitHubExecutionCapability]:
         """Create + authorize the execution, spending the approval with it.
 
-        The ESCALATE path runs create -> authorize -> consume in ONE
+        The ESCALATE path runs create -> consume -> authorize in ONE
         transaction, and mints only after it commits — the same ordering, and
-        for the same reasons, as ``AgentRuntime._claim_with_approval``:
-        ``escalations.authorization_execution_id`` has a foreign key to
-        ``executions`` so consumption must come last, and a capability minted
-        before the commit would outlive a rolled-back consumption.
+        for the same reasons, as ``AgentRuntime._claim_with_approval``: the
+        execution row must exist before ``escalations.authorization_execution_id``
+        can name it, consumption must precede the transition so migration 030's
+        trigger can verify the binding, and a capability minted before the commit
+        would outlive a rolled-back consumption.
         """
         metadata: dict[str, Any] = {
             "connector": _EXECUTOR_TYPE, "operation": request.operation.value,
@@ -560,7 +561,7 @@ class GitHubGateway:  # pylint: disable=too-many-instance-attributes
         }
 
         def _create(capability_id: str) -> str:
-            execution = self._executions.create_execution_checked(
+            return self._executions.create_execution_checked(
                 action_id=action_id, decision_id=decision_id, approval_id=approval_id,
                 executor_type=_EXECUTOR_TYPE, executor_id=self._executor_id,
                 request_id=request_id,
@@ -569,16 +570,16 @@ class GitHubGateway:  # pylint: disable=too-many-instance-attributes
                 session_id=session_id, run_id=run_id,
                 metadata={**metadata, "capability_id": capability_id},
                 actor=actor.actor_id,
-            ).execution
-            self._executions.authorize_execution(
-                execution.execution_id, actor=actor.actor_id, request_id=request_id
-            )
-            return execution.execution_id
+            ).execution.execution_id
 
         if approval_id is None:
             capability = self._issue(assessment, evaluation, action_id, decision_id,
                                      consumed_approval=None)
-            return _create(capability.capability_id), capability
+            execution_id = _create(capability.capability_id)
+            self._executions.authorize_execution(
+                execution_id, actor=actor.actor_id, request_id=request_id
+            )
+            return execution_id, capability
 
         policy_version = _require_policy_version(evaluation)
 
@@ -610,19 +611,12 @@ class GitHubGateway:  # pylint: disable=too-many-instance-attributes
         capability_id = f"cap_{uuid4()}"
         with owned_transaction(self._conn):
             execution_id = _create(capability_id)
-            consumed = consume_approval_for_execution(
-                self._conn, approval_id=approval_id, decision_id=decision_id,
-                action_id=action_id, capability_id=capability_id,
-                execution_id=execution_id,
-                active_policy_version=_require_policy_version(evaluation),
-            )
-            append_audit_event(
-                self._conn, event_type="approval_authorization_consumed",
-                actor_type="system", actor_id=self._executor_id, action_id=action_id,
-                decision_id=decision_id, escalation_id=approval_id,
-                execution_id=execution_id,
-                metadata={"audit_schema_version": "1.0", **consumed.audit_summary()},
-            )
+            consumed = consume_and_authorize(
+                self._conn, execution_id=execution_id,
+                active_policy_version=policy_version,
+                capability_id=capability_id, actor=actor.actor_id,
+                audit_actor_id=self._executor_id, request_id=request_id,
+            ).consumed
         return execution_id, self._issue(assessment, evaluation, action_id, decision_id,
                                          consumed_approval=consumed)
 

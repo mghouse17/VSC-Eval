@@ -22,6 +22,7 @@ import httpx
 from voscus_sdk.config import ClientConfig
 from voscus_sdk.exceptions import (
     VoscusConnectionError,
+    VoscusInvalidResponseError,
     VoscusTimeoutError,
     map_error,
 )
@@ -245,7 +246,18 @@ class HttpTransport:
 
     @staticmethod
     def _parse_success(response: httpx.Response, ctx: RequestContext) -> TransportResponse:
-        body = _safe_json(response)
+        # response.json() DIRECTLY, not _safe_json: that helper collapses three
+        # different situations into one None — undecodable JSON, an empty body,
+        # and a valid JSON `null`. Only the first two are malformed, and a
+        # success status that cannot be decoded is an outage condition, never a
+        # quietly empty result. _safe_json remains correct on the ERROR path,
+        # where degrading to None still lets map_error classify a bodyless 502.
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise VoscusInvalidResponseError(
+                "The Voscus API returned an invalid response"
+            ) from exc
         request_id = None
         if isinstance(body, Mapping):
             raw_rid = body.get("request_id")

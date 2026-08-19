@@ -16,6 +16,7 @@ from typing import Any, Mapping
 from voscus.guarded_shell.errors import InvalidRequestError
 
 __all__ = [
+    "ShellOperation",
     "InterpreterMode",
     "StdinMode",
     "TerminationStatus",
@@ -50,6 +51,20 @@ DANGEROUS_ENV_VARS: frozenset[str] = frozenset(
      "NODE_OPTIONS", "JAVA_TOOL_OPTIONS", "BASH_ENV", "ENV", "PROMPT_COMMAND",
      "COMSPEC", "PATHEXT", "GIT_SSH_COMMAND", "SSH_ASKPASS"}
 )
+
+
+class ShellOperation(str, Enum):
+    """The guarded shell operations.
+
+    Exactly one today. It exists as an enum for the same reason
+    ``FilesystemOperation``, ``GitOperation`` and ``GitHubOperation`` do: the
+    Phase 1 action catalog is validated against the canonical operation sets, and
+    a family whose set lives only in an inline string comparison at the HTTP
+    boundary cannot be validated at all — it would have to be hand-maintained in
+    the catalog, which is exactly what the contract forbids.
+    """
+
+    RUN = "run"
 
 
 class InterpreterMode(str, Enum):

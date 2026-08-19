@@ -80,7 +80,7 @@ def test_execution_id_is_queryable_not_only_metadata(conn):
     ex = ExecutionService(conn)
     execution = ex.create_execution_checked(
         action_id=action_id, decision_id=decision_id, executor_type="t",
-        executor_id="e", request_id="req_1",
+        executor_id="e", request_id="req_1", idempotency_key="idem-audit-v2-1",
     ).execution
     rows = conn.execute(
         "SELECT event_type FROM audit_log WHERE execution_id = ?",
@@ -705,7 +705,7 @@ def test_metadata_still_carries_execution_id_for_historical_readers(conn):
 
     execution = ExecutionService(conn).create_execution_checked(
         action_id=action_id, decision_id=decision_id, executor_type="t",
-        executor_id="e", request_id="req_1",
+        executor_id="e", request_id="req_1", idempotency_key="idem-audit-v2-2",
     ).execution
     row = conn.execute(
         "SELECT metadata_json FROM audit_log WHERE execution_id = ?",

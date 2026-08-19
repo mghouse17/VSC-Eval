@@ -5,6 +5,8 @@ hold regardless of action content. They are separate from behavioral tests
 so that regressions in security controls are immediately visible.
 """
 
+import uuid
+
 import pytest
 
 from tests.factories import make_action_dict, make_policy_set, make_rule
@@ -33,7 +35,10 @@ def _action_payload(agent_id: str = "test-agent", **overrides):
 
 
 def _decision_headers(api_key: str = "agent-key"):
-    return {"X-Voscus-API-Key": api_key}
+    return {
+        "X-Voscus-API-Key": api_key,
+        "Idempotency-Key": f"idem-{uuid.uuid4()}",
+    }
 
 
 def _admin_headers(admin_key: str = "admin-secret"):

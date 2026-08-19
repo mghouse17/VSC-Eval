@@ -18,9 +18,13 @@ from __future__ import annotations
 
 import sqlite3
 
-from voscus.approvals.authorization import consume_approval_for_execution
-from voscus.db.execution_service import ExecutionService
-from voscus.db.store import append_audit_event
+from voscus.approvals.authorization import (
+    ApprovalAlreadyConsumedError,
+    ApprovalAuthorizationError,
+    recover_consumed_approval,
+)
+from voscus.db.execution_authorization import consume_and_authorize
+from voscus.db.execution_service import ExecutionCreationResult, ExecutionService
 from voscus.domain_model.enums import ExecutionStatus
 from voscus.retry_safe.errors import ExecutionReplayConflictError
 from voscus.retry_safe.models import (
@@ -33,19 +37,20 @@ from voscus.retry_safe.models import (
 __all__ = ["claim_execution"]
 
 
-def claim_execution(
+def _create_claim(
     conn: sqlite3.Connection, request: ExecutionClaimRequest
-) -> ExecutionClaim:
-    """Create and authorize one execution row, or replay an existing claim.
+) -> ExecutionCreationResult:
+    """Insert (or idempotently replay) the execution row. No authorization.
 
-    The single scalar-only claim primitive. Both the ordinary (non-retried) path
-    and the retried approval path go through it, so their metadata, replay
-    handling and authorization ordering cannot drift apart.
+    The create half is shared by the ordinary and approval-consuming claims so
+    their metadata, fingerprint inputs and replay handling cannot drift apart.
+    Only the authorization half differs, because only one of them spends an
+    approval.
     """
     if type(request) is not ExecutionClaimRequest:  # pylint: disable=unidiomatic-typecheck
         raise TypeError("claim_execution requires an exact ExecutionClaimRequest")
     executions = ExecutionService(conn)
-    created = executions.create_execution_checked(
+    return executions.create_execution_checked(
         action_id=request.action_id,
         decision_id=request.decision_id,
         approval_id=request.approval_id,
@@ -63,6 +68,22 @@ def claim_execution(
         },
         actor=request.actor_id,
     )
+
+
+def claim_execution(
+    conn: sqlite3.Connection, request: ExecutionClaimRequest
+) -> ExecutionClaim:
+    """Create and authorize one execution row, or replay an existing claim.
+
+    The ordinary (ALLOW/WARN) path. A replayed row that is already AUTHORIZED is
+    a valid claim replay and is deliberately NOT transitioned again — re-running
+    the transition would fail the matrix and turn a benign duplicate into an
+    error. Approval-consuming claims go through ``_approval_claim_attempt``,
+    which cannot share this replay rule because it must also prove the approval
+    is bound to this very execution.
+    """
+    executions = ExecutionService(conn)
+    created = _create_claim(conn, request)
     execution = created.execution
     if not created.replayed:
         executions.authorize_execution(
@@ -84,38 +105,72 @@ def _approval_claim_attempt(
 ) -> ApprovalClaim:
     """One attempt at the atomic approval-consuming execution claim.
 
-    ORDER IS LOAD-BEARING, and not the intuitive one:
+    ORDER IS LOAD-BEARING, and it is the reverse of what it once was:
 
-        create execution -> authorize execution -> consume approval -> audit
+        create execution -> consume approval -> authorize execution -> audit
 
-    Consumption is last because ``escalations.authorization_execution_id`` has a
-    foreign key to ``executions``: the row must exist before consumption can name
-    it. The caller's transaction makes all four atomic, so an approval is never
-    spent without an execution and never re-spendable after one.
+    Consumption used to run last, because
+    ``escalations.authorization_execution_id`` has a foreign key to
+    ``executions`` and the row must exist before consumption can name it. It
+    still must — but the row is created here, first, so consuming next is legal.
+    Consuming BEFORE the transition is what lets migration 030's trigger verify
+    the binding at the moment the status becomes ``authorized``; a database-level
+    defense cannot check a row that has not been written yet.
 
     Retrying this is safe precisely because it is all-or-nothing: a contended
     attempt rolls back completely, and the single-use consumption CAS means a
     second attempt either claims cleanly or fails loudly.
     """
-    claim = claim_execution(conn, request.execution)
-    consumed = consume_approval_for_execution(
+    created = _create_claim(conn, request.execution)
+    execution = created.execution
+    if created.replayed:
+        if execution.status is not ExecutionStatus.AUTHORIZED:
+            raise ExecutionReplayConflictError(
+                f"execution replay is already {execution.status.value}"
+            )
+        # A replayed AUTHORIZED row must already own the approval it claims;
+        # anything else would report someone else's authorization as this one.
+        # recover_consumed_approval rather than the bare binding check, because
+        # the caller mints a capability from this result: it adds the same
+        # "never re-issue after dispatch" and "never mint from an Execution API
+        # authorization marker" rules the crash-window recovery applies.
+        recovered = recover_consumed_approval(
+            conn,
+            approval_id=request.execution.approval_id,
+            decision_id=request.execution.decision_id,
+            action_id=request.execution.action_id,
+            active_policy_version=request.active_policy_version,
+        )
+        if recovered is None:
+            raise ApprovalAuthorizationError(
+                f"execution {execution.execution_id!r} replayed as authorized but "
+                f"approval {request.execution.approval_id!r} is unspent"
+            )
+        consumed, bound_execution_id = recovered
+        if bound_execution_id != execution.execution_id:
+            raise ApprovalAlreadyConsumedError(
+                f"approval {request.execution.approval_id!r} authorized execution "
+                f"{bound_execution_id!r}, not {execution.execution_id!r}"
+            )
+        return ApprovalClaim(
+            execution_id=execution.execution_id, consumed=consumed
+        )
+    authorization = consume_and_authorize(
         conn,
-        approval_id=request.execution.approval_id,
-        decision_id=request.execution.decision_id,
-        action_id=request.execution.action_id,
-        capability_id=request.execution.capability_id,
-        execution_id=claim.execution_id,
+        execution_id=execution.execution_id,
         active_policy_version=request.active_policy_version,
+        capability_id=request.execution.capability_id,
+        actor=request.execution.actor_id,
+        audit_actor_id=request.execution.executor_id,
+        request_id=request.execution.request_id,
     )
-    append_audit_event(
-        conn,
-        event_type="approval_authorization_consumed",
-        actor_type="system",
-        actor_id=request.execution.executor_id,
-        action_id=request.execution.action_id,
-        decision_id=request.execution.decision_id,
-        escalation_id=request.execution.approval_id,
-        execution_id=claim.execution_id,
-        metadata={"audit_schema_version": "1.0", **consumed.audit_summary()},
+    if authorization.consumed is None:
+        # Unreachable: a non-ESCALATE decision raises inside the service before
+        # this point. Never fabricate a claim whose approval was not spent.
+        raise ApprovalAuthorizationError(
+            f"execution {execution.execution_id!r} authorized without consuming "
+            f"approval {request.execution.approval_id!r}"
+        )
+    return ApprovalClaim(
+        execution_id=execution.execution_id, consumed=authorization.consumed
     )
-    return ApprovalClaim(execution_id=claim.execution_id, consumed=consumed)

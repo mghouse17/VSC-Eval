@@ -153,7 +153,7 @@ class VoscusClient:  # pylint: disable=too-many-instance-attributes
         *,
         session_id: str | None = None,
         run_id: str | None = None,
-        idempotency_key: str | None = None,
+        idempotency_key: str,
         project_id: str | None = None,
     ) -> EvaluationResponse:
         """Delegate to :meth:`decisions.request` (live ``POST /decisions``)."""
@@ -180,7 +180,7 @@ class VoscusClient:  # pylint: disable=too-many-instance-attributes
         approval_id: str | None = None,
         external_execution_id: str | None = None,
         metadata: Mapping[str, Any] | None = None,
-        idempotency_key: str | None = None,
+        idempotency_key: str,
     ) -> Execution:
         """Delegate to the live leased :meth:`executions.report_started` flow."""
         return self.executions.report_started(

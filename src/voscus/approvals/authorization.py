@@ -70,6 +70,7 @@ __all__ = [
     "assert_action_matches_approved",
     "verify_approval_is_authorizable",
     "consume_approval_for_execution",
+    "assert_consumed_binding",
     "recover_consumed_approval",
     "ApprovalCapabilityUnrecoverableError",
     "supersede_approval",
@@ -570,8 +571,99 @@ class ApprovalCapabilityUnrecoverableError(ApprovalAuthorizationError):
 # already durably granted.
 _RECOVERABLE_EXECUTION_STATUS: Final[str] = "authorized"
 
+# Connector capability identifiers. Only an identifier minted by a connector's
+# capability chain carries this prefix; the Execution HTTP API records an
+# ``api_authorization_*`` marker instead, because no bearer token is minted
+# there. See :func:`recover_consumed_approval` for why the distinction is
+# load-bearing rather than cosmetic.
+_CAPABILITY_ID_PREFIX: Final[str] = "cap_"
 
-def recover_consumed_approval(  # pylint: disable=too-many-arguments
+
+def assert_consumed_binding(  # pylint: disable=too-many-arguments
+    conn: sqlite3.Connection,
+    *,
+    approval_id: str,
+    decision_id: str,
+    action_id: str,
+    active_policy_version: str,
+    expected_execution_id: str | None,
+) -> ConsumedApproval:
+    """Re-apply every authorization check to an ALREADY-consumed approval.
+
+    Both entry points into a spent approval share this ladder, so neither can
+    drift from the checks that granting the authority in the first place
+    applied: :func:`recover_consumed_approval` (capability re-mint after a crash)
+    and the execution-authorization service (idempotent re-authorization of the
+    Execution the approval is already bound to).
+
+    ``expected_execution_id`` is REQUIRED and nullable rather than defaulted, so
+    a caller cannot forget the final comparison by omission. Pass the Execution
+    that must own this binding, or ``None`` to accept whatever the row records
+    (the discovery case, used when the caller is asking *which* Execution won).
+
+    WHAT THIS DOES NOT CHECK is the bound execution's status. Whether re-granting
+    is safe depends on what the caller intends to do with the result — re-minting
+    a bearer token is only safe before dispatch, while re-reporting an existing
+    authorization is safe whenever the Execution is still AUTHORIZED. Each caller
+    establishes that itself before calling.
+
+    Returns the re-derived :class:`ConsumedApproval`. Raises the specific
+    :class:`ApprovalAuthorizationError` subclass on the first failed check.
+    """
+    row = _load_row(conn, approval_id)
+    if row is None:
+        raise ApprovalNotAuthorizableError(f"no approval {approval_id!r}")
+    if row["authorization_consumed_at"] is None:
+        raise ApprovalNotAuthorizableError(
+            f"approval {approval_id!r} is not consumed"
+        )
+    if row["authorization_superseded_at"] is not None:
+        raise ApprovalSupersededError(
+            f"approval was superseded: {row['authorization_superseded_reason']}"
+        )
+    # Binding and policy still have to hold: this re-grants authority, so it
+    # applies every check that granting it in the first place would.
+    if row["decision_id"] != decision_id:
+        raise ApprovalBindingMismatchError("approval belongs to a different decision")
+    _require_action_binding(row, action_id)
+    if row["identity_source"] != AUTHENTICATED_IDENTITY_SOURCE:
+        raise ApprovalProvenanceError(
+            f"reviewer provenance is {row['identity_source']!r}; only "
+            f"{AUTHENTICATED_IDENTITY_SOURCE!r} may authorize an execution"
+        )
+    if not active_policy_version or row["policy_version"] != active_policy_version:
+        raise ApprovalPolicyMismatchError(
+            "the policy changed since this approval was consumed; its authority "
+            "cannot be re-issued"
+        )
+    if expected_execution_id is not None and (
+        row["authorization_execution_id"] != expected_execution_id
+    ):
+        raise ApprovalBindingMismatchError(
+            "the approval is bound to a different execution"
+        )
+    execution_id = row["authorization_execution_id"]
+    capability_id = row["authorization_capability_id"]
+    if not execution_id or not capability_id:
+        # The CHECK constraint on escalations makes this unreachable; treated as
+        # unrecoverable rather than assumed away.
+        raise ApprovalCapabilityUnrecoverableError(
+            "the approval is consumed but records no execution or capability"
+        )
+    return ConsumedApproval(
+        _CONSTRUCTION_TOKEN,
+        approval_id=approval_id,
+        decision_id=decision_id,
+        action_id=action_id,
+        reviewer=str(row["reviewer"]),
+        identity_source=str(row["identity_source"]),
+        capability_id=str(capability_id),
+        execution_id=str(execution_id),
+        consumed_at=str(row["authorization_consumed_at"]),
+    )
+
+
+def recover_consumed_approval(
     conn: sqlite3.Connection,
     *,
     approval_id: str,
@@ -602,76 +694,59 @@ def recover_consumed_approval(  # pylint: disable=too-many-arguments
 
     The re-issued token carries the ORIGINAL ``capability_id`` recorded at
     consumption, so the escalation row, the execution metadata and the
-    capability continue to name the same thing.
+    capability continue to name the same thing. That is also why an approval
+    consumed through the Execution HTTP API is NOT recoverable here: it recorded
+    an ``api_authorization_*`` marker, never a connector capability, and turning
+    that marker into a bearer token would mint authority the API deliberately
+    never issued.
 
     Returns ``(consumed_approval, execution_id)`` when recovery applies, or
     ``None`` when this approval was never consumed (the caller should claim
     normally). Raises when the approval was consumed but is unrecoverable.
     """
-    row = _load_row(conn, approval_id)
-    if row is None:
+    probe = _load_row(conn, approval_id)
+    if probe is None:
         raise ApprovalNotAuthorizableError(f"no approval {approval_id!r}")
-    if row["authorization_consumed_at"] is None:
+    if probe["authorization_consumed_at"] is None:
         return None  # never spent: the caller claims normally
 
-    if row["authorization_superseded_at"] is not None:
-        raise ApprovalSupersededError(
-            f"approval was superseded: {row['authorization_superseded_reason']}"
-        )
-    # Binding and policy still have to hold: recovery re-issues authority, so it
-    # applies every check that granting it in the first place would.
-    if row["decision_id"] != decision_id:
-        raise ApprovalBindingMismatchError("approval belongs to a different decision")
-    _require_action_binding(row, action_id)
-    if row["identity_source"] != AUTHENTICATED_IDENTITY_SOURCE:
-        raise ApprovalProvenanceError(
-            f"reviewer provenance is {row['identity_source']!r}; only "
-            f"{AUTHENTICATED_IDENTITY_SOURCE!r} may authorize an execution"
-        )
-    if not active_policy_version or row["policy_version"] != active_policy_version:
-        raise ApprovalPolicyMismatchError(
-            "the policy changed since this approval was consumed; its authority "
-            "cannot be re-issued"
-        )
+    consumed = assert_consumed_binding(
+        conn,
+        approval_id=approval_id,
+        decision_id=decision_id,
+        action_id=action_id,
+        active_policy_version=active_policy_version,
+        # Recovery DISCOVERS which execution won rather than asserting one.
+        expected_execution_id=None,
+    )
 
-    execution_id = row["authorization_execution_id"]
-    capability_id = row["authorization_capability_id"]
-    if not execution_id or not capability_id:
-        # The CHECK constraint on escalations makes this unreachable; treated as
-        # unrecoverable rather than assumed away.
+    if not consumed.capability_id.startswith(_CAPABILITY_ID_PREFIX):
+        # An Execution HTTP API authorization records a marker, not a capability.
+        # Re-minting from it would create a bearer token for an authorization
+        # that never had one — the API grants no capability by design.
         raise ApprovalCapabilityUnrecoverableError(
-            "the approval is consumed but records no execution or capability"
+            f"approval records {consumed.capability_id!r}, which is not a "
+            f"connector capability ({_CAPABILITY_ID_PREFIX!r} prefix): it was "
+            "authorized through the Execution API and has no capability to re-issue"
         )
 
     status_row = conn.execute(
-        "SELECT status FROM executions WHERE execution_id = ?", (execution_id,)
+        "SELECT status FROM executions WHERE execution_id = ?",
+        (consumed.execution_id,),
     ).fetchone()
     if status_row is None:
         raise ApprovalCapabilityUnrecoverableError(
-            f"approval names execution {execution_id!r}, which does not exist"
+            f"approval names execution {consumed.execution_id!r}, which does not exist"
         )
     status = status_row[0]
     if status != _RECOVERABLE_EXECUTION_STATUS:
         raise ApprovalCapabilityUnrecoverableError(
-            f"execution {execution_id!r} is {status!r}, not "
+            f"execution {consumed.execution_id!r} is {status!r}, not "
             f"{_RECOVERABLE_EXECUTION_STATUS!r}: it may already have dispatched, "
             "so its capability must not be re-issued"
         )
 
-    return (
-        ConsumedApproval(
-            _CONSTRUCTION_TOKEN,
-            approval_id=approval_id,
-            decision_id=decision_id,
-            action_id=action_id,
-            reviewer=str(row["reviewer"]),
-            identity_source=str(row["identity_source"]),
-            capability_id=str(capability_id),
-            execution_id=str(execution_id),
-            consumed_at=str(row["authorization_consumed_at"]),
-        ),
-        str(execution_id),
-    )
+    return (consumed, consumed.execution_id)
 
 
 def supersede_approval(

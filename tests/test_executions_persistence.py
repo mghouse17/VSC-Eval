@@ -66,6 +66,7 @@ def test_create_persists_across_new_connection(tmp_path):
     execution = svc.create_execution(
         action_id=action_id, decision_id=decision_id,
         executor_type="claude_code", executor_id="tool-1", request_id="r1",
+        idempotency_key="idem-persist-record",
         metadata={"k": "v"},
     )
     conn.close()
@@ -87,6 +88,7 @@ def test_all_transitions_persist_with_timestamps(tmp_path):
     execution = svc.create_execution(
         action_id=action_id, decision_id=decision_id,
         executor_type="claude_code", executor_id="tool-1", request_id="r1",
+        idempotency_key="idem-persist-outcome",
     )
     eid = execution.execution_id
     svc.authorize_execution(eid)
@@ -113,11 +115,15 @@ def test_retry_lineage_persists(tmp_path):
     original = svc.create_execution(
         action_id=action_id, decision_id=decision_id,
         executor_type="claude_code", executor_id="tool-1", request_id="r1",
+        idempotency_key="idem-persist-retry-root",
     )
     svc.authorize_execution(original.execution_id)
     svc.start_execution(original.execution_id)
     svc.fail_execution(original.execution_id, failure_code="tool_error")
-    retry = svc.create_retry(original.execution_id, request_id="r-retry")
+    retry = svc.create_retry(
+        original.execution_id, request_id="r-retry",
+        idempotency_key="idem-persist-retry-child",
+    )
     conn.close()
 
     loaded = ExecutionService(connect_db(str(db_path))).get_execution(retry.execution_id)
@@ -176,6 +182,7 @@ def test_create_execution_return_type_unchanged(tmp_path):
     result = svc.create_execution(
         action_id=action_id, decision_id=decision_id,
         executor_type="claude_code", executor_id="tool-1", request_id="r1",
+        idempotency_key="idem-return-type",
     )
     assert isinstance(result, Execution)
     conn.close()
@@ -194,6 +201,7 @@ def test_failed_audit_write_rolls_back_creation(tmp_path, monkeypatch):
         svc.create_execution(
             action_id=action_id, decision_id=decision_id,
             executor_type="claude_code", executor_id="tool-1", request_id="r1",
+            idempotency_key="idem-audit-rollback",
         )
     monkeypatch.undo()
 

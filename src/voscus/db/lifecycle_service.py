@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any, Mapping
 
@@ -12,7 +11,7 @@ from voscus.db import domain_store
 from voscus.db.operation_ledger import normalize_project_scope
 from voscus.db.serialization import dumps_json
 from voscus.db.store import append_audit_event
-from voscus.db.txn import owned_transaction, transaction_is_owned
+from voscus.db.txn import immediate_transaction
 from voscus.domain_model.action import ActorRef
 from voscus.domain_model.enums import (
     ActorType,
@@ -54,17 +53,6 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-@contextmanager
-def _immediate_transaction(conn: sqlite3.Connection):
-    """Serialize claim-before-create while composing with an existing owner."""
-    if transaction_is_owned(conn):
-        yield
-        return
-    with owned_transaction(conn):
-        conn.execute("BEGIN IMMEDIATE")
-        yield
-
-
 class SessionRunLifecycleService:
     """Sole writer for agent-owned API Session and Run records."""
 
@@ -80,7 +68,7 @@ class SessionRunLifecycleService:
         fingerprint = _fingerprint(
             "start_session", {"agent_name": agent_name, "metadata": dict(metadata)},
         )
-        with _immediate_transaction(self._conn):
+        with immediate_transaction(self._conn):
             existing = self._conn.execute(
                 """SELECT session_id, create_fingerprint FROM sessions
                    WHERE owner_agent_id = ? AND project_scope = ?
@@ -146,7 +134,7 @@ class SessionRunLifecycleService:
                 "session_id": session_id, "status": status.value, "summary": summary,
             },
         )
-        with _immediate_transaction(self._conn):
+        with immediate_transaction(self._conn):
             row = self._owned_session_row(session_id, agent_id, scope)
             self._check_completion_key(
                 "sessions", "session_id", row, session_id, agent_id, scope,
@@ -197,7 +185,7 @@ class SessionRunLifecycleService:
                 "metadata": dict(metadata),
             },
         )
-        with _immediate_transaction(self._conn):
+        with immediate_transaction(self._conn):
             session_row = self._owned_session_row(session_id, agent_id, scope)
             existing = self._conn.execute(
                 """SELECT run_id, create_fingerprint FROM runs
@@ -279,7 +267,7 @@ class SessionRunLifecycleService:
                 "run_id": run_id, "status": status.value, "summary": summary,
             },
         )
-        with _immediate_transaction(self._conn):
+        with immediate_transaction(self._conn):
             row = self._owned_run_row(run_id, agent_id, scope)
             self._check_completion_key(
                 "runs", "run_id", row, run_id, agent_id, scope,

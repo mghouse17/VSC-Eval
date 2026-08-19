@@ -6,13 +6,16 @@ decides execution state locally. It only builds authenticated requests, parses
 typed responses, and maps errors to a typed exception hierarchy.
 
 ```python
-from voscus_sdk import VoscusClient
+from voscus_sdk import VoscusClient, generate_idempotency_key
 
 with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as client:
     result = client.decisions.evaluate({"action": {...}})   # preview, no persistence
     print(result.decision)                                  # DecisionOutcome.ALLOW
 
-    audited = client.decisions.create({"action": {...}})    # persists an audited record
+    decision_key = generate_idempotency_key()  # retain until response is observed
+    audited = client.decisions.create(
+        {"action": {...}}, idempotency_key=decision_key
+    )                                                       # persists an audited record
     print(audited.request_id)
 ```
 
@@ -20,9 +23,10 @@ with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as 
 - **Auth:** canonical `Authorization: Bearer <api-key>` (the server also still
   accepts the legacy `X-Voscus-API-Key`). Any non-empty key string is accepted in
   v0.1. **The key never appears in `repr`, logs, exceptions, or serialized config.**
-- **Reliability:** per-attempt `X-Request-ID` (`req_<uuidv7>`); one reused
-  `Idempotency-Key` (`idem_<uuidv7>`) across a mutation's retries; exponential
-  backoff with jitter honoring `Retry-After`.
+- **Reliability:** per-attempt `X-Request-ID` (`req_<uuidv7>`); the caller creates
+  and retains one `Idempotency-Key` (`idem_<uuidv7>`) for each persisted Decision
+  or Execution attempt, and the transport reuses it across HTTP retries;
+  exponential backoff with jitter honors `Retry-After`.
 - **Import boundary:** the SDK imports only the standard library and `httpx` —
   never any private `voscus.*` server module — so it can later be extracted to a
   standalone `voscus-sdk` distribution.
@@ -50,15 +54,15 @@ delegates to the canonical resource method below.
 |---|---|---|---|
 | `sessions` | `start / get / complete(…)` — also `client.start_session/complete_session` | `POST/GET/PATCH /sessions[...]` | **Live** — authenticated, project-scoped, persisted, idempotent mutations |
 | `runs` | `start / get / complete(…)` — also `client.start_run/complete_run` | `POST /sessions/{id}/runs`, `GET/PATCH /runs/{id}` | **Live** — authenticated child ownership and immutable terminal state |
-| `decisions` | `create(action, *, idempotency_key=None)` | `POST /decisions` | **Live** — evaluates + persists |
+| `decisions` | `create(action, *, idempotency_key)` | `POST /decisions` | **Live** — evaluates + persists; caller-owned key required |
 | `decisions` | `evaluate(action)` | `POST /evaluate` | **Live** — preview, no persistence |
-| `decisions` | `request(action, *, session_id=None, run_id=None, …)` — also `client.request_decision` | `POST /decisions` | **Live** — composes `create`; exposes derived `requires_approval` |
+| `decisions` | `request(action, *, idempotency_key, session_id=None, run_id=None, …)` — also `client.request_decision` | `POST /decisions` | **Live** — composes `create`; exposes derived `requires_approval` |
 | `approvals` | `wait(approval_id, *, timeout=300.0, poll_interval=2.0)` — also `client.wait_for_approval` | `GET /approvals/{id}` (bounded poll) | **Live** — named operator credential required |
 | `approvals` | `list / get / approve / reject(…)` | `GET`/`POST /approvals[...]` | **Live** — named operator credential required for authorizing resolution |
-| `executions` | `report_started(*, action_id, decision_id, executor_type, executor_id, …)` — also `client.report_execution_started` | create → authorize → claim → start | **Live** — returns an EXECUTING record carrying its lease |
+| `executions` | `report_started(*, action_id, decision_id, executor_type, executor_id, idempotency_key, …)` — also `client.report_execution_started` | create → authorize → claim → start | **Live** — caller-owned key required; returns an EXECUTING record carrying its lease |
 | `executions` | `report_result(execution_id, *, lease, status, …)` — also `client.report_execution_result` | `PATCH /executions/{id}` | **Live** — fenced terminal reporting |
 | `executions` | `claim(execution_id, lease_owner=…) / heartbeat(lease)` | `POST /executions/{id}/lease[...]` | **Live** — authenticated remote-worker ownership |
-| `executions` | `create / get / authorize / start / complete / fail / cancel / confirm_cancelled / mark_timed_out / mark_unknown` | `POST /actions/{id}/executions`, `GET`/`PATCH /executions/{id}` | **Live** |
+| `executions` | `create(…, idempotency_key=…) / get / authorize / start / complete / fail / cancel / confirm_cancelled / mark_timed_out / mark_unknown` | `POST /actions/{id}/executions`, `GET`/`PATCH /executions/{id}` | **Live** — create key required |
 | `executions` | `retry(execution_id, …)` | `POST /executions/{id}/retry` | **Live**; requires an idempotency key |
 | `github` | `execute(typed_operation, idempotency_key=…, project_id=…)` | `POST /github/operations` | **Live** — all seven governed operations; server-owned credential and allowlist |
 | `filesystem` | `execute(FilesystemRead/Write/Delete/Mkdir/Rename/Move, …)` | `POST /filesystem/operations` | **Live** — server-owned workspace and policy; bytes use base64 |
@@ -194,13 +198,71 @@ non-approved statuses, each carrying the `Approval`), and
 `VoscusApprovalWaitTimeoutError` (the client polling deadline — **not** a server
 expiry). Local session/run validation raises `VoscusValidationError`.
 
+### When Voscus cannot answer at all
+
+`VoscusInvalidResponseError` is raised when the server answers but the answer
+cannot be believed — a success status whose body is undecodable, or whose shape
+does not satisfy the model it claims to be, **including a list envelope that is
+absent or not a list**. A malformed collection therefore raises rather than
+returning `[]`: an empty list is indistinguishable from "nothing pending", and
+inferring it from an unparseable response is precisely the silent inference the
+outage contract forbids.
+
+It is deliberately **not** a `VoscusValidationError`. That class means *you* sent
+something invalid, and is what an authoritative `400` produces; this one means
+the server is broken. Treat it as an outage — the same way you treat
+`VoscusConnectionError`, `VoscusTimeoutError`, and `VoscusServiceUnavailableError`.
+
+Full rules — the complete fail-closed condition list, the bounded same-key retry
+contract, the difference between a provably-zero-effect pre-dispatch outage and
+an ambiguous post-dispatch one, and why `/router-health` is not readiness — are
+normative in [`docs/outage-behavior.md`](../../docs/outage-behavior.md).
+
+### An approval is a single-use execution authorization
+
+An approval is **not a reusable permit**: it authorizes at most one Execution.
+Two server codes surface that, mapped by `code` rather than status:
+
+| Code | Exception | Meaning |
+|---|---|---|
+| `approval_already_consumed` | `VoscusApprovalAlreadyConsumedError` | the approval already authorized another Execution |
+| `approval_superseded`, `approval_stale_policy`, `approval_conditions_unsupported`, `approval_provenance_unverified`, `approval_binding_mismatch`, `approval_capability_unrecoverable`, `approval_rejected`, `approval_cancelled`, `approval_not_approved`, `approval_not_authorizable` | `VoscusApprovalNotAuthorizableError` | the approval cannot authorize, for some other reason |
+
+Both subclass `VoscusConflictError` and are never retried — retrying can only
+produce the same answer. `approval_provenance_unverified` arrives with HTTP 403
+but is deliberately **not** `VoscusAuthenticationError`: the API key was
+accepted, and it is the approval that cannot authorize, so re-authenticating is
+not the fix.
+
+**Effect on `report_started`.** Once an approval has authorized an Execution it
+cannot authorize another, so a genuinely new Execution needs a new decision and
+approval. Note which error you actually get:
+
+- calling `report_started` again with a **different** idempotency key is stopped
+  earlier, by attempt linearity — `execution_attempt_conflict`, before approval
+  consumption is ever reached;
+- calling it again with the **same** key returns the same Execution (no second
+  row is created), but the authorize step then reports
+  `invalid_execution_transition` if that Execution has already started. That is
+  not a clean replay of the whole workflow — inspect the Execution with
+  `executions.get(...)` rather than assuming it re-ran;
+- `approval_already_consumed` is what a *different* Execution gets when it tries
+  to authorize against an already-spent approval.
+
 ## Retry semantics
 
 Retryable: connection errors, timeouts, and HTTP `408/429/502/503/504`. Never
-retried: validation, authentication, idempotency-conflict, and
-execution-transition failures. Mutating requests (`POST`/`PATCH`) are retried
+retried: validation, authentication, idempotency-conflict, approval-authorization,
+and execution-transition failures. Mutating requests (`POST`/`PATCH`) are retried
 **only** when an idempotency key is present, so a retry can never duplicate a
 side effect; `GET` is always eligible.
+
+For `decisions.create/request` and `executions.create/report_started/retry`, the
+SDK intentionally does not generate the logical-operation key inside the call.
+Generate it before the first call and persist it across process restarts until an
+authoritative response is observed. Supplying a new key after a lost response is
+not a retry; for an Execution it is rejected as `execution_attempt_conflict` when
+the Decision or retry parent already owns its attempt.
 
 ## Runtime dependency & packaging
 
@@ -246,6 +308,9 @@ voscus_sdk = ["py.typed"]
   decision → execution handoff needs no out-of-band lookup: pass them straight to
   `executions.create(action_id, ExecutionCreateRequest(decision_id=…, …))`. They are
   `None` on `decisions.evaluate` (`POST /evaluate` is preview — nothing is persisted).
+- One Decision owns at most one root Execution, and each Execution owns at most
+  one direct retry child. Create a new Decision for a genuinely new root attempt;
+  do not rotate idempotency keys to retry an existing one.
 - `default_project_id` is applied to the live `executions` resource (and the
   future `approvals` resource). It is intentionally **not** attached to
   `/decisions` or `/evaluate` payloads:

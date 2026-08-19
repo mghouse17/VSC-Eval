@@ -1,0 +1,73 @@
+# Phase 1 repository governance contract.
+#
+# DATA, not documentation. scripts/verify_repository_rules.py compares an
+# exported GitHub ruleset / branch-protection document against this file and
+# fails closed on any divergence. Nothing here writes repository settings.
+#
+# On this account the export cannot be obtained at all: both
+# /repos/{owner}/{repo}/rulesets and /branches/{branch}/protection return
+#   403 "Upgrade to GitHub Pro or make this repository public"
+# because the repository is private on a free plan -- despite the token holding
+# admin:true. That is a PLAN limitation, not a permissions one, and it is why
+# this gate is reported `unavailable` rather than passing or failing.
+version: 1
+
+repository:
+  # The immutable numeric id is the real identity. A rename changes full_name
+  # and would silently re-point a name-only contract at a different repository.
+  id: 1241199640
+  full_name: mghouse17/VoscusMaster
+
+# The branch Phase 1 releases are cut from. `master` is the repository's actual
+# default; there is no `main` branch, which PR4's documentation wrongly assumed.
+release_branch: master
+target_ref: refs/heads/master
+
+rules:
+  require_pull_request: true
+  require_branch_up_to_date: true
+  block_force_push: true
+  block_deletion: true
+  # Any bypass actor at all, administrators included. GitHub models this as a
+  # bypass_actors list; the contract requires it to be empty.
+  allow_bypass: false
+  require_code_owner_review: true
+  required_approving_review_count: 1
+
+# Enforcement must be ACTIVE. A ruleset in `evaluate` mode reports violations
+# without blocking, which is indistinguishable from no protection at merge time.
+required_enforcement: active
+
+# Exactly these three, no more and no fewer. Extra required checks are as much a
+# contract violation as missing ones: they mean the deployed rule is not the one
+# reviewed here.
+required_status_checks:
+  - name: lint-test-build
+    # GitHub Actions' App id. Where an integration id is declared, a check whose
+    # export omits it is reported `unavailable`, never accepted on name alone --
+    # any integration can publish a check with a chosen name.
+    integration_id: 15368
+  - name: docker-containment
+    integration_id: 15368
+  - name: phase1-release-evidence
+    integration_id: 15368
+
+# Paths whose modification requires code-owner review. Every entry must be
+# matched by a pattern in .github/CODEOWNERS, or the requirement could never
+# actually trigger; tests/test_repository_rules.py asserts that coverage.
+code_owner_paths:
+  - .github/workflows/ci.yml
+  - docker-compose.yml
+  - docker-compose.containment.yml
+  - Dockerfile
+  - Dockerfile.agent
+  - containment/nginx.conf
+  - config/phase1_action_surface.yaml
+  - config/phase1_repository_rules.yaml
+  - config/phase1_admission_policy.yaml
+  - scripts/containment_evidence.py
+  - scripts/validate_phase1_containment.py
+  - scripts/release_evidence_manifest.py
+  - scripts/deployment_attestation.py
+  - policies/default.yaml
+  - src/voscus/db/migrations/

@@ -37,3 +37,6 @@ Thumbs.db
 
 # Runtime database artifacts — generated at runtime, never committed
 data/
+
+# Docker acceptance evidence (control-plane outage proof)
+/.docker-evidence/

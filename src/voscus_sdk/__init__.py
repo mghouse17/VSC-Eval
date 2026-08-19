@@ -19,6 +19,8 @@ from voscus_sdk.exceptions import (
     VoscusAPIError,
     VoscusApprovalCancelledError,
     VoscusApprovalError,
+    VoscusApprovalAlreadyConsumedError,
+    VoscusApprovalNotAuthorizableError,
     VoscusApprovalPendingError,
     VoscusApprovalExpiredError,
     VoscusApprovalRejectedError,
@@ -29,8 +31,10 @@ from voscus_sdk.exceptions import (
     VoscusConnectionError,
     VoscusError,
     VoscusExecutionLeaseError,
+    VoscusExecutionAttemptConflictError,
     VoscusExecutionTransitionError,
     VoscusIdempotencyConflictError,
+    VoscusInvalidResponseError,
     VoscusNotFoundError,
     VoscusPolicyNotLoadedError,
     VoscusRateLimitError,
@@ -79,7 +83,7 @@ from voscus_sdk.models.runs import Run, RunStatus
 from voscus_sdk.models.recovery import RecoveryEvidenceObservation, RecoveryOperation
 from voscus_sdk.models.sessions import Session, SessionStatus
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -125,6 +129,7 @@ __all__ = [
     "VoscusConfigError",
     "VoscusTransportError",
     "VoscusConnectionError",
+    "VoscusInvalidResponseError",
     "VoscusTimeoutError",
     "VoscusAPIError",
     "VoscusAuthenticationError",
@@ -134,12 +139,15 @@ __all__ = [
     "VoscusNotFoundError",
     "VoscusConflictError",
     "VoscusIdempotencyConflictError",
+    "VoscusExecutionAttemptConflictError",
     "VoscusExecutionTransitionError",
     "VoscusExecutionLeaseError",
     "VoscusServerError",
     "VoscusServiceUnavailableError",
     "VoscusApprovalError",
     "VoscusApprovalPendingError",
+    "VoscusApprovalAlreadyConsumedError",
+    "VoscusApprovalNotAuthorizableError",
     "VoscusApprovalRejectedError",
     "VoscusApprovalExpiredError",
     "VoscusApprovalCancelledError",
