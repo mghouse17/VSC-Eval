@@ -83,6 +83,51 @@ def test_a_conforming_export_is_accepted():
     assert unavailable == []
 
 
+def test_ruleset_summaries_are_expanded_and_repository_identity_is_bound():
+    detail = {**conforming_ruleset(), "id": 41}
+    endpoints = []
+
+    def fetch_detail(endpoint):
+        endpoints.append(endpoint)
+        return detail
+
+    export = rules._expand_ruleset_summaries(  # pylint: disable=protected-access
+        "mghouse17/VoscusMaster",
+        {
+            "id": CONTRACT["repository"]["id"],
+            "full_name": CONTRACT["repository"]["full_name"],
+        },
+        [{"id": 41, "name": "summary without rules"}],
+        fetch_detail,
+    )
+
+    assert endpoints == ["repos/mghouse17/VoscusMaster/rulesets/41"]
+    assert export["repository"] == CONTRACT["repository"]
+    assert export["rulesets"] == [detail]
+    assert verify(export) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("summaries", "detail"),
+    [
+        ([{"name": "missing id"}], None),
+        ([{"id": 41}, {"id": 41}], {"id": 41}),
+        ([{"id": 41}], {"id": 42}),
+    ],
+)
+def test_ruleset_summary_expansion_rejects_untrustworthy_records(summaries, detail):
+    with pytest.raises(rules.RulesUnavailableError):
+        rules._expand_ruleset_summaries(  # pylint: disable=protected-access
+            "mghouse17/VoscusMaster",
+            {
+                "id": CONTRACT["repository"]["id"],
+                "full_name": CONTRACT["repository"]["full_name"],
+            },
+            summaries,
+            lambda _endpoint: detail,
+        )
+
+
 def test_the_contract_targets_the_branch_that_actually_exists():
     """PR4's docs told operators to protect `main`, which does not exist here.
 
