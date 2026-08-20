@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import FrozenInstanceError
+
+import pytest
 
 from tests.factories import make_action_dict
 from voscus.app import create_app
 from voscus.config import Config
+from voscus.db import domain_store
 from voscus.db.lifecycle_service import SessionRunLifecycleService
 from voscus.db.store import connect_db, initialize_db
+from voscus.domain_model.enums import RunStatus, SessionStatus
+from voscus.domain_model.run import Run
 
 
 class LifecycleConfig(Config):
@@ -246,3 +252,203 @@ def test_decision_is_atomically_linked_to_authenticated_session_and_run():
         headers=_headers(key="key-2", operation_key="cross-agent-decision"),
     )
     assert cross_agent.status_code == 404
+
+
+# --- docs/phase2-scope.md contract tests -------------------------------------
+#
+# Each test below pins a claim that docs/phase2-scope.md states normatively.
+# If one fails, either the code regressed or the document is now wrong — fix
+# both together, never just the test.
+
+
+def test_multiple_runs_are_running_concurrently_in_one_session(tmp_path):
+    """phase2-scope.md §4: multiple distinct Runs may be RUNNING at once within
+    one Session. start_run gates only on the parent Session being active; it
+    must not count, cap, or serialize sibling runs. Submission is concurrent to
+    prove distinct idempotency keys are not collapsed into one another."""
+    db_path = str(tmp_path / "concurrent-runs.db")
+    seed = connect_db(db_path)
+    initialize_db(seed)
+    seed.close()
+
+    opening = connect_db(db_path)
+    try:
+        session, created = SessionRunLifecycleService(opening).start_session(
+            agent_id="agent-1", project_scope="project-1", agent_name="codex",
+            metadata={}, operation_key="concurrent-parent",
+        )
+        assert created
+        opening.commit()
+    finally:
+        opening.close()
+
+    def start_once(index):
+        conn = connect_db(db_path)
+        try:
+            run, was_created = SessionRunLifecycleService(conn).start_run(
+                session.session_id, agent_id="agent-1", project_scope="project-1",
+                objective=f"stage-{index}", metadata={},
+                operation_key=f"concurrent-run-{index}",
+            )
+            conn.commit()
+            return run.run_id, run.status, was_created
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(start_once, range(4)))
+
+    assert len({run_id for run_id, _status, _created in results}) == 4
+    assert all(created for _run_id, _status, created in results)
+    assert {status for _run_id, status, _created in results} == {RunStatus.RUNNING}
+
+    verify = connect_db(db_path)
+    try:
+        still_running = verify.execute(
+            "SELECT COUNT(*) FROM runs WHERE session_id = ? AND status = 'running'",
+            (session.session_id,),
+        ).fetchone()[0]
+        assert still_running == 4, "sibling runs must remain concurrently RUNNING"
+    finally:
+        verify.close()
+
+
+def test_no_phase2_path_produces_pending_but_the_value_stays_reserved(tmp_path):
+    """phase2-scope.md §7: every Session is created active and every Run is
+    created running — no Phase 2 writer emits PENDING. The value is retained as
+    a reserved schema_version 1.0 compatibility state, so the enums and the
+    CHECK constraints must still accept it."""
+    client = _app().test_client()
+    session = client.post(
+        "/sessions", json={"agent_name": "codex"},
+        headers=_headers(operation_key="pending-session"),
+    ).get_json()
+    assert session["status"] == "active"
+    run = client.post(
+        f"/sessions/{session['session_id']}/runs", json={"objective": "work"},
+        headers=_headers(operation_key="pending-run"),
+    ).get_json()
+    assert run["status"] == "running"
+    assert run["started_at"] is not None, "runs are created already started"
+
+    conn = connect_db(str(tmp_path / "pending.db"))
+    try:
+        initialize_db(conn)
+        service = SessionRunLifecycleService(conn)
+        created_session, _ = service.start_session(
+            agent_id="agent-1", project_scope="project-1", agent_name="codex",
+            metadata={}, operation_key="pending-scan-session",
+        )
+        service.start_run(
+            created_session.session_id, agent_id="agent-1",
+            project_scope="project-1", objective="work", metadata={},
+            operation_key="pending-scan-run",
+        )
+        conn.commit()
+        assert conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE status = 'pending'"
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM runs WHERE status = 'pending'"
+        ).fetchone()[0] == 0
+
+        # Reserved, not removed: both enum members survive, and a PENDING run
+        # is still insertable through the domain model and the CHECK constraint.
+        assert SessionStatus.PENDING.value == "pending"
+        assert RunStatus.PENDING.value == "pending"
+        reserved = Run(
+            project_id=created_session.project_id,
+            session_id=created_session.session_id,
+            run_type="agent_task", status=RunStatus.PENDING,
+            initiated_by="agent-1",
+        )
+        domain_store.insert_run(conn, reserved)
+        conn.commit()
+        assert domain_store.load_run(conn, reserved.run_id).status is RunStatus.PENDING
+    finally:
+        conn.close()
+
+
+def test_session_actor_is_never_updated_after_insertion(tmp_path):
+    """phase2-scope.md §3: a Session has exactly one actor and it is immutable.
+    complete_session writes only status/ended_at/failure_*/summary — actor_json
+    must be byte-identical across a terminal transition. Multi-agent sessions
+    are deferred to Phase 6; this test is what makes that deferral safe."""
+    conn = connect_db(str(tmp_path / "actor.db"))
+    try:
+        initialize_db(conn)
+        service = SessionRunLifecycleService(conn)
+        session, _ = service.start_session(
+            agent_id="agent-1", project_scope="project-1", agent_name="codex",
+            metadata={}, operation_key="actor-session",
+        )
+        conn.commit()
+        before = conn.execute(
+            "SELECT actor_json FROM sessions WHERE session_id = ?",
+            (session.session_id,),
+        ).fetchone()["actor_json"]
+
+        service.complete_session(
+            session.session_id, agent_id="agent-1", project_scope="project-1",
+            status=SessionStatus.COMPLETED, summary="done",
+            operation_key="actor-complete",
+        )
+        conn.commit()
+        after = conn.execute(
+            "SELECT actor_json, status FROM sessions WHERE session_id = ?",
+            (session.session_id,),
+        ).fetchone()
+        assert after["status"] == "completed"
+        assert after["actor_json"] == before, "Session.actor must be immutable"
+
+        # The domain object is frozen, so no in-process caller can mutate it.
+        with pytest.raises(FrozenInstanceError):
+            session.actor = None  # type: ignore[misc]
+    finally:
+        conn.close()
+
+
+def test_auto_project_creation_behavior_is_pinned(tmp_path):
+    """phase2-scope.md §5.5 pins CURRENT behavior; it does not endorse it.
+
+    _project_id auto-creates a Project on first use of an unrecognized
+    (agent_id, project_scope) pair. That is an OPEN hardening decision: an
+    authenticated agent can mint Projects implicitly by varying a header, and
+    the resulting Projects carry no meaningful name, description, human owner,
+    or idempotency key. When the Projects API work resolves this, THIS TEST IS
+    EXPECTED TO CHANGE — update it deliberately, alongside §5.5.
+    """
+    conn = connect_db(str(tmp_path / "auto-project.db"))
+    try:
+        initialize_db(conn)
+        service = SessionRunLifecycleService(conn)
+        first, _ = service.start_session(
+            agent_id="agent-1", project_scope="project-1", agent_name="codex",
+            metadata={}, operation_key="auto-1",
+        )
+        conn.commit()
+        project = domain_store.load_project(conn, first.project_id)
+        assert project.name == "Agent API project scope"
+        assert project.created_by == "agent-1"
+        assert project.description is None
+        assert project.metadata["project_scope"] == "project-1"
+
+        # The same (agent, scope) reuses the project rather than minting another.
+        second, _ = service.start_session(
+            agent_id="agent-1", project_scope="project-1", agent_name="codex",
+            metadata={}, operation_key="auto-2",
+        )
+        conn.commit()
+        assert second.project_id == first.project_id
+
+        # A new scope on the SAME credential silently mints a second Project.
+        # This is precisely the behavior §5.5 flags for resolution.
+        third, _ = service.start_session(
+            agent_id="agent-1", project_scope="project-2", agent_name="codex",
+            metadata={}, operation_key="auto-3",
+        )
+        conn.commit()
+        assert third.project_id != first.project_id
+        assert conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 2
+    finally:
+        conn.close()

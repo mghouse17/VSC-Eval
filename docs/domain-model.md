@@ -9,6 +9,12 @@ Implementation lives in `src/voscus/domain_model/`. JSON Schemas live in
 `src/voscus/db/migrations/`, with insert/load primitives in
 `src/voscus/db/domain_store.py`.
 
+For **runtime behavior** — run concurrency, ownership across surfaces,
+sources of truth, and which status values Phase 2 actually produces — see
+`docs/phase2-scope.md`, which takes precedence over this document where the
+two disagree. This document remains authoritative for the frozen
+`schema_version 1.0` field definitions themselves.
+
 This package is strictly **additive** on top of the Phase 0 deterministic
 engine (`voscus.engine`) and its persistence layer (`voscus.db`). Phase 0's
 `Action`, decision/risk/blast-radius/policy engines, database schema, API
@@ -946,12 +952,16 @@ any code path today.
 ### 15.3 Run
 
 ```
-pending ──▶ running ──▶ succeeded
-                    ├──▶ failed
-                    ├──▶ cancelled
-                    └──▶ timed_out
-pending ──▶ cancelled
+running ──▶ succeeded
+        ├──▶ failed
+        ├──▶ cancelled
+        └──▶ timed_out
 ```
+
+Runs are **created directly in `running`** with `started_at` set — see
+`docs/phase2-scope.md` §7. `pending` is a reserved `schema_version 1.0`
+compatibility value that no code path produces; there is consequently no
+`pending → running` or `pending → cancelled` transition to describe.
 
 `completed_at` is required iff status ∈ {succeeded, failed, cancelled,
 timed_out} (`TERMINAL_RUN_STATUSES`) and forbidden otherwise.
