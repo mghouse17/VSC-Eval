@@ -135,7 +135,7 @@ VOSCUS_USE_RELEASE_IMAGES=1 pytest \
 `docker-compose.release-images.yml` preserves every service name, network,
 mount, secret, role and security setting from the effective containment
 topology. It only removes local `build` definitions and selects the reviewed
-backend, agent and nginx artifacts by registry digest. The outage fixture sink
+backend, agent and mirrored nginx artifacts by registry digest. The outage fixture sink
 remains a test-only local build and is never promoted as a production image.
 
 The `docker-containment` CI job enables this mode for pushes and same-repository
@@ -145,9 +145,14 @@ login nor exact-image mode; they run the same required proof through the local
 build path. A trusted post-merge run is therefore the authoritative exact-image
 proof for private packages.
 
-Digest pinning establishes immutable artifact identity; it does not establish
-signature provenance or admission enforcement. Those remain deployment gates
-until a signer and a real admission-controlled target exist.
+Digest pinning establishes immutable artifact identity. The separate
+`sign-release-images.yml` workflow is the only declared signer: from protected
+`master`, it uses GitHub OIDC for keyless Cosign signatures, signs all three
+references in `config/phase1_release_images.json`, immediately verifies the
+exact workflow identity and issuer, and retains the verifier output for 90 days.
+The workflow must actually complete before the signature gate can be verified;
+configuration alone is not a signature. Admission enforcement remains a
+deployment gate until a real controller-backed target exists.
 
 `voscus-agent-sandbox` runs `scripts/containment_probe.py`. It exits successfully
 only if an authenticated typed-SDK session lifecycle reaches the broker through the

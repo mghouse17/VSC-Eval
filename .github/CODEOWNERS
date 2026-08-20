@@ -28,6 +28,7 @@
 /scripts/containment_probe.py           @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza
 /scripts/validate_phase1_containment.py @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza
 /scripts/release_evidence_manifest.py   @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza
+/scripts/release_signing.py             @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza
 /scripts/verify_repository_rules.py     @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza
 /scripts/verify_image_immutability.py   @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza
 /scripts/verify_admission_policy.py     @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza

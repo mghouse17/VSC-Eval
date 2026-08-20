@@ -495,6 +495,7 @@ def test_the_enforcement_source_set_covers_every_required_group():
     """
     required = {
         "config/phase1_action_surface.yaml",
+        "config/phase1_release_images.json",
         "docs/phase1-enforcement-contract.md",
         "docker-compose.yml",
         "docker-compose.containment.yml",
@@ -503,8 +504,10 @@ def test_the_enforcement_source_set_covers_every_required_group():
         "Dockerfile",
         "Dockerfile.agent",
         "scripts/validate_phase1_containment.py",
+        ".github/workflows/sign-release-images.yml",
         "scripts/release_evidence_manifest.py",
         ".github/workflows/ci.yml",
+        "scripts/release_signing.py",
         # The proof MODULES, not only their probes: the assertions live here.
         "scripts/containment_probe.py",
         "tests/test_containment_boundary.py",
@@ -793,6 +796,7 @@ def test_a_non_conforming_topology_verdict_is_refused(tmp_path, damage, match):
 def test_the_new_evidence_sources_are_hashed(tmp_path):
     hashed = {source["file"] for source in _build(tmp_path)["enforcement"]["sources"]}
     assert "scripts/containment_evidence.py" in hashed
+    assert "tests/test_release_signing.py" in hashed
     assert "tests/test_containment_evidence.py" in hashed
     assert "tests/test_release_images.py" in hashed
 

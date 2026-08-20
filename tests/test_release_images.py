@@ -25,7 +25,8 @@ AGENT = (
     "sha256:7ab4d4ea066dcf3583464ee50490cabbe13917bb0439553354fec2f9949d5a00"
 )
 ROUTER = (
-    "nginx@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10"
+    "ghcr.io/mghouse17/voscus-router@"
+    "sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10"
 )
 
 
