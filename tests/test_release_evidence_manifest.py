@@ -496,6 +496,7 @@ def test_the_enforcement_source_set_covers_every_required_group():
     required = {
         "config/phase1_action_surface.yaml",
         "config/phase1_release_images.json",
+        "config/phase1_aws_admission.json",
         "docs/phase1-enforcement-contract.md",
         "docker-compose.yml",
         "docker-compose.containment.yml",
@@ -508,6 +509,9 @@ def test_the_enforcement_source_set_covers_every_required_group():
         "scripts/release_evidence_manifest.py",
         ".github/workflows/ci.yml",
         "scripts/release_signing.py",
+        "infra/aws/admission-hook.yml",
+        "infra/aws/admission_hook/handler.py",
+        "tests/test_aws_ecs_admission.py",
         # The proof MODULES, not only their probes: the assertions live here.
         "scripts/containment_probe.py",
         "tests/test_containment_boundary.py",

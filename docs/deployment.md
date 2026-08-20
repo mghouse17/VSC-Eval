@@ -154,6 +154,21 @@ The workflow must actually complete before the signature gate can be verified;
 configuration alone is not a signature. Admission enforcement remains a
 deployment gate until a real controller-backed target exists.
 
+The selected hosted target is AWS ECS/Fargate. `infra/aws/admission-hook.yml`
+installs an enabled CloudFormation Lambda Hook in `FAIL` mode for every ECS task
+definition create/update, and `config/phase1_aws_admission.json` binds each
+hosted service name to its exact signed GHCR digest. The hook rejects tags,
+wrong digests, unknown or forbidden services, sidecars, malformed requests and
+internal failures. It becomes a security boundary only when workload identities
+are also denied direct ECS task-definition/service mutation and can deploy only
+through the reviewed CloudFormation role. See `infra/aws/README.md` for the
+bootstrap and live negative-evidence procedure.
+
+This is repository-ready infrastructure, not evidence that an AWS account is
+already protected. The first hosted workload also remains blocked on native
+PostgreSQL support: RDS is an application migration, and EFS must never be used
+as a network filesystem for the current SQLite database.
+
 `voscus-agent-sandbox` runs `scripts/containment_probe.py`. It exits successfully
 only if an authenticated typed-SDK session lifecycle reaches the broker through the
 router while direct backend connections, workspace/database/policy mounts, provider

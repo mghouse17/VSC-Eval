@@ -91,7 +91,9 @@ REQUIRED_GITHUB_CRASH_CASES = frozenset(
 # set and the trusted Docker containment/outage proof contract.
 # -6: keyless signature policy, workflow and verifier evidence are now part of
 # the release contract; unsigned or partially covered image sets cannot qualify.
-TEST_CONTRACT_VERSION = "2026.08-phase1-governance-and-attestation-6"
+# -7: the AWS ECS fail-closed admission policy, Hook implementation and
+# bootstrap topology are now part of the hashed deployment contract.
+TEST_CONTRACT_VERSION = "2026.08-phase1-governance-and-attestation-7"
 
 # The contract hash must cover the harness as well as the matrix module: almost
 # all of the behaviour under test lives in the support module, so hashing only
@@ -140,6 +142,7 @@ ENFORCEMENT_SOURCES = (
     "config/phase1_repository_rules.yaml",
     "config/phase1_release_images.json",
     "config/phase1_admission_policy.yaml",
+    "config/phase1_aws_admission.json",
     ".github/CODEOWNERS",
     "scripts/verify_repository_rules.py",
     "scripts/verify_image_immutability.py",
@@ -153,6 +156,10 @@ ENFORCEMENT_SOURCES = (
     ".github/workflows/sign-release-images.yml",
     "tests/test_admission_policy.py",
     "tests/test_deployment_attestation.py",
+    "infra/aws/admission-hook.yml",
+    "infra/aws/admission_hook/handler.py",
+    "infra/aws/README.md",
+    "tests/test_aws_ecs_admission.py",
     # Tooling
     "scripts/validate_phase1_containment.py",
     "tests/test_release_signing.py",

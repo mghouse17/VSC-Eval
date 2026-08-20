@@ -69,6 +69,9 @@ code_owner_paths:
   - scripts/release_signing.py
   - config/phase1_repository_rules.yaml
   - config/phase1_admission_policy.yaml
+  - config/phase1_aws_admission.json
+  - infra/aws/
+  - tests/test_aws_ecs_admission.py
   - tests/test_release_signing.py
   - scripts/containment_evidence.py
   - scripts/validate_phase1_containment.py

@@ -215,6 +215,7 @@ governance contract is machine-readable with a fail-closed verifier:
 | `config/phase1_action_surface.yaml` | `tests/test_action_surface_contract.py` |
 | `config/phase1_repository_rules.yaml` | `scripts/verify_repository_rules.py` |
 | `config/phase1_admission_policy.yaml` | `scripts/verify_admission_policy.py` |
+| `config/phase1_aws_admission.json` | `infra/aws/admission_hook/handler.py` and `tests/test_aws_ecs_admission.py` |
 | image immutability + signatures | `scripts/verify_image_immutability.py` |
 | network and secret controls | `scripts/verify_deployment_controls.py` |
 | deployment attestation | `scripts/deployment_attestation.py` |
@@ -233,7 +234,7 @@ so absence cannot be mistaken for verification.
 | Required checks enforced without bypass | **unavailable** | Same 403. The three checks (`lint-test-build`, `docker-containment`, `phase1-release-evidence`) do run on `master`, but no rule enforces them. |
 | Immutable production images | **repository verified; deployment pending** | `docker-compose.release-images.yml` selects the published backend, agent, and byte-identical GHCR nginx mirror by immutable digest, and the PR4 containment/outage proofs run against that exact set on trusted CI. A real deployment must still attest that it ran the same digests. |
 | Image signatures | **configured; execution pending** | `config/phase1_release_images.json` and `sign-release-images.yml` define one protected-master GitHub OIDC identity and require real Cosign sign+verify for all three digests. The workflow has not completed yet, so no signature is claimed. |
-| Orchestrator admission control | **unavailable** | No admission controller exists. A Compose document cannot establish that a cluster admits only conforming workloads. |
+| Orchestrator admission control | **repository implemented; activation pending** | The AWS ECS CloudFormation Lambda Hook is enabled and fail-closed in the reviewed template, but no real AWS account has yet supplied hook configuration plus direct-ECS-API denial evidence. |
 | Destination egress, cloud metadata, SSH agent, secret store | **unavailable** | Properties of the deployment platform. Docker network membership does **not** establish any of them. |
 | Post-deployment attestation | **local only** | The attestation runs against the local Compose stack and derives the `local-containment` profile, which has a structural ceiling: it can never produce `deployment_verified: true`. |
 
@@ -261,6 +262,9 @@ None of these can be satisfied from this repository, and none is claimed:
 
 - Branch protection or a ruleset on `master` — requires GitHub Pro or a public
   repository.
-- A completed signing-workflow run and a real deployment target that enforces admission of the verified digests.
-- An orchestrator that enforces the admission policy.
+- A completed signing-workflow run covering all three release digests.
+- Deployment of the AWS ECS Lambda Hook, plus IAM/SCP evidence that workload
+  deployers cannot bypass it through direct ECS APIs.
+- Positive and negative live Hook results retained with the AWS account,
+  Region, commit, image digests, policy hash and timestamps.
 - Host- or platform-level egress control, and a secret store with rotation.

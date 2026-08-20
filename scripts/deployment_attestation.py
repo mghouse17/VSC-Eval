@@ -44,6 +44,7 @@ import containment_evidence as evidence  # noqa: E402  pylint: disable=wrong-imp
 import verify_admission_policy as admission  # noqa: E402  pylint: disable=wrong-import-position
 import verify_deployment_controls as controls  # noqa: E402  pylint: disable=wrong-import-position
 import verify_image_immutability as images  # noqa: E402  pylint: disable=wrong-import-position
+import release_signing  # noqa: E402  pylint: disable=wrong-import-position
 import verify_repository_rules as repo_rules  # noqa: E402  pylint: disable=wrong-import-position
 
 SCHEMA_VERSION = "1.0"
@@ -183,6 +184,26 @@ def _gate(status: str, **detail: Any) -> dict[str, Any]:
     return {"status": status, **detail}
 
 
+
+def _verify_signatures(
+    profile: str,
+    image_evidence: Sequence[Mapping[str, Any]],
+    legacy_receipt: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Verify the trusted release set; legacy input can only be shape-checked."""
+    if legacy_receipt is not None:
+        images.validate_receipt(legacy_receipt)
+    if profile != images.PROFILE_PRODUCTION:
+        return {
+            "status": STATUS_UNAVAILABLE, "method": "sigstore",
+            "detail": "local-containment images are not the signed release set",
+            "findings": [], "artifacts": [],
+        }
+    signing_contract = release_signing.load_contract()
+    release_signing.validate_overlay(signing_contract)
+    return images.verify_release_signatures(
+        image_evidence, signing_contract, require_complete=False,
+    )
 def build_attestation(  # pylint: disable=too-many-arguments,too-many-locals
     *,
     commit: str,
@@ -242,7 +263,9 @@ def build_attestation(  # pylint: disable=too-many-arguments,too-many-locals
         image_evidence, profile=profile, project=project,
         source_commit=commit, action_contract_sha256=action_contract_sha256,
     )
-    signature_result = images.verify_signature(signature_receipt)
+    signature_result = _verify_signatures(
+        profile, image_evidence, signature_receipt,
+    )
     admission_result = admission.verify(
         topology_document, running_replicas=running_replicas,
     )
@@ -275,6 +298,8 @@ def build_attestation(  # pylint: disable=too-many-arguments,too-many-locals
         "signature": _gate(
             signature_result["status"], method=signature_result["method"],
             detail=signature_result["detail"],
+            findings=signature_result.get("findings", []),
+            artifacts=signature_result.get("artifacts", []),
         ),
         "admission_policy": _gate(
             admission_result["status"], findings=admission_result["findings"],

@@ -1,0 +1,105 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Phase 1 fail-closed ECS task-definition admission hook. This bootstrap stack
+  contains no Voscus workload and must be installed before workload stacks.
+
+Parameters:
+  HookCodeBucket:
+    Type: String
+    Description: S3 bucket containing the reviewed admission-hook zip.
+  HookCodeKey:
+    Type: String
+    AllowedPattern: '^voscus/admission-hook/[0-9a-f]{64}\.zip$'
+    Description: Content-addressed S3 key for the reviewed hook code.
+  AdmissionPolicyJson:
+    Type: String
+    Description: Exact contents of config/phase1_aws_admission.json.
+  HookAlias:
+    Type: String
+    Default: Voscus::Phase1::EcsImageAdmission
+    AllowedPattern: '^(?!(?i)aws)[A-Za-z0-9]{2,64}::[A-Za-z0-9]{2,64}::[A-Za-z0-9]{2,64}$'
+
+Resources:
+  HookFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: WriteAdmissionLogsOnly
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:*
+
+  HookFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Architectures: [arm64]
+      Code:
+        S3Bucket: !Ref HookCodeBucket
+        S3Key: !Ref HookCodeKey
+      Environment:
+        Variables:
+          VOSCUS_AWS_ADMISSION_POLICY: !Ref AdmissionPolicyJson
+      Handler: handler.handler
+      MemorySize: 128
+      Role: !GetAtt HookFunctionRole.Arn
+      Runtime: python3.12
+      Timeout: 10
+
+  HookInvokerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: hooks.cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeAdmissionHookOnly
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt HookFunction.Arn
+
+  EcsImageAdmissionHook:
+    Type: AWS::CloudFormation::LambdaHook
+    Properties:
+      Alias: !Ref HookAlias
+      ExecutionRole: !GetAtt HookInvokerRole.Arn
+      FailureMode: FAIL
+      HookStatus: ENABLED
+      LambdaFunction: !GetAtt HookFunction.Arn
+      TargetOperations:
+        - RESOURCE
+      TargetFilters:
+        TargetFiltersItems:
+          Actions:
+            - CREATE
+            - UPDATE
+          InvocationPoints:
+            - PRE_PROVISION
+          TargetNames:
+            - AWS::ECS::TaskDefinition
+
+Outputs:
+  HookArn:
+    Value: !GetAtt EcsImageAdmissionHook.HookArn
+  HookFunctionArn:
+    Value: !GetAtt HookFunction.Arn
+

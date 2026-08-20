@@ -19,6 +19,7 @@
 /Dockerfile                             @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza
 /Dockerfile.agent                       @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza
 /containment/                           @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza
+/infra/aws/                             @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza
 
 # Machine-readable enforcement contracts
 /config/                                @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza
