@@ -119,6 +119,56 @@ docker compose \
   up --build
 ```
 
+For local development, keep using the two-file command above: it builds the
+checkout and preserves the project-prefixed image names used by ordinary local
+work. To prove a release candidate against the published artifacts, authenticate
+to GHCR and add the immutable image overlay last:
+
+```bash
+echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+VOSCUS_USE_RELEASE_IMAGES=1 pytest \
+  tests/test_containment_boundary.py \
+  tests/test_control_plane_outage.py \
+  -m docker -vv
+```
+
+`docker-compose.release-images.yml` preserves every service name, network,
+mount, secret, role and security setting from the effective containment
+topology. It only removes local `build` definitions and selects the reviewed
+backend, agent and mirrored nginx artifacts by registry digest. The outage fixture sink
+remains a test-only local build and is never promoted as a production image.
+
+The `docker-containment` CI job enables this mode for pushes and same-repository
+pull requests, grants only `packages: read`, and authenticates with the
+job-scoped `GITHUB_TOKEN`. Pull requests from forks receive neither the package
+login nor exact-image mode; they run the same required proof through the local
+build path. A trusted post-merge run is therefore the authoritative exact-image
+proof for private packages.
+
+Digest pinning establishes immutable artifact identity. The separate
+`sign-release-images.yml` workflow is the only declared signer: from protected
+`master`, it uses GitHub OIDC for keyless Cosign signatures, signs all three
+references in `config/phase1_release_images.json`, immediately verifies the
+exact workflow identity and issuer, and retains the verifier output for 90 days.
+The workflow must actually complete before the signature gate can be verified;
+configuration alone is not a signature. Admission enforcement remains a
+deployment gate until a real controller-backed target exists.
+
+The selected hosted target is AWS ECS/Fargate. `infra/aws/admission-hook.yml`
+installs an enabled CloudFormation Lambda Hook in `FAIL` mode for every ECS task
+definition create/update, and `config/phase1_aws_admission.json` binds each
+hosted service name to its exact signed GHCR digest. The hook rejects tags,
+wrong digests, unknown or forbidden services, sidecars, malformed requests and
+internal failures. It becomes a security boundary only when workload identities
+are also denied direct ECS task-definition/service mutation and can deploy only
+through the reviewed CloudFormation role. See `infra/aws/README.md` for the
+bootstrap and live negative-evidence procedure.
+
+This is repository-ready infrastructure, not evidence that an AWS account is
+already protected. The first hosted workload also remains blocked on native
+PostgreSQL support: RDS is an application migration, and EFS must never be used
+as a network filesystem for the current SQLite database.
+
 `voscus-agent-sandbox` runs `scripts/containment_probe.py`. It exits successfully
 only if an authenticated typed-SDK session lifecycle reaches the broker through the
 router while direct backend connections, workspace/database/policy mounts, provider

@@ -376,3 +376,89 @@ def test_no_cryptographic_verifier_is_installed_on_this_machine():
     """States the environment fact the unavailable statuses above rest on."""
     assert images.CosignAdapter().available() is False
     assert images.NotationAdapter().available() is False
+
+# ---------------------------------------------------------------------------
+# Complete release-set verification
+# ---------------------------------------------------------------------------
+
+
+def signing_contract() -> dict:
+    return {
+        "signing": {
+            "method": "sigstore-keyless",
+            "certificate_identity": "https://github.com/owner/repo/workflow@master",
+            "issuer": "https://token.actions.githubusercontent.com",
+        },
+        "images": [
+            {"artifact": "backend", "reference": "ghcr.io/owner/backend@sha256:" + "1" * 64,
+             "services": ["voscus"]},
+            {"artifact": "agent", "reference": "ghcr.io/owner/agent@sha256:" + "2" * 64,
+             "services": ["voscus-agent-sandbox"]},
+            {"artifact": "router", "reference": "ghcr.io/owner/router@sha256:" + "3" * 64,
+             "services": ["voscus-router"]},
+        ],
+    }
+
+
+def signed_records() -> list[dict]:
+    policy = signing_contract()
+    return [
+        record(service=entry["services"][0], reference=entry["reference"])
+        for entry in policy["images"]
+    ]
+
+
+class _RecordingAdapter(_FakeAdapter):
+    def __init__(self, *, installed=True, returncode=0):
+        super().__init__(installed=installed, returncode=returncode)
+        self.receipts = []
+
+    def verify(self, receipt_document):
+        self.receipts.append(dict(receipt_document))
+        return super().verify(receipt_document)
+
+
+def test_every_release_artifact_is_cryptographically_verified():
+    adapter = _RecordingAdapter()
+    result = images.verify_release_signatures(
+        signed_records(), signing_contract(), adapters={"sigstore": adapter},
+    )
+    assert result["status"] == images.STATUS_VERIFIED
+    assert result["detail"] == "3/3 release artifact signature(s) verified"
+    assert len(adapter.receipts) == 3
+    assert {item["signature"] for item in adapter.receipts} == {
+        entry["reference"] for entry in signing_contract()["images"]
+    }
+    assert all(
+        item["signer_identity"]
+        == signing_contract()["signing"]["certificate_identity"]
+        for item in adapter.receipts
+    )
+
+
+def test_a_missing_release_artifact_fails_even_when_other_signatures_verify():
+    adapter = _RecordingAdapter()
+    result = images.verify_release_signatures(
+        signed_records()[:-1], signing_contract(), adapters={"sigstore": adapter},
+    )
+    assert result["status"] == images.STATUS_FAILED
+    assert any("absent from deployment" in item for item in result["findings"])
+
+
+def test_a_deployed_reference_outside_the_contract_fails():
+    records = signed_records()
+    records[0]["reference"] = "ghcr.io/owner/backend@sha256:" + "9" * 64
+    result = images.verify_release_signatures(
+        records, signing_contract(), adapters={"sigstore": _RecordingAdapter()},
+    )
+    assert result["status"] == images.STATUS_FAILED
+    assert any("not the signed release reference" in item for item in result["findings"])
+
+
+def test_missing_cosign_keeps_the_complete_signature_gate_unavailable():
+    result = images.verify_release_signatures(
+        signed_records(), signing_contract(),
+        adapters={"sigstore": _RecordingAdapter(installed=False)},
+    )
+    assert result["status"] == images.STATUS_UNAVAILABLE
+    assert len(result["artifacts"]) == 3

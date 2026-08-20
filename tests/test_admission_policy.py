@@ -31,7 +31,10 @@ from tests.test_containment_evidence import (  # noqa: E402
 
 POLICY = admission.load_policy()
 ALL_SERVICES = sorted(topology_validator.EXPECTED)
-COMPOSE_FILES = ["docker-compose.yml", "docker-compose.containment.yml"]
+COMPOSE_FILES = [
+    "docker-compose.yml", "docker-compose.containment.yml",
+    "docker-compose.release-images.yml",
+]
 
 
 def topology() -> dict:

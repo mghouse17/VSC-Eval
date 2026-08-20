@@ -16,7 +16,11 @@ import yaml
 
 from scripts import containment_evidence as evidence
 from scripts import containment_probe
-from tests.docker_support import require_docker
+from tests.docker_support import (
+    release_image_compose_args,
+    release_images_enabled,
+    require_docker,
+)
 
 _ROOT = Path(__file__).resolve().parent.parent
 _OVERLAY = _ROOT / "docker-compose.containment.yml"
@@ -602,7 +606,8 @@ def test_contained_agent_runtime_proves_negative_authority(tmp_path):
     project = f"voscus-containment-{uuid4().hex[:8]}"
     base = [
         "docker", "compose", "-f", "docker-compose.yml", "-f",
-        "docker-compose.containment.yml", "--profile", "containment", "-p", project,
+        "docker-compose.containment.yml", *release_image_compose_args(),
+        "--profile", "containment", "-p", project,
     ]
 
     def run(arguments: list[str], timeout: int = 900):
@@ -632,13 +637,15 @@ def test_contained_agent_runtime_proves_negative_authority(tmp_path):
         # Before anything starts: the topology that is about to start.
         _capture_effective_topology(base, env, evidence_dir)
 
-        build = run(
-            [
-                "build", "voscus", "voscus-provider-gateway",
-                "voscus-git-transport", "voscus-agent-sandbox",
-            ]
-        )
-        assert build.returncode == 0, build.stderr[-3000:]
+        image_services = [
+            "voscus", "voscus-provider-gateway", "voscus-git-transport",
+            "voscus-agent-sandbox",
+        ]
+        if release_images_enabled():
+            image_result = run(["pull", *image_services, "voscus-router"])
+        else:
+            image_result = run(["build", *image_services])
+        assert image_result.returncode == 0, image_result.stderr[-3000:]
         up = run(["up", "-d", "--wait", "voscus-router"], timeout=240)
         assert up.returncode == 0, up.stderr[-3000:]
 

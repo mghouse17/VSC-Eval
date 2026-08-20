@@ -330,6 +330,118 @@ def verify_signature(
     return {"status": status, "method": method, "detail": detail}
 
 
+
+def _release_bindings(
+    contract: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], list[Mapping[str, Any]], dict[str, str]]:
+    """Validate and expand the repository-owned release image bindings."""
+    signing = contract.get("signing")
+    entries = contract.get("images")
+    if not isinstance(signing, Mapping) or not isinstance(entries, list):
+        raise ImageEvidenceError("release signing contract is malformed")
+    if signing.get("method") != "sigstore-keyless":
+        raise ImageEvidenceError("release signing method is not sigstore-keyless")
+
+    expected: dict[str, str] = {}
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            raise ImageEvidenceError("release signing image entry is malformed")
+        reference = entry.get("reference")
+        services = entry.get("services")
+        if not isinstance(reference, str) or not isinstance(services, list):
+            raise ImageEvidenceError("release signing image binding is malformed")
+        parse_reference(reference)
+        for service in services:
+            if not isinstance(service, str) or service in expected:
+                raise ImageEvidenceError("release signing service binding is invalid")
+            expected[service] = reference
+    return signing, entries, expected
+
+
+def _release_mapping_findings(
+    expected: Mapping[str, str], observed: Mapping[str, str], require_complete: bool,
+) -> list[str]:
+    findings = [
+        f"{service}: no release signature policy exists"
+        if service not in expected
+        else f"{service}: deployed reference is not the signed release reference"
+        for service, reference in sorted(observed.items())
+        if service not in expected or expected[service] != reference
+    ]
+    if not require_complete:
+        return findings
+    deployed_references = set(observed.values())
+    findings.extend(
+        f"{service}: signed release artifact is absent from deployment"
+        for service in sorted(set(expected) - set(observed))
+        if expected[service] not in deployed_references
+    )
+    return findings
+
+
+def _verify_release_artifacts(
+    entries: Sequence[Mapping[str, Any]], signing: Mapping[str, Any],
+    deployed_references: set[str], adapters: Mapping[str, SignatureAdapter] | None,
+    require_complete: bool,
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    verified_references: set[str] = set()
+    for entry in entries:
+        reference = str(entry["reference"])
+        if reference in verified_references:
+            continue
+        verified_references.add(reference)
+        if not require_complete and reference not in deployed_references:
+            continue
+        _repository, digest = parse_reference(reference)
+        result = verify_signature({
+            "artifact_digest": digest,
+            "signer_identity": signing.get("certificate_identity"),
+            "issuer": signing.get("issuer"),
+            "verification_policy": signing.get("verification_policy") or {},
+            "signature": reference,
+            "method": "sigstore",
+        }, adapters=adapters)
+        results.append({
+            "artifact": entry.get("artifact"), "reference": reference, **result,
+        })
+    return results
+
+
+def verify_release_signatures(
+    image_records: Sequence[Mapping[str, Any]],
+    contract: Mapping[str, Any],
+    *,
+    adapters: Mapping[str, SignatureAdapter] | None = None,
+    require_complete: bool = True,
+) -> dict[str, Any]:
+    """Cryptographically verify the repository-owned signed release set."""
+    signing, entries, expected = _release_bindings(contract)
+    observed = {
+        str(record.get("service")): str(record.get("reference"))
+        for record in image_records
+    }
+    findings = _release_mapping_findings(expected, observed, require_complete)
+    results = _verify_release_artifacts(
+        entries, signing, set(observed.values()), adapters, require_complete,
+    )
+
+    if findings or any(item["status"] == STATUS_FAILED for item in results):
+        status = STATUS_FAILED
+    elif any(item["status"] == STATUS_UNAVAILABLE for item in results):
+        status = STATUS_UNAVAILABLE
+    else:
+        status = STATUS_VERIFIED
+    verified = sum(item["status"] == STATUS_VERIFIED for item in results)
+    return {
+        "status": status,
+        "method": "sigstore",
+        "detail": f"{verified}/{len(results)} release artifact signature(s) verified",
+        "findings": sorted(findings),
+        "artifacts": results,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI over a JSON document holding image evidence and optional receipts."""
     import argparse  # pylint: disable=import-outside-toplevel
@@ -365,7 +477,7 @@ __all__ = [
     "STATUS_VERIFIED", "STATUS_FAILED", "STATUS_UNAVAILABLE",
     "ImageEvidenceError", "parse_reference", "is_immutable_reference",
     "is_published_repository", "derive_profile", "verify_images",
-    "validate_receipt", "verify_signature", "SignatureAdapter",
+    "validate_receipt", "verify_signature", "verify_release_signatures", "SignatureAdapter",
     "CosignAdapter", "NotationAdapter", "ADAPTERS",
     "IMAGE_FIELDS", "RECEIPT_FIELDS",
 ]

@@ -20,6 +20,7 @@ version: 1
 # part of it. The base file alone is the local/development topology and is
 # nonconforming by construction.
 required_compose_files:
+  - docker-compose.release-images.yml
   - docker-compose.yml
   - docker-compose.containment.yml
 required_compose_profile: containment

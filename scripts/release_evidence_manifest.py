@@ -87,7 +87,13 @@ REQUIRED_GITHUB_CRASH_CASES = frozenset(
 # -4: PR5 adds governance, image-immutability, admission and attestation
 # contracts to the hashed source set. An older manifest attests to a
 # strictly smaller configuration and must not be read as evidence for this one.
-TEST_CONTRACT_VERSION = "2026.08-phase1-governance-and-attestation-4"
+# -5: immutable registry image selection is now part of both the hashed source
+# set and the trusted Docker containment/outage proof contract.
+# -6: keyless signature policy, workflow and verifier evidence are now part of
+# the release contract; unsigned or partially covered image sets cannot qualify.
+# -7: the AWS ECS fail-closed admission policy, Hook implementation and
+# bootstrap topology are now part of the hashed deployment contract.
+TEST_CONTRACT_VERSION = "2026.08-phase1-governance-and-attestation-7"
 
 # The contract hash must cover the harness as well as the matrix module: almost
 # all of the behaviour under test lives in the support module, so hashing only
@@ -128,25 +134,35 @@ ENFORCEMENT_SOURCES = (
     # Topology
     "docker-compose.yml",
     "docker-compose.containment.yml",
+    "docker-compose.release-images.yml",
     "containment/nginx.conf",
     "Dockerfile",
     "Dockerfile.agent",
     # Governance and deployment attestation (PR5)
     "config/phase1_repository_rules.yaml",
+    "config/phase1_release_images.json",
     "config/phase1_admission_policy.yaml",
+    "config/phase1_aws_admission.json",
     ".github/CODEOWNERS",
     "scripts/verify_repository_rules.py",
     "scripts/verify_image_immutability.py",
     "scripts/verify_admission_policy.py",
     "scripts/verify_deployment_controls.py",
+    "scripts/release_signing.py",
     "scripts/deployment_attestation.py",
     "scripts/deployment_release_binding.py",
     "tests/test_repository_rules.py",
     "tests/test_image_immutability.py",
+    ".github/workflows/sign-release-images.yml",
     "tests/test_admission_policy.py",
     "tests/test_deployment_attestation.py",
+    "infra/aws/admission-hook.yml",
+    "infra/aws/admission_hook/handler.py",
+    "infra/aws/README.md",
+    "tests/test_aws_ecs_admission.py",
     # Tooling
     "scripts/validate_phase1_containment.py",
+    "tests/test_release_signing.py",
     "scripts/release_evidence_manifest.py",
     ".github/workflows/ci.yml",
     # Containment proof
@@ -154,6 +170,7 @@ ENFORCEMENT_SOURCES = (
     "scripts/containment_evidence.py",
     "tests/test_containment_boundary.py",
     "tests/test_containment_evidence.py",
+    "tests/test_release_images.py",
     # PR3 outage proof
     "scripts/control_plane_outage_probe.py",
     "scripts/outage_effect_sink.py",

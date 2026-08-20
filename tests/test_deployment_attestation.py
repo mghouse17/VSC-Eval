@@ -170,7 +170,7 @@ def test_the_local_ceiling_holds_even_when_every_gate_is_verified(
                            "failures": [], "unavailable": []},
     )
     monkeypatch.setattr(
-        attest.images, "verify_signature",
+        attest, "_verify_signatures",
         lambda *_a, **_k: {"status": attest.STATUS_VERIFIED, "method": "sigstore",
                            "detail": "ok"},
     )

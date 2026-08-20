@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "repository": "mghouse17/VoscusMaster",
+  "release_branch": "master",
+  "signing": {
+    "method": "sigstore-keyless",
+    "issuer": "https://token.actions.githubusercontent.com",
+    "certificate_identity": "https://github.com/mghouse17/VoscusMaster/.github/workflows/sign-release-images.yml@refs/heads/master"
+  },
+  "images": [
+    {
+      "artifact": "backend",
+      "reference": "ghcr.io/mghouse17/voscus-backend@sha256:7f31092c05fa8bab58d7b8a71702ad1defcafe8cfba23bb1bbe27ec6873d0280",
+      "services": [
+        "voscus",
+        "voscus-provider-gateway",
+        "voscus-git-transport",
+        "voscus-reconciler"
+      ]
+    },
+    {
+      "artifact": "agent",
+      "reference": "ghcr.io/mghouse17/voscus-agent@sha256:7ab4d4ea066dcf3583464ee50490cabbe13917bb0439553354fec2f9949d5a00",
+      "services": [
+        "voscus-agent-sandbox",
+        "voscus-production-agent"
+      ]
+    },
+    {
+      "artifact": "router",
+      "reference": "ghcr.io/mghouse17/voscus-router@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10",
+      "services": [
+        "voscus-router"
+      ],
+      "upstream": "nginx@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10"
+    }
+  ]
+}

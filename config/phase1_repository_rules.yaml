@@ -63,8 +63,16 @@ code_owner_paths:
   - Dockerfile.agent
   - containment/nginx.conf
   - config/phase1_action_surface.yaml
+  - .github/workflows/sign-release-images.yml
+  - docker-compose.release-images.yml
+  - config/phase1_release_images.json
+  - scripts/release_signing.py
   - config/phase1_repository_rules.yaml
   - config/phase1_admission_policy.yaml
+  - config/phase1_aws_admission.json
+  - infra/aws/
+  - tests/test_aws_ecs_admission.py
+  - tests/test_release_signing.py
   - scripts/containment_evidence.py
   - scripts/validate_phase1_containment.py
   - scripts/release_evidence_manifest.py

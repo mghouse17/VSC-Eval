@@ -29,7 +29,7 @@ import shutil
 import subprocess  # nosec B404 - fixed argv, never a shell
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import yaml
 
@@ -320,22 +320,94 @@ def verify(  # pylint: disable=too-many-locals,too-many-branches
     return failures, unavailable
 
 
-def fetch_export(repository: str) -> dict[str, Any]:
-    """Read-only `gh api`. Never writes, and a 403 raises rather than passing."""
-    if shutil.which("gh") is None:
-        raise RulesUnavailableError("the GitHub CLI is not installed")
+def _gh_api_json(endpoint: str) -> Any:
+    """Read one GitHub API document through a fixed, read-only CLI command."""
     result = subprocess.run(  # nosec B603 - fixed argv, never a shell
-        ["gh", "api", f"repos/{repository}/rulesets", "--paginate"],
-        capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
+        ["gh", "api", endpoint],
+        capture_output=True,
+        text=True,
+        check=False,
+        stdin=subprocess.DEVNULL,
     )
     if result.returncode != 0:
         raise RulesUnavailableError(
-            f"the repository rules could not be read: {result.stderr.strip()[:300]}"
+            f"GitHub API endpoint {endpoint!r} could not be read: "
+            f"{result.stderr.strip()[:300]}"
         )
     try:
-        return {"rulesets": json.loads(result.stdout)}
+        return json.loads(result.stdout)
     except json.JSONDecodeError as exc:
-        raise RulesUnavailableError(f"the rules export is not JSON: {exc}") from exc
+        raise RulesUnavailableError(
+            f"GitHub API endpoint {endpoint!r} did not return JSON: {exc}"
+        ) from exc
+
+
+def _expand_ruleset_summaries(
+    repository: str,
+    repository_document: Mapping[str, Any],
+    summaries: Sequence[Mapping[str, Any]],
+    fetch_detail: Callable[[str], Any],
+) -> dict[str, Any]:
+    """Bind repository identity and replace every summary with its full record."""
+    repository_id = repository_document.get("id")
+    full_name = repository_document.get("full_name")
+    if (
+        isinstance(repository_id, bool)
+        or not isinstance(repository_id, int)
+        or repository_id <= 0
+        or not isinstance(full_name, str)
+        or not full_name
+    ):
+        raise RulesUnavailableError("the repository identity response is incomplete")
+
+    details: list[Mapping[str, Any]] = []
+    seen_ids: set[int] = set()
+    for summary in summaries:
+        ruleset_id = summary.get("id")
+        if (
+            isinstance(ruleset_id, bool)
+            or not isinstance(ruleset_id, int)
+            or ruleset_id <= 0
+        ):
+            raise RulesUnavailableError("a ruleset summary has no valid integer id")
+        if ruleset_id in seen_ids:
+            raise RulesUnavailableError(f"ruleset id {ruleset_id} was returned twice")
+        seen_ids.add(ruleset_id)
+
+        endpoint = f"repos/{repository}/rulesets/{ruleset_id}"
+        detail = fetch_detail(endpoint)
+        if not isinstance(detail, Mapping) or detail.get("id") != ruleset_id:
+            raise RulesUnavailableError(
+                f"ruleset detail response did not match id {ruleset_id}"
+            )
+        details.append(detail)
+
+    return {
+        "repository": {"id": repository_id, "full_name": full_name},
+        "rulesets": details,
+    }
+
+
+def fetch_export(repository: str) -> dict[str, Any]:
+    """Fetch identity plus full rulesets; summary records are not authoritative."""
+    if shutil.which("gh") is None:
+        raise RulesUnavailableError("the GitHub CLI is not installed")
+
+    repository_document = _gh_api_json(f"repos/{repository}")
+    summaries = _gh_api_json(f"repos/{repository}/rulesets?per_page=100")
+    if not isinstance(repository_document, Mapping):
+        raise RulesUnavailableError("the repository identity response is not an object")
+    if not isinstance(summaries, list) or not all(
+        isinstance(summary, Mapping) for summary in summaries
+    ):
+        raise RulesUnavailableError("the ruleset summary response is not a list")
+
+    return _expand_ruleset_summaries(
+        repository,
+        repository_document,
+        summaries,
+        _gh_api_json,
+    )
 
 
 def evaluate(
