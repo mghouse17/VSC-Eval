@@ -158,28 +158,54 @@ exactly as in Phase 0 — linkage is never mandatory.
 When present, the server resolves the hierarchy under the authenticated
 identity via `LifecycleService.resolve_hierarchy(..., require_active=True)`:
 ownership, project scope, and parent/child agreement are all verified, and a
-terminal Session or Run is refused. `run_id` **requires** `session_id`; a
-`run_id` alone is a `400`. Linkage is written in the same transaction as the
-governed record, so a linked action cannot exist with a dangling parent.
+terminal Session or Run is refused. Linkage is written in the same
+transaction as the governed record, so a linked action cannot exist with a
+dangling parent.
 
-### 5.5 Open hardening decision — automatic Project creation
+#### The linkage invariant
 
-**This is flagged, not ratified.** `LifecycleService._project_id` currently
-**auto-creates** a Project on first use of an unrecognized
-(`agent_id`, `project_scope`) pair, with the hardcoded name
-`"Agent API project scope"` and `created_by` set to the agent id.
+Optional linkage is a **legacy accommodation, not a weakening of the Phase 2
+invariant.** The two cases are distinct and must not be conflated:
 
-Consequences as they stand today: any authenticated agent can mint Projects
-implicitly by varying a header; Projects so created have no meaningful name,
-no description, no human owner, and no idempotency key; and the requirement
-to prevent new Sessions under archived Projects has no effect, because an
+| Case | `session_id` | `run_id` | Result |
+|---|---|---|---|
+| Legacy / Phase 0-compatible operation | `NULL` | `NULL` | Allowed, unlinked |
+| Phase 2 session-aware operation | **required** | **required** | Hierarchy enforced |
+
+The invariant therefore reads: **every Action created within a Phase 2 Run
+resolves to a Project, Session, and Run.** Legacy standalone Actions may
+remain unlinked. Backward compatibility buys nothing if it also buys
+unreconstructable workflows.
+
+> **Behavior change.** Today a `session_id` supplied *without* a `run_id` is
+> accepted and links the Action to the Session only; only the reverse
+> (`run_id` alone) is refused, with a `409`. Under the invariant above, a
+> half-linked Action becomes invalid: once a caller declares itself
+> session-aware, it must name the Run. This must ship as a deliberate,
+> announced change — it is the one place Phase 2 tightens an existing
+> accepted request shape.
+
+### 5.5 Current implementation discrepancy — automatic Project creation
+
+`LifecycleService._project_id` currently **auto-creates** a Project on first
+use of an unrecognized (`agent_id`, `project_scope`) pair, with the hardcoded
+name `"Agent API project scope"` and `created_by` set to the agent id.
+
+**This behavior is deprecated and does not represent the Phase 2 contract.**
+
+The normative Phase 2 behavior is defined in **§10.2**: Projects are
+operator-provisioned explicitly, and unknown project identifiers are
+rejected. Auto-creation remains **temporarily, for compatibility only**,
+until the Projects API and its migration land together.
+
+Why it is deprecated: any authenticated agent can mint Projects implicitly by
+varying a header; Projects so created carry no meaningful name, no
+description, no human owner, and no idempotency key; and the requirement to
+prevent new Sessions under archived Projects has no effect, because an
 archived scope simply yields a fresh Project.
 
-Phase 2 does **not** endorse this behavior by documenting it. Resolution is
-deferred to the Projects API work, which must decide between explicit Project
-creation with an idempotency key, or a provisioning step that pre-registers
-scopes. Until then, treat auto-created Projects as an implementation
-artifact, not a product feature.
+Treat auto-created Projects as an implementation artifact, never a product
+feature.
 
 ---
 
@@ -287,3 +313,383 @@ change:
 Already covered in `tests/test_lifecycle_routes.py`: concurrent idempotency
 collapse, non-disclosing cross-owner reads, terminal-session run refusal, and
 atomic decision linkage.
+
+---
+
+## 10. Resolved decisions
+
+Five decisions were open at Phase 2 entry. Migrations are **forward-only** and
+`schema_version` is frozen at `1.0`, so each is resolved here **before** any
+table is written — a decision deferred past its migration costs a table
+rebuild. The `sessions` table has already been rebuilt twice (026, 027).
+
+Each decision records what was rejected, because the rejected option is the
+part a future reader will otherwise re-propose.
+
+### 10.1 Tenancy — single tenant per deployment
+
+**Decision.** Phase 2 is **single-tenant**. No `tenant_id`, no Organization
+object. **Project is the principal workspace boundary, while agent ownership
+remains a separate authorization dimension for agent-facing records.**
+
+Those are two dimensions, not one, and Project alone is **not** an isolation
+boundary:
+
+```
+Project
+   ├── Agent A ownership ──▶ its Sessions
+   └── Agent B ownership ──▶ its Sessions
+```
+
+Two agents working in the same Project **cannot** see one another's Sessions
+through the agent API — reads are scoped to (`owner_agent_id`,
+`project_scope`) per §5.1. That is deliberate for agent credentials. It also
+means the eventual operator and UI surfaces, which must see the whole
+Project, cannot reuse the agent read path; they need their own
+operator-credentialed queries scoped by Project alone.
+
+**Rationale.** No tenant concept exists anywhere in the system today:
+`VOSCUS_AGENT_KEYS` is a flat `agent_id=api_key` map scoped to one deployment,
+and `docs/domain-model.md` §1 already declined an Organization object for
+"no demonstrated need". One deployment serves one customer.
+
+**Seam preserved.** Every repository method added in the service-layer work
+takes an **explicit ownership scope argument**. No query may derive its scope
+from ambient state — no global, no thread-local, no implicit request context.
+That single rule is what allows a tenant dimension to be threaded through
+later without rewriting the read layer. It is cheap to hold now and
+prohibitively expensive to retrofit.
+
+**Rejected.** A nullable `tenant_id` now — real cost across every §9–§13
+query with no customer to justify it. A full Organization model — reverses a
+documented Phase 1 decision and is the largest scope on offer.
+
+**Consequences.** The checklist requirement to scope every query by tenant is
+satisfied **vacuously**, and must be **re-opened before the first
+multi-customer deployment** — this is a deployment-model precondition, not a
+permanent answer. Cross-**project** leakage tests are still required;
+cross-**tenant** tests are not.
+
+### 10.2 Project provisioning — explicit creation, unknown scopes rejected
+
+**Decision.** Projects are created deliberately through `POST /projects` with
+a name, description, owner, metadata, and an idempotency key.
+`LifecycleService._project_id` **stops auto-creating**. An agent presenting an
+unregistered `project_scope` receives the same **non-disclosing 404** used
+everywhere else for cross-owner reads.
+
+**Creation is operator-credentialed.** Letting agents call `POST /projects`
+would reintroduce implicit Project minting through the front door. Agents read
+Projects; operators create them.
+
+**Rationale.** Fail-closed. It makes archival meaningful — today an archived
+scope simply yields a fresh Project, so the archive requirement is a no-op. It
+satisfies the duplicate-prevention requirement. And it removes the ability of
+any authenticated agent to mint Projects by varying a header.
+
+**Rejected.** Hardened auto-creation — keeps implicit minting as a supported
+product behavior and leaves archival weak. Operator-only pre-registration with
+no API — pushes all provisioning into deployment tooling and leaves the
+Projects API read-only.
+
+**Consequences.**
+
+- **This is a breaking API change.** A first session under a new scope now
+  fails where it previously succeeded. It must ship **together with** the
+  Projects API, never before it.
+- Existing auto-created Projects remain valid. They are identifiable by the
+  name `"Agent API project scope"` and warrant a one-time inventory.
+- `test_auto_project_creation_behavior_is_pinned` **inverts** when this lands.
+  That is expected and was pre-announced in §5.5 and in the test's own
+  docstring.
+- Archived Projects must refuse new Sessions, which only becomes enforceable
+  once this decision is implemented.
+
+### 10.3 Session state set — no PAUSED, no TIMED_OUT, no UNKNOWN
+
+**Decision.** The Session vocabulary is unchanged:
+`pending` / `active` / `completed` / `failed` / `cancelled` / `expired`.
+None of the three candidate states is added.
+
+**`PAUSED` — rejected.** Nothing observes a pause. There is no session-level
+heartbeat, so an idle IDE session is indistinguishable from a busy one; it is
+`active` until it ends or expires. Adding `PAUSED` would also require a
+`resume` transition, reopening the deliberate **no-reopen** rule
+(`domain-model.md` §15.2) that exists so session history stays append-only.
+
+**`TIMED_OUT` — rejected.** `expired` **is** the session timeout state.
+Adding `TIMED_OUT` would give one fact two names.
+
+> Note the deliberate asymmetry: Runs use `timed_out`, Sessions use `expired`,
+> and both mean "ended by timeout". This is documented rather than fixed —
+> renaming either costs a table rebuild under a frozen schema version, for
+> cosmetic gain.
+
+**`UNKNOWN` — rejected.** `UNKNOWN` exists at the Execution level because an
+Execution dispatches a side effect whose outcome can be **genuinely
+unobservable**; resolving that uncertainty is the reconciler's entire purpose.
+A Session dispatches nothing. Its state is server-owned and written only by
+`LifecycleService` inside a transaction. **There is no uncertainty to
+represent.**
+
+**`PENDING`** — unchanged: reserved, legal, never written (§7).
+
+#### Open gap this decision exposes
+
+**Nothing writes `SessionStatus.EXPIRED`.** Verified: the only `'expired'`
+writers in the codebase target escalations/approvals, not sessions. A Session
+whose agent crashes therefore stays `active` **indefinitely**, and the
+requirement to detect stale active sessions has no mechanism behind it.
+
+`expired` is the terminal state a **session reaper** must write. That reaper
+is reliability work and is **not in scope here**. Until it exists, read
+`active` as *"not known to have ended"* — **not** as *"running"*. Any UI or
+metric that treats `active` as a liveness signal will be wrong.
+
+### 10.4 `initiated_by` — a closed origin vocabulary on Action
+
+**Decision.** `Action` gains `initiated_by`, a **closed** vocabulary:
+
+| Value | Origin | Existing code path |
+|---|---|---|
+| `agent` | An agent acting through the runtime or SDK | `agent_runtime/runtime.py` |
+| `operator` | A named human operator | `routes/recovery.py`, `capabilities.py` |
+| `policy_system` | Policy evaluation and dispatch | `routes/decisions.py` |
+| `recovery_system` | Automatic reconciliation and recovery | `reconcile.py`, `github_gateway/automatic_recovery.py` |
+| `connector` | A provider connector acting on observed state | `github_gateway/service.py` |
+| `external_api` | A direct API caller not using the SDK | `routes/*` |
+
+**`initiated_by` is orthogonal to `ActorRef`/`ActorType`, and both are
+stored.** `ActorRef` records **who**; `initiated_by` records **which origin
+path**. Neither is derivable from the other — three distinct origins
+(`policy_system`, `recovery_system`, `connector`) all present today as
+`actor_type="system"`, which is exactly why the coarser field cannot answer
+provenance questions.
+
+**Rejected.** Reusing `ActorType` — too coarse, per the collision above. A
+free-form string — the requirement is provenance **queryable without parsing
+free-form logs**, which an open vocabulary cannot guarantee.
+
+#### Naming collision — flagged, not fixed
+
+`runs.initiated_by` **already exists and means something different**: it holds
+an **actor id** (`start_run` passes `initiated_by=agent_id`), not an origin
+class. After this change the same column name carries two different meanings
+on two tables.
+
+The recommended resolution is renaming `runs.initiated_by` →
+`initiated_by_actor_id`. It is **deferred**: it costs a table rebuild under a
+frozen schema version and has no functional urgency. Until then, read
+`runs.initiated_by` as an **identity** and `actions.initiated_by` as an
+**origin class**.
+
+### 10.5 `action_relationships` — shape, direction, and cycle rules
+
+**Decision.** One append-only table. No `UPDATE` or `DELETE` helper is added,
+matching the existing `domain_store` precedent for historical records.
+
+```
+action_relationships
+    relationship_id     TEXT PK
+    project_id          TEXT NOT NULL      -- relationships never cross projects
+    from_action_id      TEXT NOT NULL FK -> actions
+    to_action_id        TEXT NOT NULL FK -> actions
+    relationship_type   TEXT NOT NULL      -- CHECK against the seven below
+    created_by          TEXT NOT NULL      -- provenance of the edge itself
+    created_at          TEXT NOT NULL
+    evidence_json       TEXT NOT NULL DEFAULT '{}'
+    UNIQUE (from_action_id, to_action_id, relationship_type)
+    CHECK  (from_action_id <> to_action_id)
+```
+
+The `UNIQUE` constraint satisfies duplicate prevention; the `CHECK` satisfies
+self-reference prevention. Both are **DB-enforced**, not app-layer.
+
+**Direction and multiplicity.** Direction is always `from → to`.
+
+| Type | `from` → `to` | Multiplicity | DB enforcement |
+|---|---|---|---|
+| `PARENT_OF` | parent → child | child has ≤1 parent; parent has many children | `UNIQUE(to_action_id) WHERE type='PARENT_OF'` |
+| `RETRY_OF` | retry → original | retry has exactly 1 original; original has many retries | `UNIQUE(from_action_id) WHERE type='RETRY_OF'` |
+| `REPLACES` | replacement → replaced | 1:1, chains allowed | `UNIQUE` on both columns, partial |
+| `DEPENDS_ON` | dependent → dependency | many-to-many | none |
+| `DELEGATED_TO` | delegator → delegate | delegate has 1 delegator | `UNIQUE(to_action_id) WHERE type='DELEGATED_TO'` |
+| `GENERATED_BY` | generated → generator | generated has 1 generator | `UNIQUE(from_action_id) WHERE type='GENERATED_BY'` |
+| `CONSUMES_OUTPUT_OF` | consumer → producer | many-to-many | none |
+
+Partial unique indexes express every multiplicity rule that is expressible,
+so only the two many-to-many types rely on no constraint at all.
+
+**Cycles. All seven types are acyclic.** Each expresses *derives from*,
+*depends on*, or *supersedes* — all inherently forward-in-time. A cycle in any
+of them is a defect, not a valid topology.
+
+Cycle detection runs **per `relationship_type` subgraph**, via a recursive CTE
+**inside the writing transaction**, before insert. Checking per-type rather
+than over the union avoids rejecting legitimate cross-type edges that merely
+restate a lineage two ways.
+
+> **Documented limitation:** cross-type cycles are **not** detected. A cycle
+> formed by mixing, say, `PARENT_OF` and `DEPENDS_ON` edges will be accepted.
+> Closing that requires a union-graph walk on every insert; it is deliberately
+> out of scope until a case for it exists.
+
+**Cross-project edges are refused** at the application layer. As with the
+Execution→Approval conditional rule, SQLite cannot express this cross-table
+condition as a `CHECK`.
+
+#### `actions.parent_action_id` is NOT added
+
+The Phase 2 checklist proposes an `actions.parent_action_id` column. **It is
+rejected.** `action_relationships` with `relationship_type = 'PARENT_OF'` is
+the **single authoritative** representation of action parentage.
+
+Storing the same edge in both places creates two truths with no tiebreaker:
+when `actions.parent_action_id = A` but the `PARENT_OF` edge says `B`, no
+rule says which is correct, and the timeline and the detail endpoint would
+disagree about the same action.
+
+The column does not exist today — verified — so this costs nothing to decline
+and would cost a migration to undo later. If a denormalized parent is ever
+needed for query performance, it must be introduced **explicitly as a cache**:
+written in the same transaction as its edge, rebuildable from
+`action_relationships`, and never read as authoritative. That is the same
+rule §6 applies to metrics.
+
+### 10.6 Project identity — `project_id` is the authorization subject
+
+**Three things currently sound identical and are not.** Verified today:
+
+| Name | What it actually is |
+|---|---|
+| `projects.project_id` | The immutable Voscus Project identifier (UUID) |
+| `project_scope` | A **caller-supplied string**, normalized by `normalize_project_scope`, defaulting to `DEFAULT_PROJECT_SCOPE` when absent |
+| `X-Voscus-Project-ID` | The HTTP header carrying **`project_scope`** — *not* a `project_id`, despite its name |
+
+The header is the trap: it is named for one concept and carries another.
+`api_project_scopes` then maps (`agent_id`, `project_scope`) → `project_id`.
+
+**Decision.** Once Projects are first-class (§10.2), **authorization resolves
+against `projects.project_id`**, which is the durable subject of every
+ownership check. The caller-supplied string is demoted to what it has always
+been: an **alias**, renamed `project_key` in the domain vocabulary, optional
+and resolvable to exactly one `project_id`.
+
+The wire header keeps its name for compatibility, but the documentation must
+state plainly that it carries a `project_key`. A future major version should
+accept `X-Voscus-Project-Key` and deprecate the misleading spelling.
+
+**Rationale.** Leaving this blurry is cheap now and expensive the moment the
+SDK, CLI, UI, and operator surfaces all touch it — four consumers each free to
+guess which of three similar names is the real identifier. Resolving it while
+there is one consumer costs a paragraph.
+
+**Consequences.** Ownership columns (`sessions.project_scope`,
+`runs.project_scope`) continue to store the alias for idempotency-key scoping,
+which is correct — they scope *keys*, not *authority*. Authority checks must
+join through to `project_id`. Any new §9 repository method takes
+`project_id`, never the alias.
+
+### 10.7 Action linkage — the invariant, stated once
+
+**Decision.** Recorded normatively in **§5.4**: legacy Actions may be
+unlinked; every Action created within a Phase 2 Run **must** resolve to a
+Project, Session, and Run. Half-linked Actions (`session_id` without
+`run_id`) become invalid.
+
+This is the only place Phase 2 tightens an existing accepted request shape.
+It ships as an announced change, with the §5.4 table as the contract.
+
+### 10.8 Schema versioning — what `1.0` actually covers
+
+**The term is currently overloaded across two axes**, and §10.4 would be
+ambiguous without settling it:
+
+| Constant | Value | Covers |
+|---|---|---|
+| `domain_model.common.CURRENT_SCHEMA_VERSION` | `"1.0"` | The seven canonical domain objects |
+| `engine.action_schema.SCHEMA_VERSION` | `"0.2.0"` | The Phase 0 engine action **payload** contract |
+
+Both are persisted in columns literally named `schema_version` —
+`actions.schema_version` defaults to `'0.2.0'`, `decisions.schema_version` to
+`'1.0'`. **The same column name carries two different versioning axes on two
+tables.** Read each in the context of its table; never compare them.
+
+**Decision on `Action.initiated_by` (§10.4): no version bump.** The freeze
+policy in `domain-model.md` §2 permits additive, backward-compatible changes
+within `1.x` — "a new *optional* field with a safe default" — without a major
+bump. `initiated_by` qualifies: optional, defaulted, and it changes no
+existing field's meaning.
+
+That permission is **conditional**, and the conditions are mandatory. The
+same change must update:
+
+1. `schemas/v1/action.schema.json` — `initiated_by` added to `properties`,
+   **not** to `required` (it is currently absent from both),
+2. the `domain-model.md` §7 Action field table, and
+3. the schema-drift tests.
+
+Shipping the dataclass field without all three is a freeze-policy violation,
+not a documentation lapse.
+
+### 10.9 Timeline reconstruction — `audit_log` is the source
+
+**Decision.** The ordered workflow timeline is reconstructed **from
+`audit_log`**, never from the mutable state tables.
+
+`sessions.status` and `runs.status` answer *what is true now*. They cannot
+answer *what happened, in what order* — a Session that went
+`active → failed` retains only the outcome. Reconstruction needs the
+transitions themselves.
+
+**The existing append-only audit mechanism is sufficient. No event-sourcing
+architecture is required.** It already provides the three properties
+reconstruction depends on:
+
+- **Total ordering** — `rowid`, SQLite's strictly increasing insertion
+  integer, which is the tiebreaker for events sharing a timestamp. This is
+  what satisfies the requirement for stable ordering under equal timestamps.
+- **Tamper evidence** — the `previous_hash`/`entry_hash` chain.
+- **Coverage at every level** — the event vocabulary already spans
+  `session_started`, `run_started`, `action_recorded`, `decision_recorded`,
+  `escalation_created`/`escalation_resolved`, `execution_recorded`,
+  `execution_transitioned`, `run_completed`, `session_completed`. The example
+  timeline Phase 2 promises is constructible from these today.
+
+**The obligation this creates.** Every lifecycle transition must reliably
+produce exactly one immutable event. Coverage that is merely *usually* there
+yields a timeline with silent holes, which is worse than no timeline because
+it looks complete. A coverage test — every transition emits its event, exactly
+once — is a prerequisite for `GET /sessions/{id}/timeline`, not a follow-up
+to it.
+
+Terminal outcomes are carried in event metadata rather than distinct event
+types (`run_completed` covers succeeded/failed/cancelled/timed_out). The
+timeline reader must read `status` from metadata, not infer it from the event
+name.
+
+---
+
+## 11. Remaining work
+
+Resolved above: tenancy, Project provisioning, the Session state set,
+`initiated_by`, the relationship graph, Project identity, the linkage
+invariant, schema versioning, and the timeline source. The schema work is
+unblocked.
+
+### 11.1 Required before Phase 2 can be called complete
+
+| Item | Why it cannot slip |
+|---|---|
+| **Session reaper writing `expired`** | Without it Sessions live forever, and stale-session detection, duration metrics, terminal outcomes, restart recovery, and reconstruction are all unreliable. `active` is not a liveness signal until this exists (§10.3). Phase 2 must not be declared complete without it |
+| **Lifecycle event coverage test** | §10.9 — the timeline is only as trustworthy as its weakest transition; required *before* the timeline endpoint |
+| **Guard on `link_action_hierarchy` / `link_decision_hierarchy`** | Both are unconditional `UPDATE`s that permit reparenting. No caller does so today, but §7 and §8 both build on these primitives |
+
+### 11.2 Deferred beyond Phase 2
+
+| Item | Why deferred |
+|---|---|
+| Renaming `runs.initiated_by` → `initiated_by_actor_id` | §10.4 — costs a table rebuild, no functional urgency |
+| Accepting `X-Voscus-Project-Key` and deprecating the misleading header | §10.6 — a wire-compatibility change for a future major version |
+| Cross-type relationship cycle detection | §10.5 — no demonstrated case |
+| Re-opening tenancy | §10.1 — a deployment-model precondition, required before the first multi-customer deployment |
