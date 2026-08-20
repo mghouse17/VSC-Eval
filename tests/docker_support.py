@@ -17,6 +17,27 @@ import subprocess
 import pytest
 
 REQUIRE_DOCKER_ENV = "VOSCUS_REQUIRE_DOCKER"
+RELEASE_IMAGES_ENV = "VOSCUS_USE_RELEASE_IMAGES"
+RELEASE_IMAGES_FILE = "docker-compose.release-images.yml"
+
+
+def _enabled(name: str) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    raise RuntimeError(f"{name} has unrecognised boolean value {raw!r}")
+
+
+def release_images_enabled() -> bool:
+    """Whether this proof must pull and run the immutable release images."""
+    return _enabled(RELEASE_IMAGES_ENV)
+
+
+def release_image_compose_args() -> list[str]:
+    """The fixed release overlay, never an environment-supplied path."""
+    return ["-f", RELEASE_IMAGES_FILE] if release_images_enabled() else []
 
 
 def _run(*command: str, timeout: int = 30) -> bool:
@@ -40,7 +61,7 @@ def docker_ready() -> bool:
 
 def docker_required() -> bool:
     """Whether an unavailable daemon must fail the run instead of skipping it."""
-    return os.environ.get(REQUIRE_DOCKER_ENV, "").strip() not in ("", "0", "false")
+    return _enabled(REQUIRE_DOCKER_ENV)
 
 
 def require_docker() -> None:

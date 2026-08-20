@@ -64,12 +64,21 @@ jobs:
   docker-containment:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
 
     # After the Docker gate below, an unreachable daemon must FAIL these proofs
     # rather than skip them. xfail_strict does not prevent a skip, so the guard
     # in tests/docker_support.py reads this instead.
     env:
       VOSCUS_REQUIRE_DOCKER: "1"
+      # Trusted runs prove the boundary against the published digest set. Fork
+      # pull requests receive no registry login and keep the build-based path,
+      # so this required check never exposes package credentials to fork code.
+      VOSCUS_USE_RELEASE_IMAGES: >-
+        ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '1' || '0' }}
+
 
     steps:
       - name: Checkout
@@ -84,6 +93,7 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
+
           pip install -r requirements-dev.txt
 
       - name: Require Docker and Compose
@@ -93,6 +103,10 @@ jobs:
 
       - name: Prepare Docker evidence directory
         run: mkdir -p docker-evidence
+
+      - name: Authenticate trusted exact-image proof to GHCR
+        if: env.VOSCUS_USE_RELEASE_IMAGES == '1'
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
 
       - name: Execute containment boundary proof
         id: containment_proof

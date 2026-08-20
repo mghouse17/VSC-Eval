@@ -87,7 +87,9 @@ REQUIRED_GITHUB_CRASH_CASES = frozenset(
 # -4: PR5 adds governance, image-immutability, admission and attestation
 # contracts to the hashed source set. An older manifest attests to a
 # strictly smaller configuration and must not be read as evidence for this one.
-TEST_CONTRACT_VERSION = "2026.08-phase1-governance-and-attestation-4"
+# -5: immutable registry image selection is now part of both the hashed source
+# set and the trusted Docker containment/outage proof contract.
+TEST_CONTRACT_VERSION = "2026.08-phase1-governance-and-attestation-5"
 
 # The contract hash must cover the harness as well as the matrix module: almost
 # all of the behaviour under test lives in the support module, so hashing only
@@ -128,6 +130,7 @@ ENFORCEMENT_SOURCES = (
     # Topology
     "docker-compose.yml",
     "docker-compose.containment.yml",
+    "docker-compose.release-images.yml",
     "containment/nginx.conf",
     "Dockerfile",
     "Dockerfile.agent",
@@ -154,6 +157,7 @@ ENFORCEMENT_SOURCES = (
     "scripts/containment_evidence.py",
     "tests/test_containment_boundary.py",
     "tests/test_containment_evidence.py",
+    "tests/test_release_images.py",
     # PR3 outage proof
     "scripts/control_plane_outage_probe.py",
     "scripts/outage_effect_sink.py",

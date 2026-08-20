@@ -15,6 +15,7 @@
 # Deployment topology and the agent router
 /docker-compose.yml                     @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza
 /docker-compose.containment.yml         @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza
+/docker-compose.release-images.yml      @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza
 /Dockerfile                             @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza
 /Dockerfile.agent                       @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza
 /containment/                           @mghouse17 @Saadullah-2004 @Aliankhann @omaryoussefhamza

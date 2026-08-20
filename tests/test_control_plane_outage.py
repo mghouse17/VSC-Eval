@@ -37,15 +37,18 @@ from uuid import uuid4
 import pytest
 
 from scripts import control_plane_outage_probe as probe
-from tests.docker_support import require_docker
+from tests.docker_support import (
+    RELEASE_IMAGES_FILE,
+    release_images_enabled,
+    require_docker,
+)
 from tests.outage_evidence_support import MANIFEST_CODE, durable_state_program
 
 _ROOT = Path(__file__).resolve().parent.parent
-_COMPOSE_FILES = (
-    "docker-compose.yml",
-    "docker-compose.containment.yml",
-    "tests/fixtures/docker-compose.outage.yml",
-)
+_COMPOSE_FILES = ["docker-compose.yml", "docker-compose.containment.yml"]
+if release_images_enabled():
+    _COMPOSE_FILES.append(RELEASE_IMAGES_FILE)
+_COMPOSE_FILES.append("tests/fixtures/docker-compose.outage.yml")
 _PROJECT_PREFIX = "voscus-outage-"
 
 _TRUSTED = ("voscus", "voscus-provider-gateway", "voscus-git-transport")
@@ -726,7 +729,11 @@ def test_total_control_plane_outage_fails_closed_with_zero_effects(tmp_path):
     assert stack.project.startswith(_PROJECT_PREFIX)
 
     try:
-        stack.ok(["build", *_TRUSTED, _AGENT, _SINK])
+        if release_images_enabled():
+            stack.ok(["pull", *_TRUSTED, _AGENT, _ROUTER])
+            stack.ok(["build", _SINK])
+        else:
+            stack.ok(["build", *_TRUSTED, _AGENT, _SINK])
         stack.ok(["up", "-d", "--wait", _ROUTER], timeout=420)
         # The sink is a fixture service; naming the router does not start it.
         stack.ok(["up", "-d", _SINK], timeout=180)

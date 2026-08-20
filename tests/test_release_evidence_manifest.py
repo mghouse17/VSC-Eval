@@ -498,6 +498,7 @@ def test_the_enforcement_source_set_covers_every_required_group():
         "docs/phase1-enforcement-contract.md",
         "docker-compose.yml",
         "docker-compose.containment.yml",
+        "docker-compose.release-images.yml",
         "containment/nginx.conf",
         "Dockerfile",
         "Dockerfile.agent",
@@ -793,6 +794,7 @@ def test_the_new_evidence_sources_are_hashed(tmp_path):
     hashed = {source["file"] for source in _build(tmp_path)["enforcement"]["sources"]}
     assert "scripts/containment_evidence.py" in hashed
     assert "tests/test_containment_evidence.py" in hashed
+    assert "tests/test_release_images.py" in hashed
 
 
 def test_ci_passes_every_required_manifest_argument():

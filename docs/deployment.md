@@ -119,6 +119,36 @@ docker compose \
   up --build
 ```
 
+For local development, keep using the two-file command above: it builds the
+checkout and preserves the project-prefixed image names used by ordinary local
+work. To prove a release candidate against the published artifacts, authenticate
+to GHCR and add the immutable image overlay last:
+
+```bash
+echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+VOSCUS_USE_RELEASE_IMAGES=1 pytest \
+  tests/test_containment_boundary.py \
+  tests/test_control_plane_outage.py \
+  -m docker -vv
+```
+
+`docker-compose.release-images.yml` preserves every service name, network,
+mount, secret, role and security setting from the effective containment
+topology. It only removes local `build` definitions and selects the reviewed
+backend, agent and nginx artifacts by registry digest. The outage fixture sink
+remains a test-only local build and is never promoted as a production image.
+
+The `docker-containment` CI job enables this mode for pushes and same-repository
+pull requests, grants only `packages: read`, and authenticates with the
+job-scoped `GITHUB_TOKEN`. Pull requests from forks receive neither the package
+login nor exact-image mode; they run the same required proof through the local
+build path. A trusted post-merge run is therefore the authoritative exact-image
+proof for private packages.
+
+Digest pinning establishes immutable artifact identity; it does not establish
+signature provenance or admission enforcement. Those remain deployment gates
+until a signer and a real admission-controlled target exist.
+
 `voscus-agent-sandbox` runs `scripts/containment_probe.py`. It exits successfully
 only if an authenticated typed-SDK session lifecycle reaches the broker through the
 router while direct backend connections, workspace/database/policy mounts, provider

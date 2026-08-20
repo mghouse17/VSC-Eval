@@ -231,7 +231,7 @@ so absence cannot be mistaken for verification.
 | --- | --- | --- |
 | Repository rules | **unavailable** | Both `/rulesets` and `/branches/*/protection` return `403 — Upgrade to GitHub Pro or make this repository public`. The token holds `admin: true`, so this is a **plan** limitation, not permissions. |
 | Required checks enforced without bypass | **unavailable** | Same 403. The three checks (`lint-test-build`, `docker-containment`, `phase1-release-evidence`) do run on `master`, but no rule enforces them. |
-| Immutable production images | **failed** | The only registry image is `nginx:1.27-alpine`, a mutable tag; the three backends are Compose-built with no published digest. A `RepoDigests` entry whose repository is a Compose project name is not a published artifact. |
+| Immutable production images | **repository verified; deployment pending** | `docker-compose.release-images.yml` selects the published backend and agent packages plus nginx by immutable digest, and the PR4 containment/outage proofs run against that exact set on trusted CI. A real deployment must still attest that it ran the same digests. |
 | Image signatures | **unavailable** | No `cosign`, `notation` or `syft` is installed. A well-formed receipt cannot substitute for verification. |
 | Orchestrator admission control | **unavailable** | No admission controller exists. A Compose document cannot establish that a cluster admits only conforming workloads. |
 | Destination egress, cloud metadata, SSH agent, secret store | **unavailable** | Properties of the deployment platform. Docker network membership does **not** establish any of them. |
@@ -261,7 +261,6 @@ None of these can be satisfied from this repository, and none is claimed:
 
 - Branch protection or a ruleset on `master` — requires GitHub Pro or a public
   repository.
-- A registry publishing digest-pinned images, and a signer.
+- A signer and a real deployment target that enforces admission of the verified digests.
 - An orchestrator that enforces the admission policy.
 - Host- or platform-level egress control, and a secret store with rotation.
-- Pushing commit `4849377`, which is currently local-only.
