@@ -43,6 +43,7 @@ from scripts.release_evidence_manifest import (
     GITHUB_CRASH_OPERATIONS,
     GITHUB_CRASH_WINDOWS,
 )
+from tests.project_provisioning import provision_project
 from voscus.app import create_app
 from voscus.config import Config
 from voscus.github_gateway import GitHubCredential, GitHubGateway, GitHubGatewayConfig
@@ -973,7 +974,9 @@ class Lifecycle:
     run_id: str
 
 
-def start_lifecycle(base_url: str, project_id: str, *, key_prefix: str) -> Lifecycle:
+def start_lifecycle(
+    base_url: str, project_id: str, *, key_prefix: str, db_path: Path | None = None,
+) -> Lifecycle:
     """Open a session and run over the authenticated lifecycle API.
 
     This is what makes a request project linked end to end:
@@ -985,6 +988,17 @@ def start_lifecycle(base_url: str, project_id: str, *, key_prefix: str) -> Lifec
     regressions in ``tests/test_github_crash_window_contract.py``, which need a
     row whose gateway scope and lifecycle UUID genuinely differ.
     """
+    if db_path is not None:
+        # Phase 2 needs the Project provisioned before the agent presents its
+        # key. Written on a caller-thread connection for the same reason
+        # open_db exists: the server thread's connection is thread-affine.
+        provisioning = open_db(db_path)
+        try:
+            provision_project(
+                provisioning, project_key=project_id, agent_ids=(AGENT_NAME,),
+            )
+        finally:
+            provisioning.close()
     with agent_client(base_url, project_id) as client:
         session = client.sessions.start(
             agent_name=AGENT_NAME, idempotency_key=f"{key_prefix}-session",

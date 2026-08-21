@@ -21,6 +21,7 @@ from voscus.routes.support import (
     check_agent_api_key,
     inject_request_id,
     load_json_object_request,
+    read_project_key,
     request_id_error,
     resolve_header_request_id,
 )
@@ -40,7 +41,9 @@ def _context():
     if auth.error is not None:
         return None, None, None, inject_request_id(auth.error, request_id)
     assert auth.principal is not None
-    supplied_scope = request.headers.get("X-Voscus-Project-ID")
+    supplied_scope, header_error = read_project_key(request_id)
+    if header_error is not None:
+        return None, None, None, header_error
     try:
         normalize_project_scope(supplied_scope)
     except ReservedScopeError:
@@ -175,8 +178,8 @@ def start_session():
             agent_name=_required_string(data, "agent_name"), metadata=_metadata(data),
             operation_key=key,
         )
-    except (LifecycleConflictError, LifecycleTransitionError, DomainModelError,
-            _BadRequest, ValueError, sqlite3.Error) as exc:
+    except (LifecycleConflictError, LifecycleNotFoundError, LifecycleTransitionError,
+            DomainModelError, _BadRequest, ValueError, sqlite3.Error) as exc:
         return _error(exc, request_id)
     response = jsonify(_session_body(session, None, request_id))
     response.status_code = 201 if created else 200
@@ -191,7 +194,7 @@ def get_session(session_id: str):
         return context_error
     assert request_id is not None and agent_id is not None
     try:
-        session, summary = current_app.config["VOSCUS_LIFECYCLE_SERVICE"].get_session(
+        session, summary = current_app.config["VOSCUS_LIFECYCLE_SERVICE"].get_session_for_agent(
             session_id, agent_id=agent_id, project_scope=scope,
         )
     except (LifecycleNotFoundError, DomainModelError, sqlite3.Error) as exc:
@@ -255,7 +258,7 @@ def start_run(session_id: str):  # pylint: disable=too-many-locals
             objective=_required_string(data, "objective"), metadata=_metadata(data),
             operation_key=key,
         )
-        run, objective, summary = service.get_run(
+        run, objective, summary = service.get_run_for_agent(
             run.run_id, agent_id=agent_id, project_scope=scope,
         )
     except (LifecycleConflictError, LifecycleNotFoundError, LifecycleTransitionError,
@@ -276,7 +279,7 @@ def get_run(run_id: str):
     try:
         run, objective, summary = current_app.config[
             "VOSCUS_LIFECYCLE_SERVICE"
-        ].get_run(run_id, agent_id=agent_id, project_scope=scope)
+        ].get_run_for_agent(run_id, agent_id=agent_id, project_scope=scope)
     except (LifecycleNotFoundError, DomainModelError, sqlite3.Error) as exc:
         return _error(exc, request_id)
     return jsonify(_run_body(run, objective, summary, request_id)), 200

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.project_provisioning import provision_for_app
 from voscus.app import create_app
 from voscus.config import Config
 from voscus.guarded_files.service import GuardedFilesystem
@@ -57,6 +58,7 @@ class FakeFacade:
 
 def _app_and_facades():
     app = create_app(ExecutorConfig)
+    provision_for_app(app, project_key="project-1", agent_ids=("agent-1",))
     files, shell, git = FakeFacade(), FakeFacade(), FakeFacade()
     app.config.update(VOSCUS_GUARDED_FILESYSTEM=files, VOSCUS_GUARDED_SHELL=shell,
                       VOSCUS_GUARDED_GIT=git)
@@ -175,6 +177,7 @@ def test_guarded_operation_is_linked_to_authenticated_session_and_run(tmp_path):
         "VOSCUS_SHELL_HMAC_KEY": "x" * 32,
     })
     app = create_app(config)
+    provision_for_app(app, project_key="project-1", agent_ids=("agent-1",))
     client = app.test_client()
     session = client.post(
         "/sessions", json={"agent_name": "production-agent"},

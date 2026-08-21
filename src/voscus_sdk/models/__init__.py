@@ -39,6 +39,7 @@ from voscus_sdk.models.guarded import (
     GitResult, ShellResult, ShellRun,
 )
 from voscus_sdk.models.runs import TERMINAL_RUN_STATUSES, Run, RunStatus
+from voscus_sdk.models.projects import Project
 from voscus_sdk.models.recovery import RecoveryEvidenceObservation, RecoveryOperation
 from voscus_sdk.models.sessions import (
     TERMINAL_SESSION_STATUSES,
@@ -74,6 +75,7 @@ __all__ = [
     "FilesystemRead", "FilesystemWrite", "FilesystemDelete", "FilesystemMkdir",
     "FilesystemRename", "FilesystemMove", "FilesystemResult", "ShellRun",
     "ShellResult", "GitStage", "GitCommit", "GitPush", "GitResult",
+    "Project",
     "RecoveryOperation",
     "RecoveryEvidenceObservation",
     "SessionStatus",

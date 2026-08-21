@@ -43,6 +43,7 @@ from voscus.routes.support import (
     check_agent_api_key,
     inject_request_id,
     load_json_object_request,
+    read_project_key,
     request_id_error,
     resolve_header_request_id,
 )
@@ -86,7 +87,9 @@ def _services(request_id: str):
 
 
 def _project_scope(request_id: str):
-    supplied = request.headers.get("X-Voscus-Project-ID")
+    supplied, header_error = read_project_key(request_id)
+    if header_error is not None:
+        return None, header_error
     try:
         return normalize_project_scope(supplied), None
     except ReservedScopeError:

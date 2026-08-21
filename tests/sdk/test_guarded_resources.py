@@ -50,7 +50,7 @@ def test_all_guarded_namespaces_use_authenticated_project_scoped_endpoints():
                                          "public_outcome": "succeeded",
                                          "head_before": "a", "head_after": "b"})
 
-    with make_client(handler, default_project_id="project-1") as client:
+    with make_client(handler, default_project_key="project-1") as client:
         read = client.filesystem.execute(FilesystemRead(path="a.txt"),
                                          idempotency_key="fs-key",
                                          session_id="session-1", run_id="run-1")
@@ -65,7 +65,7 @@ def test_all_guarded_namespaces_use_authenticated_project_scoped_endpoints():
     assert read.content == b"hi" and shell.exit_code == 0 and git.head_after == "b"
     assert [item[0].url.path for item in requests] == [
         "/filesystem/operations", "/shell/operations", "/git/operations"]
-    assert all(item[0].headers["X-Voscus-Project-ID"] == "project-1" for item in requests)
+    assert all(item[0].headers["X-Voscus-Project-Key"] == "project-1" for item in requests)
     assert all(item[0].headers["Authorization"] == "Bearer super-secret-agent-key"
                for item in requests)
     assert all(item[1]["session_id"] == "session-1" and item[1]["run_id"] == "run-1"

@@ -9,6 +9,7 @@ from typing import Any, Mapping
 
 from voscus.db import domain_store
 from voscus.db.operation_ledger import normalize_project_scope
+from voscus.db.project_service import ProjectNotFoundError, ProjectService
 from voscus.db.serialization import dumps_json
 from voscus.db.store import append_audit_event
 from voscus.db.txn import immediate_transaction
@@ -54,10 +55,26 @@ def _now() -> datetime:
 
 
 class SessionRunLifecycleService:
-    """Sole writer for agent-owned API Session and Run records."""
+    """Sole writer for agent-owned API Session and Run records.
+
+    **Agent-facing only.** Every read here requires BOTH a resolved
+    ``project_id`` AND agent ownership. There is deliberately no way to widen
+    one of these queries to a whole Project: operator/UI Project-wide reads
+    live on :class:`voscus.db.project_service.ProjectOperatorReads`, a separate
+    class with no agent parameter at all (docs/phase2-scope.md §10.6 D4).
+
+    Two scopes travel together and must not be confused:
+
+    ``project_key``   the caller-supplied lookup string. Scopes idempotency
+                      keys ONLY — ``(owner_agent_id, project_scope,
+                      idempotency_key)`` uniqueness is unchanged from Phase 1.
+    ``project_id``    the resolved durable identity. **The authorization
+                      subject.** Every ownership predicate filters on this.
+    """
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
+        self._projects = ProjectService(conn)
 
     def start_session(  # pylint: disable=too-many-arguments
         self, *, agent_id: str, project_scope: str | None, agent_name: str,
@@ -69,6 +86,7 @@ class SessionRunLifecycleService:
             "start_session", {"agent_name": agent_name, "metadata": dict(metadata)},
         )
         with immediate_transaction(self._conn):
+            # The key scopes the idempotency namespace (unchanged from Phase 1).
             existing = self._conn.execute(
                 """SELECT session_id, create_fingerprint FROM sessions
                    WHERE owner_agent_id = ? AND project_scope = ?
@@ -81,7 +99,7 @@ class SessionRunLifecycleService:
                 session = domain_store.load_session(self._conn, existing["session_id"])
                 assert session is not None
                 return session, False
-            project_id = self._project_id(agent_id, scope)
+            project_id = self._resolve_project_id(agent_id, scope)
             session = Session(
                 project_id=project_id,
                 actor=ActorRef(
@@ -107,11 +125,18 @@ class SessionRunLifecycleService:
             )
             return session, True
 
-    def get_session(
+    def get_session_for_agent(
         self, session_id: str, *, agent_id: str, project_scope: str | None,
     ) -> tuple[Session, str | None]:
+        """Read one Session, requiring Project AND agent ownership.
+
+        Named ``_for_agent`` so the authorization dimension is visible at every
+        call site; the Project-wide counterpart is
+        ``ProjectOperatorReads.list_sessions_for_project``.
+        """
         scope = normalize_project_scope(project_scope)
-        row = self._owned_session_row(session_id, agent_id, scope)
+        project_id = self._resolve_project_id(agent_id, scope)
+        row = self._owned_session_row(session_id, agent_id, project_id)
         session = domain_store.load_session(self._conn, session_id)
         assert session is not None
         return session, row["summary"]
@@ -135,7 +160,8 @@ class SessionRunLifecycleService:
             },
         )
         with immediate_transaction(self._conn):
-            row = self._owned_session_row(session_id, agent_id, scope)
+            project_id = self._resolve_project_id(agent_id, scope)
+            row = self._owned_session_row(session_id, agent_id, project_id)
             self._check_completion_key(
                 "sessions", "session_id", row, session_id, agent_id, scope,
                 operation_key, fingerprint,
@@ -147,6 +173,10 @@ class SessionRunLifecycleService:
                 return session, row["summary"]
             if current is not SessionStatus.ACTIVE:
                 raise LifecycleTransitionError("session is already terminal")
+            # The ownership predicate is repeated in the UPDATE itself, not
+            # merely proven by _owned_session_row above. Relying on an earlier
+            # statement in the transaction makes correctness POSITIONAL — a
+            # later reorder would silently drop the check with no test failing.
             ended_at = _now().isoformat()
             failure_code = "reported_failed" if status is SessionStatus.FAILED else None
             failure_summary = summary if status is SessionStatus.FAILED else None
@@ -154,10 +184,11 @@ class SessionRunLifecycleService:
                 """UPDATE sessions SET status = ?, ended_at = ?,
                        failure_code = ?, failure_summary = ?, summary = ?,
                        completion_idempotency_key = ?, completion_fingerprint = ?
-                   WHERE session_id = ? AND status = 'active'""",
+                   WHERE session_id = ? AND owner_agent_id = ? AND project_id = ?
+                     AND status = 'active'""",
                 (
                     status.value, ended_at, failure_code, failure_summary, summary,
-                    operation_key, fingerprint, session_id,
+                    operation_key, fingerprint, session_id, agent_id, project_id,
                 ),
             )
             if updated.rowcount != 1:
@@ -186,7 +217,8 @@ class SessionRunLifecycleService:
             },
         )
         with immediate_transaction(self._conn):
-            session_row = self._owned_session_row(session_id, agent_id, scope)
+            project_id = self._resolve_project_id(agent_id, scope)
+            session_row = self._owned_session_row(session_id, agent_id, project_id)
             existing = self._conn.execute(
                 """SELECT run_id, create_fingerprint FROM runs
                    WHERE owner_agent_id = ? AND project_scope = ?
@@ -224,11 +256,13 @@ class SessionRunLifecycleService:
             )
             return run, True
 
-    def get_run(
+    def get_run_for_agent(
         self, run_id: str, *, agent_id: str, project_scope: str | None,
     ) -> tuple[Run, str, str | None]:
+        """Read one Run, requiring Project AND agent ownership."""
         scope = normalize_project_scope(project_scope)
-        row = self._owned_run_row(run_id, agent_id, scope)
+        project_id = self._resolve_project_id(agent_id, scope)
+        row = self._owned_run_row(run_id, agent_id, project_id)
         run = domain_store.load_run(self._conn, run_id)
         assert run is not None
         return run, row["objective"], row["summary"]
@@ -244,11 +278,12 @@ class SessionRunLifecycleService:
         if session_id is None:
             raise LifecycleTransitionError("run_id requires session_id")
         scope = normalize_project_scope(project_scope)
-        session = self._owned_session_row(session_id, agent_id, scope)
+        project_id = self._resolve_project_id(agent_id, scope)
+        session = self._owned_session_row(session_id, agent_id, project_id)
         if require_active and SessionStatus(session["status"]) is not SessionStatus.ACTIVE:
             raise LifecycleTransitionError("session is terminal")
         if run_id is not None:
-            run = self._owned_run_row(run_id, agent_id, scope)
+            run = self._owned_run_row(run_id, agent_id, project_id)
             if run["session_id"] != session_id:
                 raise LifecycleNotFoundError("run not found")
             if require_active and RunStatus(run["status"]) is not RunStatus.RUNNING:
@@ -268,7 +303,8 @@ class SessionRunLifecycleService:
             },
         )
         with immediate_transaction(self._conn):
-            row = self._owned_run_row(run_id, agent_id, scope)
+            project_id = self._resolve_project_id(agent_id, scope)
+            row = self._owned_run_row(run_id, agent_id, project_id)
             self._check_completion_key(
                 "runs", "run_id", row, run_id, agent_id, scope,
                 operation_key, fingerprint,
@@ -287,10 +323,12 @@ class SessionRunLifecycleService:
                 """UPDATE runs SET status = ?, completed_at = ?, updated_at = ?,
                        failure_code = ?, failure_summary = ?, summary = ?,
                        completion_idempotency_key = ?, completion_fingerprint = ?
-                   WHERE run_id = ? AND status IN ('pending', 'running')""",
+                   WHERE run_id = ? AND owner_agent_id = ? AND project_id = ?
+                     AND status IN ('pending', 'running')""",
                 (
                     status.value, now.isoformat(), now.isoformat(), failure_code,
                     failure_summary, summary, operation_key, fingerprint, run_id,
+                    agent_id, project_id,
                 ),
             )
             if updated.rowcount != 1:
@@ -308,40 +346,90 @@ class SessionRunLifecycleService:
             assert run is not None
             return run, row["objective"], summary
 
-    def _project_id(self, agent_id: str, scope: str) -> str:
-        row = self._conn.execute(
-            "SELECT project_id FROM api_project_scopes WHERE agent_id = ? AND project_scope = ?",
-            (agent_id, scope),
+    def _resolve_project_id(self, agent_id: str, project_key: str) -> str:
+        """Resolve a caller key to the durable project_id for authorization.
+
+        Delegates to :meth:`ProjectService.resolve_key_for_agent` — the single
+        canonical resolution path — and falls back to DEPRECATED implicit
+        provisioning only while the explicit Projects API is being rolled out.
+
+        The fallback is removed in the follow-up change; nothing new should
+        depend on it. See docs/phase2-scope.md §5.5 and §10.2.
+        """
+        try:
+            return self._projects.resolve_key_for_agent(
+                project_key=project_key, agent_id=agent_id,
+            )
+        except ProjectNotFoundError:
+            return self._provision_implicitly(agent_id, project_key)
+
+    def _provision_implicitly(self, agent_id: str, project_key: str) -> str:
+        """DEPRECATED compatibility path — implicit Project creation.
+
+        Retained ONLY so existing callers keep working until the explicit
+        Projects API lands; it is deleted in the same release. Caller owns the
+        transaction.
+
+        Reached ONLY when resolution already failed, so the caller holds no
+        grant for this key. Two cases, and the distinction is load-bearing:
+
+        * **Key already bound to a Project** — refuse. Self-granting into a
+          Project the operator did not share would let any agent join another
+          team's workspace by guessing a key, which is strictly worse than the
+          behaviour being replaced.
+        * **Key unbound** — mint a Project and grant this agent, the Phase 1
+          behaviour, so existing single-agent callers keep working.
+
+        Minting a *second* Project for an already-bound key is deliberately not
+        an option either: that is exactly the collision that makes migration
+        031 fail closed, and this path must not keep manufacturing more.
+        """
+        bound = self._conn.execute(
+            "SELECT project_id FROM project_keys WHERE project_key = ?", (project_key,),
         ).fetchone()
-        if row is not None:
-            return row["project_id"]
+        if bound is not None:
+            raise LifecycleNotFoundError("project not found")
         project = Project(
             name="Agent API project scope", created_by=agent_id,
-            metadata={"project_scope": scope},
+            metadata={"project_scope": project_key},
         )
         domain_store.insert_project(self._conn, project)
         self._conn.execute(
-            """INSERT INTO api_project_scopes (agent_id, project_scope, project_id)
+            """INSERT INTO project_keys (project_key, project_id, created_by)
                VALUES (?, ?, ?)""",
-            (agent_id, scope, project.project_id),
+            (project_key, project.project_id, agent_id),
+        )
+        self._conn.execute(
+            """INSERT OR IGNORE INTO api_project_scopes
+                   (agent_id, project_scope, project_id)
+               VALUES (?, ?, ?)""",
+            (agent_id, project_key, project.project_id),
         )
         return project.project_id
 
-    def _owned_session_row(self, session_id: str, agent_id: str, scope: str):
+    def _owned_session_row(self, session_id: str, agent_id: str, project_id: str):
+        """Both authorization dimensions, on the DURABLE identity.
+
+        Filters on project_id, never on the caller-supplied key: the key scopes
+        idempotency, the id carries authority (§10.6). Raises the same
+        LifecycleNotFoundError whether the row is absent, owned by another
+        agent, or in another Project — the non-disclosing contract.
+        """
         row = self._conn.execute(
             """SELECT * FROM sessions WHERE session_id = ?
-               AND owner_agent_id = ? AND project_scope = ?""",
-            (session_id, agent_id, scope),
+               AND owner_agent_id = ? AND project_id = ?""",
+            (session_id, agent_id, project_id),
         ).fetchone()
         if row is None:
             raise LifecycleNotFoundError("session not found")
         return row
 
-    def _owned_run_row(self, run_id: str, agent_id: str, scope: str):
+    def _owned_run_row(self, run_id: str, agent_id: str, project_id: str):
+        """See :meth:`_owned_session_row` — same two dimensions, same contract."""
         row = self._conn.execute(
             """SELECT * FROM runs WHERE run_id = ?
-               AND owner_agent_id = ? AND project_scope = ?""",
-            (run_id, agent_id, scope),
+               AND owner_agent_id = ? AND project_id = ?""",
+            (run_id, agent_id, project_id),
         ).fetchone()
         if row is None:
             raise LifecycleNotFoundError("run not found")

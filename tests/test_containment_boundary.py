@@ -509,6 +509,56 @@ def _assert_lineage(exec_python, approval_id: str) -> None:
     exec_python("voscus", _LINEAGE_QUERY, approval_id)
 
 
+# Must match docker-compose.containment.yml's VOSCUS_PROJECT_ID default and the
+# agent id the secrets fixture writes into VOSCUS_AGENT_KEYS_SECRET_FILE.
+_CONTAINMENT_PROJECT = "contained-project"
+_CONTAINMENT_AGENT_ID = "contained-agent"
+
+
+def _provision_project(run, project_key: str, agent_id: str) -> None:
+    """Provision the Project the sandboxed agent will present a key for.
+
+    Phase 2 removed implicit Project creation, so a Project must exist
+    before any agent can open a session under its key
+    (docs/phase2-scope.md 10.2).
+
+    Done by the OPERATOR, and not doable by the agent: POST /projects is
+    operator-only and the agent's key is rejected on every operator route
+    (tests/test_router_contract.py). The sandbox holds no database, no
+    operator credential, and no way to provision for itself -- which is the
+    containment property this proof exists to demonstrate, so the setup
+    must respect it rather than reach around it.
+
+    The call goes to the provider gateway, the only role serving this API.
+    Every service mounts the same voscus_data volume, so the workspace
+    executor that serves /sessions reads the row written here.
+
+    No try/except in the remote snippet: an HTTPError exits non-zero and
+    its traceback (status included) lands in the captured stderr below.
+    """
+    provision = (
+        "import json, sys, urllib.request; "
+        "body=json.dumps({'project_key': sys.argv[1], "
+        "'name': 'containment proof', "
+        "'grant_agent_ids': [sys.argv[2]]}).encode(); "
+        "request=urllib.request.Request("
+        "'http://voscus-provider-gateway:5000/projects', data=body, "
+        "headers={'Content-Type': 'application/json', "
+        "'X-Voscus-Admin-Key': 'operator-test-key', "
+        "'Idempotency-Key': 'containment-project-v1'}, method='POST'); "
+        "urllib.request.urlopen(request, timeout=10).read()"
+    )
+    result = run(
+        ["exec", "-T", "voscus-provider-gateway", "python", "-c", provision,
+         project_key, agent_id],
+        timeout=60,
+    )
+    assert result.returncode == 0, (
+        "operator project provisioning failed | stdout: "
+        + result.stdout[-1500:] + " | stderr: " + result.stderr[-1500:]
+    )
+
+
 def _approve(run, approval_id: str) -> None:
     """Resolve the escalation with the OPERATOR credential.
 
@@ -724,6 +774,10 @@ def test_contained_agent_runtime_proves_negative_authority(tmp_path):
         # Static YAML says what was asked for; this says what Docker actually
         # built, which is the only thing an attacker would be constrained by.
         _assert_runtime_isolation(run, project, evidence_dir)
+
+        # The agent cannot mint its own Project, so the operator provisions it
+        # first — exactly what a real deployment does before an agent connects.
+        _provision_project(run, _CONTAINMENT_PROJECT, _CONTAINMENT_AGENT_ID)
 
         probe = run(["run", "--rm", "--no-deps", "voscus-agent-sandbox"], timeout=120)
         assert probe.returncode == 0, probe.stderr[-3000:]

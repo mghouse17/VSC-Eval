@@ -118,24 +118,45 @@ previously spread across `docs/api.md`, `docs/cli.md`, and route code.
 
 ### 5.1 API
 
-Ownership is the pair (`owner_agent_id`, `project_scope`), assigned by the
-server from the authenticated credential and the optional
-`X-Voscus-Project-ID` header. Caller-supplied ids, ownership, timestamps, and
-lifecycle state are **rejected, not ignored**.
+Ownership is the pair (`owner_agent_id`, `project_id`) — the **resolved
+durable identity**, never the caller-supplied key. The caller sends a
+`project_key` in the `X-Voscus-Project-Key` header (or the deprecated
+`X-Voscus-Project-ID` alias); the server resolves it through `project_keys`
+and the agent's grant, then authorizes on the `project_id` that comes back.
+Caller-supplied ids, ownership, timestamps, and lifecycle state are
+**rejected, not ignored**.
+
+The key still scopes the **idempotency namespace** —
+`(owner_agent_id, project_scope, idempotency_key)` uniqueness is unchanged
+from Phase 1. Keys scope keys; ids carry authority. See §10.6.
 
 Reads are scoped to the same pair. A cross-agent or cross-project lookup
 returns the same **non-disclosing 404** as a missing record — never a 403,
-which would confirm existence. Proven by
-`test_agent_and_project_ownership_are_non_disclosing`.
+which would confirm existence. An unknown key and a key the agent holds no
+grant for are likewise indistinguishable. Proven by
+`test_agent_and_project_ownership_are_non_disclosing`,
+`test_agent_reads_require_both_project_and_ownership`, and
+`test_unknown_key_and_missing_grant_are_indistinguishable`.
 
 ### 5.2 SDK
 
 **The SDK inherits API ownership exactly and adds no ownership semantics of
-its own.** It is an HTTP client over the same routes; `project_id` passed to
-an SDK method becomes the `X-Voscus-Project-ID` header and nothing more. An
+its own.** It is an HTTP client over the same routes; `project_key` passed to
+an SDK method becomes the `X-Voscus-Project-Key` header and nothing more. An
 SDK caller cannot reach a record an equivalent raw HTTP caller could not.
 There is no client-side ownership cache, no local identity, and no
 credential the API does not also see.
+
+`project_id` remains accepted as a **deprecated alias** for `project_key` on
+every resource method, and `ClientConfig.default_project_id` for
+`default_project_key`. Passing both with different values raises rather than
+silently choosing one. Note the alias is only for the *lookup key*:
+`Approval.project_id` and `Execution.project_id` really are durable ids and
+keep the name, while `RecoveryOperation.project_id` was renamed to
+`project_key` because it never held one.
+
+Projects themselves are **not** on the agent client. `VoscusOperatorClient`
+carries the `projects` resource, because creation is operator-only.
 
 ### 5.3 CLI
 
@@ -586,9 +607,38 @@ there is one consumer costs a paragraph.
 
 **Consequences.** Ownership columns (`sessions.project_scope`,
 `runs.project_scope`) continue to store the alias for idempotency-key scoping,
-which is correct — they scope *keys*, not *authority*. Authority checks must
-join through to `project_id`. Any new §9 repository method takes
-`project_id`, never the alias.
+which is correct — they scope *keys*, not *authority*. Authority checks join
+through to `project_id`. Any new §9 repository method takes `project_id`,
+never the alias.
+
+#### As implemented (migration 031)
+
+```
+project_key ──▶ project_keys ──▶ project_id ──▶ api_project_scopes (grant)
+   caller           binding          identity        agent may resolve it
+```
+
+| Table | Role |
+|---|---|
+| `project_keys` | `project_key` (PK) → `project_id`. **No `UNIQUE` on `project_id`** — a Project may carry several keys; a key binds to exactly one Project (D7) |
+| `api_project_scopes` | Rebuilt **without** its `UNIQUE` on `project_id`, making it a pure agent→Project **grant** table. That constraint is what previously made two agents sharing a Project impossible |
+
+`ProjectService.resolve_key_for_agent` is the **only** resolution path
+(D10) — `LifecycleService._project_id` is gone. Unknown key and missing grant
+raise the same error, so an agent cannot distinguish them.
+
+**Operator reads are deployment-scoped** (D8) and live on a structurally
+separate `ProjectOperatorReads` class with no agent parameter of any kind —
+not a flag, not an optional `None`. An operator therefore reports a **named**
+`404 project_not_found`, because Project existence is not a secret from a
+caller with deployment-wide authority. Agents get the non-disclosing form.
+
+**Upgrading is gated on D9.** Migration 031 refuses to run while any historical
+`project_scope` maps to more than one `project_id`. Run
+`python scripts/check_project_key_collisions.py --db <path>` first; it prints
+each colliding key with every candidate Project's id, name, creator, creation
+time, granted agents, and bound-record counts, and exits non-zero. Expect a
+collision on `__default__` in any deployment that ran two or more agents.
 
 ### 10.7 Action linkage — the invariant, stated once
 
@@ -690,6 +740,5 @@ unblocked.
 | Item | Why deferred |
 |---|---|
 | Renaming `runs.initiated_by` → `initiated_by_actor_id` | §10.4 — costs a table rebuild, no functional urgency |
-| Accepting `X-Voscus-Project-Key` and deprecating the misleading header | §10.6 — a wire-compatibility change for a future major version |
 | Cross-type relationship cycle detection | §10.5 — no demonstrated case |
 | Re-opening tenancy | §10.1 — a deployment-model precondition, required before the first multi-customer deployment |

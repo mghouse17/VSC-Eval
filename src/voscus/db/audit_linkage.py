@@ -216,6 +216,13 @@ AUDIT_LINKAGE: Final[dict[str, LinkageRule]] = {
     "session_completed": _rule(),
     "run_started": _rule(),
     "run_completed": _rule(),
+
+    # --- project provisioning ---------------------------------------------
+    # Same reasoning as the session/run events above: a Project and an agent
+    # grant are not Actions. project_id/project_key/agent_id are carried in
+    # metadata_json (see migration 032).
+    "project_created": _rule(),
+    "project_grant_added": _rule(),
 }
 
 

@@ -64,7 +64,7 @@ delegates to the canonical resource method below.
 | `executions` | `claim(execution_id, lease_owner=…) / heartbeat(lease)` | `POST /executions/{id}/lease[...]` | **Live** — authenticated remote-worker ownership |
 | `executions` | `create(…, idempotency_key=…) / get / authorize / start / complete / fail / cancel / confirm_cancelled / mark_timed_out / mark_unknown` | `POST /actions/{id}/executions`, `GET`/`PATCH /executions/{id}` | **Live** — create key required |
 | `executions` | `retry(execution_id, …)` | `POST /executions/{id}/retry` | **Live**; requires an idempotency key |
-| `github` | `execute(typed_operation, idempotency_key=…, project_id=…)` | `POST /github/operations` | **Live** — all seven governed operations; server-owned credential and allowlist |
+| `github` | `execute(typed_operation, idempotency_key=…, project_key=…)` | `POST /github/operations` | **Live** — all seven governed operations; server-owned credential and allowlist |
 | `filesystem` | `execute(FilesystemRead/Write/Delete/Mkdir/Rename/Move, …)` | `POST /filesystem/operations` | **Live** — server-owned workspace and policy; bytes use base64 |
 | `shell` | `execute(ShellRun, …)` | `POST /shell/operations` | **Live** — argv-only; server-owned executable policy and process controls |
 | `git` | `execute(GitCommit/GitPush, …)` | `POST /git/operations` | **Live** — structured operations; server-owned repository, binary, and remotes |
@@ -311,8 +311,13 @@ voscus_sdk = ["py.typed"]
 - One Decision owns at most one root Execution, and each Execution owns at most
   one direct retry child. Create a new Decision for a genuinely new root attempt;
   do not rotate idempotency keys to retry an existing one.
-- `default_project_id` is applied to the live `executions` resource (and the
-  future `approvals` resource). It is intentionally **not** attached to
+- `default_project_key` is the client-wide project LOOKUP KEY, sent as the
+  `X-Voscus-Project-Key` header. `default_project_id` remains accepted as a
+  deprecated alias; setting both to different values raises. It is applied to
+  neither the `executions` request body (that field is a durable `project_id`
+  the server validates against the action's Project) nor the `approvals` query
+  string (that route takes no project filter). It is intentionally **not**
+  attached to
   `/decisions` or `/evaluate` payloads:
   the Phase-0 engine `Action` schema has no `project_id` field and rejects unknown
   fields, so injecting it would produce `invalid_action`.

@@ -40,6 +40,7 @@ from voscus.routes.support import (
     error_response,
     inject_request_id,
     load_json_object_request,
+    read_project_key,
     request_id_error,
     require_agent_for_action,
     resolve_header_request_id,
@@ -315,7 +316,9 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
     run_id, link_error = _optional_link(data, "run_id", request_id)
     if link_error is not None:
         return link_error
-    project_scope = request.headers.get("X-Voscus-Project-ID")
+    project_scope, header_error = read_project_key(request_id)
+    if header_error is not None:
+        return header_error
     lifecycle: SessionRunLifecycleService | None = current_app.config.get(
         "VOSCUS_LIFECYCLE_SERVICE"
     )

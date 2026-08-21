@@ -36,6 +36,37 @@ class Resource:
         self._transport = transport
         self._config = config
 
+    def _project_key(
+        self, project_key: str | None = None, project_id: str | None = None,
+    ) -> str | None:
+        """Resolve the caller-facing Project LOOKUP KEY for a request.
+
+        The value sent on the wire has never been a durable ``project_id`` — the
+        server resolves it to one (docs/phase2-scope.md §10.6). ``project_id``
+        is kept as a DEPRECATED alias so Phase 1 callers keep working.
+
+        Supplying both with different values raises rather than silently
+        picking one: two competing meanings for one concept is exactly the
+        confusion this rename exists to end. Falls back to the client-wide
+        default when neither is given.
+
+        Defined once here — the four resources that each hand-rolled this
+        fallback are the reason a rename touched four files instead of one.
+        """
+        if (
+            project_key is not None
+            and project_id is not None
+            and project_key != project_id
+        ):
+            raise VoscusValidationError(
+                "project_key and project_id disagree; project_id is a deprecated "
+                "alias for project_key — pass only one"
+            )
+        explicit = project_key if project_key is not None else project_id
+        if explicit is not None:
+            return explicit
+        return self._config.default_project_key
+
     @staticmethod
     def _meta(response: TransportResponse) -> ResponseMeta:
         raw = response.body if isinstance(response.body, dict) else {}

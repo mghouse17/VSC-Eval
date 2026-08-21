@@ -417,6 +417,34 @@ is safe.
 | `004_policy_version.sql` | Add `policy_version TEXT NOT NULL DEFAULT 'unknown'` to `decisions` | Protected at Python layer — `initialize_db` skips if version already in `schema_migrations` |
 | `005_audit_hash_chain.sql` | Add `previous_hash` / `entry_hash` columns; make `action_id` nullable; recreate all 5 indexes and 2 append-only triggers (table recreation required — SQLite cannot `ALTER COLUMN`) | Table recreation with `INSERT OR IGNORE` copy |
 
+### Upgrading past migration 031 — project-key collisions
+
+Migration 031 makes the caller-supplied project scope a **globally unique**
+`project_key`. The pre-031 namespace was agent-relative, so one scope could
+legitimately map to several Projects:
+
+```
+agent_A + "production"  ->  project UUID A
+agent_B + "production"  ->  project UUID B
+```
+
+031 refuses to run while any such collision exists, rather than picking a
+winner by row order. **Expect this on `__default__`**: every agent that ever
+ran without the project header got its own auto-created Project under that
+sentinel, so any deployment with two or more agents collides immediately.
+
+Before upgrading:
+
+```bash
+python scripts/check_project_key_collisions.py --db /path/to/voscus.db
+```
+
+It exits non-zero when work is needed and prints, per colliding key, every
+candidate Project's id, name, creator, creation time, granted agents, and
+bound-record counts. Keep the Project with real history; give the others a
+different key or retire them. There is no safe automatic resolution — any
+generated key changes what existing callers must send.
+
 **No rollback support in Phase 0.** Migrations are append-only; schema changes
 require new migration files.
 

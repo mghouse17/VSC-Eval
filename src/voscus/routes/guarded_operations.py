@@ -33,6 +33,7 @@ from voscus.routes.support import (
     check_agent_api_key,
     inject_request_id,
     load_json_object_request,
+    read_project_key,
     request_id_error,
     resolve_header_request_id,
 )
@@ -97,8 +98,11 @@ def _context(  # pylint: disable=too-many-return-statements
         return None, None, None, None, request_id_error(
             400, "invalid_idempotency_key", "Idempotency-Key is invalid", request_id,
         )
+    supplied_key, header_error = read_project_key(request_id)
+    if header_error is not None:
+        return None, None, None, None, header_error
     try:
-        scope = normalize_project_scope(request.headers.get("X-Voscus-Project-ID"))
+        scope = normalize_project_scope(supplied_key)
     except ReservedScopeError:
         return None, None, None, None, request_id_error(
             400, "invalid_project_scope", "Project scope is invalid", request_id,
@@ -140,10 +144,13 @@ def _runtime_context(
         return None, request_id_error(
             503, "lifecycle_unavailable", "Lifecycle linkage is unavailable", request_id,
         )
+    project_key, header_error = read_project_key(request_id)
+    if header_error is not None:
+        return None, header_error
     try:
         project_id, linked_session, linked_run = lifecycle.resolve_hierarchy(
             agent_id=actor.actor_id,
-            project_scope=request.headers.get("X-Voscus-Project-ID"),
+            project_scope=project_key,
             session_id=session_id, run_id=run_id, require_active=True,
         )
     except (LifecycleNotFoundError, LifecycleTransitionError):

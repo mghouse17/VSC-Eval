@@ -36,7 +36,22 @@ __all__ = [
     "load_json_object_request",
     "reject_unknown_top_level_fields",
     "ALLOWED_TOP_LEVEL_REQUEST_FIELDS",
+    "PROJECT_KEY_HEADER",
+    "LEGACY_PROJECT_KEY_HEADER",
+    "read_project_key",
 ]
+
+# The caller-supplied Project *lookup key* travels in a header. The Phase 1
+# spelling, X-Voscus-Project-ID, is a misnomer: it has never carried a durable
+# projects.project_id, only the lookup key (docs/phase2-scope.md §10.6). The
+# correct spelling is served alongside it and the old one stays a deprecated
+# alias.
+#
+# Neither header's value is EVER interpreted as a raw project_id. Both are
+# resolved through ProjectService.resolve_key_for_agent, so a caller cannot
+# choose or spoof a Project identity by putting a UUID in a header.
+PROJECT_KEY_HEADER = "X-Voscus-Project-Key"
+LEGACY_PROJECT_KEY_HEADER = "X-Voscus-Project-ID"
 
 # Shared top-level request-body allowlist for the authenticated evaluation
 # endpoints (POST /decisions and POST /evaluate). Both routes reject any other
@@ -95,6 +110,31 @@ def inject_request_id(response: Response, request_id: str) -> Response:
 def request_id_error(status: int, code: str, message: str, request_id: str) -> Response:
     """Build an error_response and stamp it with the given request_id."""
     return inject_request_id(error_response(status, code, message), request_id)
+
+
+def read_project_key(request_id: str) -> tuple[str | None, Response | None]:
+    """Read the Project lookup key from either header spelling.
+
+    Returns ``(project_key, error)``. ``project_key`` is ``None`` when neither
+    header is present — callers decide what an absent key means for them
+    (routes resolve it to the deployment's default key, which must itself have
+    been explicitly provisioned).
+
+    Fails closed on ambiguity: presenting both spellings with **different**
+    values is a ``400``, never a silent pick. Two competing meanings for one
+    concept is exactly the confusion this rename exists to end. Identical
+    values are accepted, so a client can safely emit both during a rollout.
+    """
+    modern = request.headers.get(PROJECT_KEY_HEADER)
+    legacy = request.headers.get(LEGACY_PROJECT_KEY_HEADER)
+    if modern is not None and legacy is not None and modern.strip() != legacy.strip():
+        return None, request_id_error(
+            400, "conflicting_project_headers",
+            f"{PROJECT_KEY_HEADER} and {LEGACY_PROJECT_KEY_HEADER} disagree; "
+            f"send one, or send both with the same value",
+            request_id,
+        )
+    return (modern if modern is not None else legacy), None
 
 
 def resolve_header_request_id() -> tuple[str, bool, Response | None]:

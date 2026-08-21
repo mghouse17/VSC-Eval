@@ -15,9 +15,10 @@ __all__ = ["SessionsResource"]
 class SessionsResource(Resource):
     """Create, fetch, and terminally complete persisted sessions."""
 
-    def start(
+    def start(  # pylint: disable=too-many-arguments
         self, *, agent_name: str, metadata: Mapping[str, Any] | None = None,
-        idempotency_key: str | None = None, project_id: str | None = None,
+        idempotency_key: str | None = None, project_key: str | None = None,
+        project_id: str | None = None,
     ) -> Session:
         if not isinstance(agent_name, str) or not agent_name.strip():
             raise VoscusValidationError("agent_name must be a non-empty string")
@@ -25,20 +26,23 @@ class SessionsResource(Resource):
             "POST", "/sessions",
             json={"agent_name": agent_name, "metadata": dict(metadata or {})},
             idempotency_key=idempotency_key or generate_idempotency_key(),
-            project_id=self._scope(project_id),
+            project_key=self._project_key(project_key, project_id),
         )
         return self._parse_model(Session, response)
 
-    def get(self, session_id: str, *, project_id: str | None = None) -> Session:
+    def get(self, session_id: str, *, project_key: str | None = None,
+            project_id: str | None = None) -> Session:
         response = self._transport.request(
-            "GET", f"/sessions/{session_id}", project_id=self._scope(project_id),
+            "GET", f"/sessions/{session_id}",
+            project_key=self._project_key(project_key, project_id),
         )
         return self._parse_model(Session, response)
 
     def complete(  # pylint: disable=too-many-arguments
         self, session: Session, *, status: SessionStatus = SessionStatus.COMPLETED,
         summary: str | None = None,
-        idempotency_key: str | None = None, project_id: str | None = None,
+        idempotency_key: str | None = None, project_key: str | None = None,
+        project_id: str | None = None,
     ) -> Session:
         if not isinstance(session, Session):
             raise VoscusValidationError("complete() requires a Session model, not a raw id")
@@ -50,9 +54,6 @@ class SessionsResource(Resource):
         response = self._transport.request(
             "PATCH", f"/sessions/{session.session_id}", json=body,
             idempotency_key=idempotency_key or generate_idempotency_key(),
-            project_id=self._scope(project_id),
+            project_key=self._project_key(project_key, project_id),
         )
         return self._parse_model(Session, response)
-
-    def _scope(self, project_id: str | None) -> str | None:
-        return project_id if project_id is not None else self._config.default_project_id

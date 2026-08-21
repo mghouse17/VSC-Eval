@@ -26,6 +26,7 @@ import pytest
 from werkzeug.serving import make_server
 
 from tests.factories import make_action_dict
+from tests.project_provisioning import provision_for_app
 from voscus.app import create_app
 from voscus.config import Config
 from voscus_sdk import RunStatus, SessionStatus, VoscusClient
@@ -62,6 +63,8 @@ def live_base_url(tmp_path):
         try:
             # create_app opens the SQLite connection HERE, in this thread.
             app = create_app(E2EConfig)
+            # Provision on the same connection, for the same reason.
+            provision_for_app(app, project_key="e2e-project", agent_ids=(AGENT_ID,))
             server = make_server("127.0.0.1", 0, app, threaded=False)
             holder["server"] = server
             holder["port"] = server.server_port

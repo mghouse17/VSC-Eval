@@ -19,7 +19,8 @@ class RunsResource(Resource):
     def start(  # pylint: disable=too-many-arguments
         self, *, session: Session, objective: str,
         metadata: Mapping[str, Any] | None = None,
-        idempotency_key: str | None = None, project_id: str | None = None,
+        idempotency_key: str | None = None, project_key: str | None = None,
+        project_id: str | None = None,
     ) -> Run:
         if not isinstance(session, Session):
             raise VoscusValidationError("start() requires a Session model, not a raw id")
@@ -29,19 +30,21 @@ class RunsResource(Resource):
             "POST", f"/sessions/{session.session_id}/runs",
             json={"objective": objective, "metadata": dict(metadata or {})},
             idempotency_key=idempotency_key or generate_idempotency_key(),
-            project_id=self._scope(project_id),
+            project_key=self._project_key(project_key, project_id),
         )
         return self._parse_model(Run, response)
 
-    def get(self, run_id: str, *, project_id: str | None = None) -> Run:
+    def get(self, run_id: str, *, project_key: str | None = None,
+            project_id: str | None = None) -> Run:
         response = self._transport.request(
-            "GET", f"/runs/{run_id}", project_id=self._scope(project_id),
+            "GET", f"/runs/{run_id}", project_key=self._project_key(project_key, project_id),
         )
         return self._parse_model(Run, response)
 
     def complete(  # pylint: disable=too-many-arguments
         self, run: Run, *, status: RunStatus, summary: str | None = None,
-        idempotency_key: str | None = None, project_id: str | None = None,
+        idempotency_key: str | None = None, project_key: str | None = None,
+        project_id: str | None = None,
     ) -> Run:
         if not isinstance(run, Run):
             raise VoscusValidationError("complete() requires a Run model, not a raw id")
@@ -53,9 +56,6 @@ class RunsResource(Resource):
         response = self._transport.request(
             "PATCH", f"/runs/{run.run_id}", json=body,
             idempotency_key=idempotency_key or generate_idempotency_key(),
-            project_id=self._scope(project_id),
+            project_key=self._project_key(project_key, project_id),
         )
         return self._parse_model(Run, response)
-
-    def _scope(self, project_id: str | None) -> str | None:
-        return project_id if project_id is not None else self._config.default_project_id

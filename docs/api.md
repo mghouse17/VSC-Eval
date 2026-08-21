@@ -22,6 +22,10 @@ conventions shared across them.
 | `/executions/{execution_id}/lease/heartbeat` | POST | owning agent API key | **yes** | Renew the current fenced worker lease |
 | `/executions/{execution_id}` | PATCH | agent API key | **yes** | Apply one execution lifecycle transition |
 | `/executions/{execution_id}` | GET | agent API key | no (read) | Fetch one execution record |
+| `/projects` | POST | named operator | **yes** | Provision a Project and bind its caller-facing key |
+| `/projects` | GET | named operator | no (read) | List every Project in the deployment |
+| `/projects/{project_id}` | GET | named operator | no (read) | Fetch one Project and its keys |
+| `/projects/{project_id}/sessions` | GET | named operator | no (read) | Sessions in the Project **across all agents** |
 | `/recovery/operations` | GET | named operator + owning agent keys | no (read) | List UNKNOWN/stuck operations in one project scope |
 | `/recovery/operations/{operation_ref}` | GET | named operator + owning agent keys | no (read) | Inspect safe recovery evidence |
 | `/recovery/operations/{operation_ref}/evidence` | GET | named operator + owning agent keys | no (read) | Obtain a fresh server-owned provider evidence descriptor |
@@ -40,7 +44,7 @@ conventions shared across them.
 
 `POST /filesystem/operations`, `/shell/operations`, and `/git/operations` expose
 the existing guarded facades as authenticated remote executors. All require a
-printable `Idempotency-Key`; `X-Voscus-Project-ID` is bound into the opaque outer
+printable `Idempotency-Key`; the project key is bound into the opaque outer
 operation key. The server owns the workspace root, policies, executable and remote
 allowlists, Git binary, audit store, and approval records. Those configuration
 fields are not accepted or disclosed by the routes.
@@ -64,7 +68,11 @@ unguarded HTTP fallback.
 
 `POST /sessions`, `PATCH /sessions/{id}`, `POST /sessions/{id}/runs`, and
 `PATCH /runs/{id}` require agent authentication and `Idempotency-Key`. An optional
-`X-Voscus-Project-ID` participates in ownership and idempotency scope. GET routes
+`X-Voscus-Project-Key` carries the project KEY (the legacy `X-Voscus-Project-ID`
+spelling is a deprecated alias; sending both with different values is a `400`
+`conflicting_project_headers`). The key is resolved to a durable `project_id`,
+which is what ownership is checked against; the key itself scopes only the
+idempotency namespace. GET routes
 require the same authenticated agent and project scope; a cross-agent or
 cross-project lookup returns the same non-disclosing 404 as a missing resource.
 
@@ -102,7 +110,7 @@ URL, HTTP method, headers, policy, approval state, execution lease, and mutation
 dispatch. A caller cannot supply any of those values.
 
 The route requires agent authentication and a printable ASCII `Idempotency-Key`
-(maximum 256 characters). An optional `X-Voscus-Project-ID` scopes the durable
+(maximum 256 characters). An optional `X-Voscus-Project-Key` scopes the durable
 operation ledger. Reuse the same key, actor, project, and request after a lost
 response or after resolving an approval; changing the request under the same key
 returns `409 idempotency_conflict`.
@@ -603,7 +611,7 @@ reauthorization_required` without creating an Execution row.
 Recovery calls require both `X-Voscus-Admin-Key` for a named entry in
 `VOSCUS_OPERATOR_KEYS` and the owning agent credential via `Authorization:
 Bearer` or `X-Voscus-API-Key`. The legacy shared admin credential is refused.
-An absent `X-Voscus-Project-ID` selects only the default project bucket; a
+An absent project key selects only the default project bucket; a
 present value selects exactly that project. Cross-principal and cross-project
 lookups return 404.
 

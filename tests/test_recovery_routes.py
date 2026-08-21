@@ -29,6 +29,7 @@ from voscus.github_gateway.auth import GitHubCredential
 from voscus.github_gateway.client import GitHubClient
 from voscus.github_gateway.recovery import GitHubEvidenceVerifier
 from tests.github_gateway_support import FakeTransport, make_config
+from tests.project_provisioning import provision_project
 
 
 class RecoveryConfig(Config):
@@ -367,6 +368,8 @@ def _seed_scoped_lifecycle(app, *, agent_id="agent-1", scope="scoped-project", k
     db = app.config["VOSCUS_DB_SERVICE"]
     executions = app.config["VOSCUS_EXECUTION_SERVICE"]
     conn = db.connection
+    # Phase 2 requires the Project to exist before the agent presents its key.
+    provision_project(conn, project_key=scope, agent_ids=(agent_id,))
     lifecycle = SessionRunLifecycleService(conn)
     with conn:
         session, _ = lifecycle.start_session(

@@ -98,8 +98,11 @@ class Executions(Resource):
     ) -> Execution:
         """Create an Execution — ``POST /actions/{id}/executions`` (live route)."""
         payload = request.to_payload()
-        if "project_id" not in payload and self._config.default_project_id is not None:
-            payload["project_id"] = self._config.default_project_id
+        # The client default is a caller-facing project KEY; this body field is
+        # a durable project_id that the server validates against the action's
+        # own Project (404 project_not_found otherwise). Injecting the key here
+        # produced a request that could only fail, so it is not injected: a
+        # caller who wants to set it passes a real project_id on the request.
         response = self._transport.request(
             "POST",
             f"/actions/{action_id}/executions",

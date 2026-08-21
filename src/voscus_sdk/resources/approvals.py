@@ -63,7 +63,6 @@ class Approvals(Resource):
     def list(  # pylint: disable=too-many-arguments,too-many-locals
         self,
         *,
-        project_id: str | None = None,
         status: str | None = None,
         agent: str | None = None,
         action_type: str | None = None,
@@ -77,13 +76,14 @@ class Approvals(Resource):
         """List approvals — ``GET /approvals`` (newest first).
 
         Filters mirror the server (status, agent, action_type, decision, repository,
-        created_after/before) with keyset ``cursor`` pagination. Falls back to the
-        client's ``default_project_id`` when ``project_id`` is not given.
+        created_after/before) with keyset ``cursor`` pagination.
+
+        There is deliberately NO project filter: ``GET /approvals`` is an
+        operator route that reads every approval in the deployment and accepts
+        no project argument. This previously sent a ``project_id`` query param
+        that the server silently ignored, which read as a filter that worked.
         """
         params: dict[str, str] = {}
-        effective_project = project_id or self._config.default_project_id
-        if effective_project is not None:
-            params["project_id"] = effective_project
         for key, value in (
             ("status", status), ("agent", agent), ("action_type", action_type),
             ("decision", decision), ("repository", repository),

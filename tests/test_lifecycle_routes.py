@@ -13,6 +13,7 @@ from voscus.config import Config
 from voscus.db import domain_store
 from voscus.db.lifecycle_service import SessionRunLifecycleService
 from voscus.db.store import connect_db, initialize_db
+from tests.project_provisioning import provision_for_app, provision_project
 from voscus.domain_model.enums import RunStatus, SessionStatus
 from voscus.domain_model.run import Run
 
@@ -24,8 +25,30 @@ class LifecycleConfig(Config):
     VOSCUS_POLICY_PATH = "policies/examples.yaml"
 
 
+# Every project key these tests present must be provisioned explicitly —
+# Phase 2 does not create Projects on first use. "project-2" is granted to
+# agent-1 only so the cross-project cases below are genuine authorization
+# failures rather than unknown-key failures.
+_TEST_PROJECTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("project-1", ("agent-1", "agent-2")),
+    ("project-2", ("agent-1",)),
+)
+
+
 def _app():
-    return create_app(LifecycleConfig)
+    app = create_app(LifecycleConfig)
+    for project_key, agent_ids in _TEST_PROJECTS:
+        provision_for_app(app, project_key=project_key, agent_ids=agent_ids)
+    return app
+
+
+def _seed_db(db_path):
+    """Initialize a file-backed DB and provision the shared test projects."""
+    seed = connect_db(db_path)
+    initialize_db(seed)
+    for project_key, agent_ids in _TEST_PROJECTS:
+        provision_project(seed, project_key=project_key, agent_ids=agent_ids)
+    seed.close()
 
 
 def _headers(key="key-1", operation_key="op-1", project="project-1"):
@@ -179,9 +202,12 @@ def test_existing_run_replays_after_parent_session_ends_but_new_run_is_refused()
 
 def test_concurrent_session_replay_creates_one_canonical_record(tmp_path):
     db_path = str(tmp_path / "lifecycle-race.db")
-    seed = connect_db(db_path)
-    initialize_db(seed)
-    seed.close()
+    _seed_db(db_path)
+    before = connect_db(db_path)
+    try:
+        projects_before = before.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
+    finally:
+        before.close()
 
     def create_once(_index):
         conn = connect_db(db_path)
@@ -203,7 +229,12 @@ def test_concurrent_session_replay_creates_one_canonical_record(tmp_path):
         assert verify.execute(
             "SELECT COUNT(*) FROM sessions WHERE owner_agent_id = 'agent-1'"
         ).fetchone()[0] == 1
-        assert verify.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 1
+        # The race must not mint Projects. Compared against the provisioned
+        # count rather than a literal: what matters is that eight concurrent
+        # callers added none, not how many the fixture set up.
+        assert verify.execute(
+            "SELECT COUNT(*) FROM projects"
+        ).fetchone()[0] == projects_before
     finally:
         verify.close()
 
@@ -267,9 +298,7 @@ def test_multiple_runs_are_running_concurrently_in_one_session(tmp_path):
     must not count, cap, or serialize sibling runs. Submission is concurrent to
     prove distinct idempotency keys are not collapsed into one another."""
     db_path = str(tmp_path / "concurrent-runs.db")
-    seed = connect_db(db_path)
-    initialize_db(seed)
-    seed.close()
+    _seed_db(db_path)
 
     opening = connect_db(db_path)
     try:
@@ -334,6 +363,7 @@ def test_no_phase2_path_produces_pending_but_the_value_stays_reserved(tmp_path):
     conn = connect_db(str(tmp_path / "pending.db"))
     try:
         initialize_db(conn)
+        provision_project(conn, project_key="project-1", agent_ids=("agent-1",))
         service = SessionRunLifecycleService(conn)
         created_session, _ = service.start_session(
             agent_id="agent-1", project_scope="project-1", agent_name="codex",
@@ -377,6 +407,7 @@ def test_session_actor_is_never_updated_after_insertion(tmp_path):
     conn = connect_db(str(tmp_path / "actor.db"))
     try:
         initialize_db(conn)
+        provision_project(conn, project_key="project-1", agent_ids=("agent-1",))
         service = SessionRunLifecycleService(conn)
         session, _ = service.start_session(
             agent_id="agent-1", project_scope="project-1", agent_name="codex",

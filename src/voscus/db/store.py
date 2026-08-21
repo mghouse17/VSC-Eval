@@ -129,6 +129,11 @@ _VALID_EVENT_TYPE: frozenset[str] = frozenset({
     "session_completed",
     "run_started",
     "run_completed",
+    # Explicit Project provisioning (migration 032). Same shape as the 028
+    # events: not Actions, so project_id/project_key/agent_id live in
+    # metadata_json rather than a linkage column.
+    "project_created",
+    "project_grant_added",
 })
 
 

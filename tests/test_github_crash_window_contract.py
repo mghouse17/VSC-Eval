@@ -834,9 +834,11 @@ def scoped_unknown(tmp_path_factory) -> _ScopedUnknown:
     try:
         life = start_lifecycle(
             server.base_url, _SCOPED_PROJECT, key_prefix=_SCOPED_KEY,
+            db_path=server.db_path,
         )
         other = start_lifecycle(
             server.base_url, _OTHER_PROJECT, key_prefix=f"{_SCOPED_KEY}-other",
+            db_path=server.db_path,
         )
         server.store.update(lose_response=True)
         with pytest.raises(VoscusError):
