@@ -35,6 +35,10 @@ __all__ = [
     "ExecutionLeaseFencedError",
     "ExecutionDeadlineExceededError",
     "ExecutionOutcomeUnknownError",
+    "HierarchyError",
+    "HierarchyIncompleteError",
+    "HierarchyMismatchError",
+    "HierarchyReparentError",
 ]
 
 
@@ -186,3 +190,51 @@ class ExecutionStaleStateError(ExecutionTransitionError):
     before this is raised (see ExecutionService._handle_stale)."""
 
     code = "stale_execution_state"
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 hierarchy invariants
+# ---------------------------------------------------------------------------
+#
+# An Action (and its Decision) is either wholly outside the Session/Run
+# hierarchy or wholly inside it: (NULL, NULL, NULL) or (set, set, set), with
+# the three ids belonging to ONE hierarchy, and immutable once written.
+# See docs/phase2-scope.md 5.4 and 10.6.
+#
+# Deliberately NOT reused: LifecycleTransitionError. Lifecycle *state* (is this
+# session terminal?) and hierarchy *linkage* (do these ids form one tree?) are
+# separate invariants with separate caller fixes, so they must not share a code.
+# All three map to HTTP 409.
+
+
+class HierarchyError(Exception):
+    """Base for hierarchy-linkage failures. Carries a stable ``code``."""
+
+    code: str = "hierarchy_error"
+
+
+class HierarchyIncompleteError(HierarchyError):
+    """A partial hierarchy was supplied: some of Project/Session/Run present,
+    others missing. Session-only and run-only both land here."""
+
+    code = "incomplete_hierarchy"
+
+
+class HierarchyMismatchError(HierarchyError):
+    """Complete ids were supplied, but they do not belong to one hierarchy.
+
+    Raised ONLY once the caller is authorized for every id involved. An id the
+    caller may not access raises the non-disclosing LifecycleNotFoundError
+    instead, so this error never reveals the existence of another Project,
+    Session, or Run (docs/phase2-scope.md 10.6 D3).
+    """
+
+    code = "hierarchy_mismatch"
+
+
+class HierarchyReparentError(HierarchyError):
+    """An already-linked Action or Decision would be moved to a different
+    parent, or unlinked. Linkage is write-once; re-requesting the IDENTICAL
+    linkage is an idempotent no-op and does not raise."""
+
+    code = "hierarchy_reparenting_conflict"

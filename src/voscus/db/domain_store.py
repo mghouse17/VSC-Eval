@@ -23,7 +23,13 @@ import sqlite3
 from typing import Any
 
 from voscus.db.serialization import dumps_json
-from voscus.db.store import DatabaseError
+from voscus.db.errors import (
+    HierarchyIncompleteError,
+    HierarchyMismatchError,
+    HierarchyReparentError,
+)
+from voscus.db.store import DatabaseError, append_audit_event
+from voscus.db.txn import unit_of_work
 from voscus.domain_model.action import Action, ActorRef, TargetRef
 from voscus.domain_model.approval import Approval
 from voscus.domain_model.decision import Decision, risk_level_for_score
@@ -48,6 +54,7 @@ __all__ = [
     "load_decision",
     "load_approval",
     "load_canonical_action",
+    "audit_hierarchy_rejection",
     "link_action_hierarchy",
     "link_decision_hierarchy",
 ]
@@ -258,6 +265,128 @@ def find_execution_by_attempt_identity(
     return _execution_from_row(dict(row))
 
 
+_HIERARCHY_COLUMNS = ("project_id", "session_id", "run_id")
+
+
+def _validate_link_shape(
+    project_id: str | None, session_id: str | None, run_id: str | None,
+) -> bool:
+    """Enforce the two-shapes rule; return True when fully linked.
+
+    Phase 2 permits exactly ``(NULL, NULL, NULL)`` or ``(set, set, set)``.
+    Anything between is refused HERE as well as by the table CHECK, so a caller
+    gets a typed error rather than a raw constraint failure, and so the rule
+    holds even against a database that predates the constraint.
+    """
+    present = [value is not None for value in (project_id, session_id, run_id)]
+    if all(present):
+        return True
+    if not any(present):
+        return False
+    supplied = [
+        name for name, value in zip(_HIERARCHY_COLUMNS, (project_id, session_id, run_id))
+        if value is not None
+    ]
+    raise HierarchyIncompleteError(
+        "hierarchy linkage must supply project_id, session_id and run_id together "
+        f"or none of them; got only {', '.join(supplied)}"
+    )
+
+
+def _link_hierarchy(  # pylint: disable=too-many-arguments
+    conn: sqlite3.Connection,
+    *,
+    table: str,
+    id_column: str,
+    row_id: str,
+    project_id: str | None,
+    session_id: str | None,
+    run_id: str | None,
+) -> bool:
+    """Write-once hierarchy linkage. Returns True if this call did the linking.
+
+    Guarded UPDATE + disambiguating re-read, the pattern already used by
+    ``cas_update_execution_status`` and ``operation_ledger.transition``: the
+    ``IS NULL`` predicate lives in the statement, so two concurrent first-links
+    cannot both win and the loser is told precisely why. Never last-write-wins.
+
+    Returns False for an idempotent replay of the IDENTICAL linkage, so callers
+    can skip duplicate side effects. Caller owns the transaction.
+    """
+    if not _validate_link_shape(project_id, session_id, run_id):
+        return False  # (NULL, NULL, NULL): standalone, nothing to write.
+
+    cur = conn.execute(
+        f"""UPDATE {table} SET project_id = ?, session_id = ?, run_id = ?
+            WHERE {id_column} = ?
+              AND project_id IS NULL AND session_id IS NULL
+              AND run_id IS NULL""",  # nosec B608 - fixed internal names
+        (project_id, session_id, run_id, row_id),
+    )
+    if cur.rowcount == 1:
+        return True
+
+    # Lost the guard. Three distinct causes; the caller deserves to know which.
+    existing = conn.execute(
+        f"SELECT project_id, session_id, run_id FROM {table} "  # nosec B608 - fixed names
+        f"WHERE {id_column} = ?",
+        (row_id,),
+    ).fetchone()
+    if existing is None:
+        raise DatabaseError(f"No {id_column[:-3]} found with {id_column} {row_id!r}")
+    current = (existing["project_id"], existing["session_id"], existing["run_id"])
+    if current == (project_id, session_id, run_id):
+        return False  # Identical replay: a no-op, not a conflict.
+    raise HierarchyReparentError(
+        f"{table[:-1]} {row_id!r} is already linked to "
+        f"project={current[0]!r} session={current[1]!r} run={current[2]!r} "
+        "and hierarchy linkage is write-once"
+    )
+
+
+def audit_hierarchy_rejection(  # pylint: disable=too-many-arguments
+    conn: sqlite3.Connection,
+    *,
+    reason: str,
+    actor_type: str = "system",
+    actor_id: str = "voscus-core",
+    action_id: str | None = None,
+    decision_id: str | None = None,
+    attempted: tuple[str | None, str | None, str | None] | None = None,
+    request_id: str | None = None,
+) -> None:
+    """Record a refused hierarchy linkage.
+
+    **Call this only AFTER the transaction holding the refused mutation has
+    rolled back.** Appending it inside that transaction would destroy the very
+    evidence it exists to preserve — a rejection leaves no current-state change,
+    so the audit row is the only trace it ever happened. This mirrors
+    ``ExecutionService._commit_rejection``, which is likewise invoked once the
+    failed compare-and-swap scope has exited.
+
+    ``unit_of_work`` here commits on its own because no owner holds the
+    connection at that point; inside an owned scope it would silently defer and
+    roll back with the owner (see txn.py's ContextVar ownership tracking).
+
+    One event with a machine-readable ``reason`` rather than one event type per
+    failure mode, matching ``execution_transition_rejected``'s ``reason_code``.
+    """
+    metadata: dict[str, Any] = {"reason": reason}
+    if attempted is not None:
+        metadata["attempted_project_id"] = attempted[0]
+        metadata["attempted_session_id"] = attempted[1]
+        metadata["attempted_run_id"] = attempted[2]
+    if request_id is not None:
+        metadata["request_id"] = request_id
+    with unit_of_work(conn):
+        append_audit_event(
+            conn, event_type="hierarchy_link_rejected",
+            actor_type=actor_type, actor_id=actor_id,
+            action_id=action_id, decision_id=decision_id,
+            metadata=metadata,
+        )
+
+
 def link_action_hierarchy(
     conn: sqlite3.Connection,
     action_id: str,
@@ -265,17 +394,20 @@ def link_action_hierarchy(
     project_id: str | None,
     session_id: str | None,
     run_id: str | None,
-) -> None:
-    """Attach an already-recorded action (voscus.db.store.record_action) to its
-    Project/Session/Run. Separate from record_action() so Phase 0's insert
-    statement and its exact column list are never modified.
+) -> bool:
+    """Attach an already-recorded action to its Project/Session/Run, once.
+
+    Separate from record_action() so Phase 0's insert statement and its exact
+    column list are never modified.
+
+    Write-once (docs/phase2-scope.md 10.6): an Action may go from unlinked to
+    fully linked, never to a different parent and never back to unlinked.
+    Re-requesting the identical linkage returns False rather than raising.
     """
-    cur = conn.execute(
-        "UPDATE actions SET project_id = ?, session_id = ?, run_id = ? WHERE action_id = ?",
-        (project_id, session_id, run_id, action_id),
+    return _link_hierarchy(
+        conn, table="actions", id_column="action_id", row_id=action_id,
+        project_id=project_id, session_id=session_id, run_id=run_id,
     )
-    if cur.rowcount == 0:
-        raise DatabaseError(f"No action found with action_id {action_id!r}")
 
 
 def link_decision_hierarchy(
@@ -285,18 +417,38 @@ def link_decision_hierarchy(
     project_id: str | None,
     session_id: str | None,
     run_id: str | None,
-) -> None:
-    """Attach an already-recorded decision (voscus.db.store.record_decision)
-    to its Project/Session/Run. Symmetric with link_action_hierarchy(), for
-    the same reason: Phase 0's record_decision() insert statement is never
-    modified.
+) -> bool:
+    """Attach an already-recorded decision to its Project/Session/Run, once.
+
+    Symmetric with link_action_hierarchy(), plus one extra rule: **the Action's
+    persisted hierarchy is authoritative.** A Decision may not claim a hierarchy
+    its Action does not have, so a Decision for an Action in run R1 cannot be
+    linked to R2 even when every id exists and is owned by the caller.
+
+    Checked here rather than by a CHECK because it is cross-table; a trigger
+    backs it up for writers that bypass this layer.
     """
-    cur = conn.execute(
-        "UPDATE decisions SET project_id = ?, session_id = ?, run_id = ? WHERE decision_id = ?",
-        (project_id, session_id, run_id, decision_id),
+    if _validate_link_shape(project_id, session_id, run_id):
+        action = conn.execute(
+            """SELECT a.project_id, a.session_id, a.run_id
+               FROM decisions AS d JOIN actions AS a ON a.action_id = d.action_id
+               WHERE d.decision_id = ?""",
+            (decision_id,),
+        ).fetchone()
+        if action is None:
+            raise DatabaseError(f"No decision found with decision_id {decision_id!r}")
+        claimed = (project_id, session_id, run_id)
+        persisted = (action["project_id"], action["session_id"], action["run_id"])
+        if persisted != claimed:
+            raise HierarchyMismatchError(
+                f"decision {decision_id!r} claims hierarchy {claimed!r} but its "
+                f"action is linked to {persisted!r}; the action is authoritative"
+            )
+    return _link_hierarchy(
+        conn, table="decisions", id_column="decision_id", row_id=decision_id,
+        project_id=project_id, session_id=session_id, run_id=run_id,
     )
-    if cur.rowcount == 0:
-        raise DatabaseError(f"No decision found with decision_id {decision_id!r}")
+
 
 
 def load_project(conn: sqlite3.Connection, project_id: str) -> Project | None:

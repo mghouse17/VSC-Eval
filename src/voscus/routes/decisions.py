@@ -11,6 +11,7 @@ from flask import Blueprint, current_app, jsonify, request
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from voscus.db import DatabaseService, domain_store
+from voscus.db.errors import HierarchyError
 from voscus.db.lifecycle_service import (
     LifecycleNotFoundError,
     LifecycleTransitionError,
@@ -40,6 +41,7 @@ from voscus.routes.support import (
     error_response,
     inject_request_id,
     load_json_object_request,
+    hierarchy_conflict_error,
     read_project_key,
     request_id_error,
     require_agent_for_action,
@@ -330,7 +332,13 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
             )
             if lifecycle is not None else (None, None, None)
         )
+    except HierarchyError as exc:
+        # 409 incomplete_hierarchy / hierarchy_mismatch. Replaces the old
+        # 400 invalid_lifecycle_link and the 404 this route returned for a
+        # session/run mismatch, so every route now answers alike.
+        return hierarchy_conflict_error(exc, request_id)
     except LifecycleNotFoundError:
+        # Still non-disclosing: the caller is not authorized for an id here.
         return _make_rid_error(404, "lifecycle_not_found", "Resource not found", request_id)
     except (LifecycleTransitionError, ReservedScopeError):
         return _make_rid_error(
@@ -363,11 +371,13 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
                 agent_id=auth_result.principal.id, project_scope=project_scope,
                 session_id=session_id, run_id=run_id, require_active=True,
             )
-        except (LifecycleNotFoundError, LifecycleTransitionError):
+        except (HierarchyError, LifecycleNotFoundError, LifecycleTransitionError) as exc:
             if ledger_row is not None:
                 _release_ledger_after_transient_failure(
                     svc_for_ledger, ledger_row, request_id,
                 )
+            if isinstance(exc, HierarchyError):
+                return hierarchy_conflict_error(exc, request_id)
             return _make_rid_error(
                 409, "invalid_lifecycle_transition",
                 "The linked lifecycle is not active", request_id,
@@ -439,7 +449,11 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
                 request_id=request_id,
             )
             project_id, linked_session_id, linked_run_id = hierarchy
-            if linked_session_id is not None:
+            # resolve_hierarchy now returns all-three or none, so testing the
+            # run is testing full linkage. This transaction already spans
+            # persist + audit + link (D9), so a failure here rolls back the
+            # Action's creation evidence with it.
+            if linked_run_id is not None:
                 domain_store.link_action_hierarchy(
                     svc.connection, action_id, project_id=project_id,
                     session_id=linked_session_id, run_id=linked_run_id,
@@ -459,6 +473,29 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
                     policy_outcome=result.decision_result.decision.value,
                     action_id=action_id, decision_id=decision_id,
                 )
+    # A hierarchy conflict is a CLIENT error, not a persistence outage, so it is
+    # caught ahead of the broad handler below. The owning transaction has
+    # already unwound by the time we get here, which is exactly what lets the
+    # rejection audit commit independently (docs/phase2-scope.md 10.6 D8) —
+    # appending it inside that transaction would roll it back with the write.
+    except HierarchyError as exc:
+        if ledger_row is not None:
+            _release_ledger_after_transient_failure(
+                svc_for_ledger, ledger_row, request_id
+            )
+        try:
+            domain_store.audit_hierarchy_rejection(
+                svc.connection, reason=exc.code,
+                attempted=hierarchy, request_id=request_id,
+            )
+        except (DatabaseError, sqlite3.Error):
+            # The rejection stands regardless: failing to record it must never
+            # turn into accepting the linkage.
+            _log.error(
+                "voscus.decisions.hierarchy_rejection_audit_failed",
+                extra={"request_id": request_id, "reason": exc.code},
+            )
+        return hierarchy_conflict_error(exc, request_id)
     # Fail closed on ANY persistence failure: a 200 must guarantee durability.
     except Exception as exc:  # pylint: disable=broad-except
         _log.error(

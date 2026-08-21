@@ -9,6 +9,7 @@ from typing import Any, Mapping
 
 from voscus.db import domain_store
 from voscus.db.operation_ledger import normalize_project_scope
+from voscus.db.errors import HierarchyIncompleteError, HierarchyMismatchError
 from voscus.db.project_service import ProjectNotFoundError, ProjectService
 from voscus.db.serialization import dumps_json
 from voscus.db.store import append_audit_event
@@ -271,22 +272,45 @@ class SessionRunLifecycleService:
         session_id: str | None, run_id: str | None,
         require_active: bool,
     ) -> tuple[str | None, str | None, str | None]:
-        """Authorize and resolve an optional Session/Run decision linkage."""
+        """Authorize and resolve an optional Session/Run linkage.
+
+        Returns either ``(None, None, None)`` (standalone) or a fully populated
+        triple. There is deliberately no third shape: an Action is wholly
+        outside the Phase 2 hierarchy or wholly inside it
+        (docs/phase2-scope.md 5.4).
+
+        Order is load-bearing. **Authorization is resolved before shape** so an
+        id the caller may not see raises the non-disclosing
+        ``LifecycleNotFoundError``, and ``HierarchyMismatchError`` is reachable
+        only once the caller is authorized for BOTH ids under the resolved
+        (project_id, agent) pair — at which point 409 reveals nothing they were
+        not already entitled to.
+        """
         if session_id is None and run_id is None:
             return None, None, None
-        if session_id is None:
-            raise LifecycleTransitionError("run_id requires session_id")
+        if session_id is None or run_id is None:
+            # Half-linked. Refused before any lookup, so it discloses nothing.
+            missing = "run_id" if run_id is None else "session_id"
+            raise HierarchyIncompleteError(
+                f"linking to a Phase 2 workflow requires both session_id and "
+                f"run_id; {missing} is missing"
+            )
         scope = normalize_project_scope(project_scope)
         project_id = self._resolve_project_id(agent_id, scope)
         session = self._owned_session_row(session_id, agent_id, project_id)
         if require_active and SessionStatus(session["status"]) is not SessionStatus.ACTIVE:
             raise LifecycleTransitionError("session is terminal")
-        if run_id is not None:
-            run = self._owned_run_row(run_id, agent_id, project_id)
-            if run["session_id"] != session_id:
-                raise LifecycleNotFoundError("run not found")
-            if require_active and RunStatus(run["status"]) is not RunStatus.RUNNING:
-                raise LifecycleTransitionError("run is not running")
+        run = self._owned_run_row(run_id, agent_id, project_id)
+        if run["session_id"] != session_id:
+            # Both ids authorized under this project+agent, but they are not one
+            # hierarchy. Naming that is safe precisely because authorization
+            # already passed for both.
+            raise HierarchyMismatchError(
+                f"run {run_id!r} belongs to session {run['session_id']!r}, "
+                f"not {session_id!r}"
+            )
+        if require_active and RunStatus(run["status"]) is not RunStatus.RUNNING:
+            raise LifecycleTransitionError("run is not running")
         return session["project_id"], session_id, run_id
 
     def complete_run(  # pylint: disable=too-many-arguments,too-many-locals

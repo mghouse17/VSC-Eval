@@ -36,6 +36,7 @@ __all__ = [
     "load_json_object_request",
     "reject_unknown_top_level_fields",
     "ALLOWED_TOP_LEVEL_REQUEST_FIELDS",
+    "hierarchy_conflict_error",
     "PROJECT_KEY_HEADER",
     "LEGACY_PROJECT_KEY_HEADER",
     "read_project_key",
@@ -110,6 +111,21 @@ def inject_request_id(response: Response, request_id: str) -> Response:
 def request_id_error(status: int, code: str, message: str, request_id: str) -> Response:
     """Build an error_response and stamp it with the given request_id."""
     return inject_request_id(error_response(status, code, message), request_id)
+
+
+def hierarchy_conflict_error(exc: Exception, request_id: str) -> Response:
+    """Map a hierarchy-linkage failure to its 409.
+
+    One helper for every route so the three codes cannot drift apart the way
+    the pre-Phase-2 mapping did (/decisions answered 400 and 404 where the
+    guarded and GitHub routes answered 409 for the same input).
+
+    The code comes from the exception's own ``code`` attribute, so adding a
+    hierarchy error cannot silently fall through to a generic message. Lifecycle
+    *state* errors are deliberately NOT handled here: a terminal session and a
+    malformed hierarchy need different fixes from the caller.
+    """
+    return request_id_error(409, exc.code, str(exc), request_id)
 
 
 def read_project_key(request_id: str) -> tuple[str | None, Response | None]:

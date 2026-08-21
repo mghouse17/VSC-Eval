@@ -223,6 +223,11 @@ AUDIT_LINKAGE: Final[dict[str, LinkageRule]] = {
     # metadata_json (see migration 032).
     "project_created": _rule(),
     "project_grant_added": _rule(),
+
+    # --- refused hierarchy linkage -----------------------------------------
+    # Permitted, not required: the Action may not exist yet when an incomplete
+    # hierarchy is refused, and a reparent attempt names the row it protected.
+    "hierarchy_link_rejected": _rule(permitted=("action_id", "decision_id")),
 }
 
 

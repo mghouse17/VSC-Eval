@@ -198,13 +198,79 @@ resolves to a Project, Session, and Run.** Legacy standalone Actions may
 remain unlinked. Backward compatibility buys nothing if it also buys
 unreconstructable workflows.
 
-> **Behavior change.** Today a `session_id` supplied *without* a `run_id` is
-> accepted and links the Action to the Session only; only the reverse
-> (`run_id` alone) is refused, with a `409`. Under the invariant above, a
-> half-linked Action becomes invalid: once a caller declares itself
-> session-aware, it must name the Run. This must ship as a deliberate,
-> announced change — it is the one place Phase 2 tightens an existing
-> accepted request shape.
+> **Behavior change, now shipped.** A `session_id` without a `run_id` used to
+> be accepted and linked the Action to the Session only. It is now
+> **409 `incomplete_hierarchy`**, as is every other partial shape: once a
+> caller declares itself session-aware it must name the Run. This is the one
+> place Phase 2 tightens an already-accepted request shape.
+
+#### Enforcement (migration 033)
+
+Four layers, each answering what the others structurally cannot:
+
+| Layer | Guarantees | Mechanism |
+|---|---|---|
+| CHECK | the hierarchy is completely absent or completely present | `actions` / `decisions` table constraint |
+| Foreign keys | every referenced Project / Session / Run exists | three FKs per table |
+| Triggers | those real rows belong to **one** tree, and linkage never changes once written | `BEFORE INSERT`/`UPDATE`, cross-table |
+| Service | the caller gets a precise 409, not a raw SQLite error | `resolve_hierarchy`, the link primitives |
+
+A CHECK alone accepts three invented UUIDs — correctly shaped, entirely
+fictional. Foreign keys alone accept a real Session from Project A beside a
+real Run from Session B — every reference valid, the membership a lie. Only
+triggers can cross tables, because SQLite CHECK cannot subquery.
+
+Session and Run parentage are trigger-enforced too. That was already true of
+every code path; the triggers make it structural, so a future generic update
+helper cannot quietly make the columns writable.
+
+**Not applied to `executions`**, which legitimately carries project-only rows.
+
+#### Errors
+
+Lifecycle *state* and hierarchy *linkage* are separate invariants and
+deliberately do **not** share a code:
+
+| Code | HTTP | Meaning |
+|---|---|---|
+| `incomplete_hierarchy` | 409 | Some of Project/Session/Run present, others missing |
+| `hierarchy_mismatch` | 409 | Complete ids supplied, but not one hierarchy |
+| `hierarchy_reparenting_conflict` | 409 | An already-linked record would move |
+
+Uniform across every route. Previously `/decisions` answered `400` for
+run-only and `404` for a mismatch while the guarded and GitHub routes answered
+`409` for both.
+
+**Non-disclosure is unchanged and takes precedence.** Authorization resolves
+*first*: an id the caller may not access under the resolved
+(`project_id`, agent) pair still yields the non-disclosing
+`404 lifecycle_not_found`. `hierarchy_mismatch` is reachable only once the
+caller is authorized for **both** ids, at which point naming the mismatch
+reveals nothing they were not already entitled to see.
+
+#### Write-once, with idempotent replay
+
+Linkage goes `(NULL, NULL, NULL) → (set, set, set)` and never moves again — not
+to another parent, not back to unlinked. Re-requesting the **identical**
+linkage is an idempotent no-op, not a conflict. The guard lives in the `UPDATE`
+predicate itself, so two concurrent first-links cannot both win; the loser gets
+a deterministic `hierarchy_reparenting_conflict`, never last-write-wins.
+
+#### Audit
+
+Refused linkage emits `hierarchy_link_rejected` with a machine-readable
+`reason`, committed **after** the rejected transaction has rolled back — a
+rejection changes no current state, so that row is its only trace, and
+appending it inside the doomed transaction would destroy it.
+
+There is deliberately **no success event**. Linkage is already authoritative in
+the Action/Decision row and is committed in the *same* transaction as
+`action_recorded`, so an event would duplicate state rather than add history.
+That reasoning is only valid because the boundary genuinely exists: all three
+creation paths now wrap persist + audit + link in one `immediate_transaction`,
+proven by a fault-injection test. Two of them previously committed persistence
+first and linked afterwards, which could leave a durable, audited, permanently
+unlinked Action.
 
 ### 5.5 Projects are provisioned explicitly
 
@@ -342,6 +408,17 @@ this document is pinned by a named test.
 | Many keys resolve to one Project, never the reverse | §10.6 | `test_many_keys_resolve_to_one_project_but_a_key_binds_to_only_one` |
 | Header alias resolves identically; conflicts are refused | §5.1 | `test_legacy_and_modern_project_headers_resolve_identically_but_must_agree` |
 | Migration fails closed on historical key collisions | §10.6 | `tests/test_migration_031_project_keys.py` |
+| Only two Action linkage shapes exist | §5.4 | `test_primitive_refuses_every_partial_shape`, `test_the_two_legal_shapes_are_accepted` |
+| Each enforcement layer works alone | §5.4 | `test_the_check_constraint_refuses_partial_shapes_by_itself`, `test_foreign_keys_refuse_a_well_shaped_but_fictional_hierarchy`, `test_triggers_refuse_a_run_from_another_session` |
+| Linkage is write-once, replay is a no-op | §5.4 | `test_action_linkage_is_write_once`, `test_decision_linkage_is_write_once` |
+| A Decision cannot outrank its Action | §5.4 | `test_a_decision_cannot_claim_a_hierarchy_its_action_lacks` |
+| Session and Run parentage are immutable | §5.4 | `test_session_project_is_immutable`, `test_run_parentage_is_immutable` |
+| Every route answers a half-linked request alike | §5.4 | `test_every_linking_route_answers_alike_for_a_half_linked_request` |
+| Mismatch is named only when both ids are authorized | §5.4 | `test_unauthorized_ids_stay_non_disclosing_while_owned_mismatch_is_named` |
+| Conflicting concurrent links yield one winner | §5.4 | `test_two_conflicting_first_links_produce_exactly_one_winner` |
+| Rejection evidence survives the rollback it documents | §5.4 | `test_rejection_evidence_survives_the_rollback_it_documents` |
+| Persist + audit + link share one commit | §5.4 | `test_a_failure_during_linkage_rolls_back_the_action_entirely` |
+| Migration 033 fails closed on shape, existence and membership | §5.4 | `tests/test_migration_033_hierarchy_invariants.py` |
 | Gateway-provisioned Projects resolve on the workspace executor | §10.6 | `test_gateway_provisioned_project_is_usable_by_the_workspace_executor` |
 
 Each was verified by mutation: the guarded behavior was broken deliberately
@@ -749,7 +826,6 @@ unblocked.
 |---|---|
 | **Session reaper writing `expired`** | Without it Sessions live forever, and stale-session detection, duration metrics, terminal outcomes, restart recovery, and reconstruction are all unreliable. `active` is not a liveness signal until this exists (§10.3). Phase 2 must not be declared complete without it |
 | **Lifecycle event coverage test** | §10.9 — the timeline is only as trustworthy as its weakest transition; required *before* the timeline endpoint |
-| **Guard on `link_action_hierarchy` / `link_decision_hierarchy`** | Both are unconditional `UPDATE`s that permit reparenting. No caller does so today, but §7 and §8 both build on these primitives |
 
 ### 11.2 Deferred beyond Phase 2
 

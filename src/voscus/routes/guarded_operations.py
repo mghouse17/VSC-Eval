@@ -13,6 +13,7 @@ from flask import Blueprint, current_app, jsonify, request
 from voscus.approvals.authorization import ApprovalAuthorizationError
 from voscus.agent_runtime import RuntimeContext
 from voscus.capabilities import ActorIdentity
+from voscus.db.errors import HierarchyError
 from voscus.db.lifecycle_service import (
     LifecycleNotFoundError,
     LifecycleTransitionError,
@@ -33,6 +34,7 @@ from voscus.routes.support import (
     check_agent_api_key,
     inject_request_id,
     load_json_object_request,
+    hierarchy_conflict_error,
     read_project_key,
     request_id_error,
     resolve_header_request_id,
@@ -134,11 +136,6 @@ def _runtime_context(
     run_id = _string(data, "run_id", required=False)
     if session_id is None and run_id is None:
         return RuntimeContext(actor=actor), None
-    if session_id is None:
-        return None, request_id_error(
-            409, "invalid_lifecycle_transition",
-            "run_id requires session_id", request_id,
-        )
     lifecycle = current_app.config.get("VOSCUS_LIFECYCLE_SERVICE")
     if lifecycle is None:
         return None, request_id_error(
@@ -153,6 +150,8 @@ def _runtime_context(
             project_scope=project_key,
             session_id=session_id, run_id=run_id, require_active=True,
         )
+    except HierarchyError as exc:
+        return None, hierarchy_conflict_error(exc, request_id)
     except (LifecycleNotFoundError, LifecycleTransitionError):
         return None, request_id_error(
             409, "invalid_lifecycle_transition",

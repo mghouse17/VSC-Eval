@@ -312,12 +312,34 @@ def test_approval_for_a_different_decision_denies(env):
 def test_cross_project_reference_denied(env):
     from voscus.domain_model.project import Project
 
+    from voscus.db.lifecycle_service import SessionRunLifecycleService
+    from tests.project_provisioning import provision_project
+
     aid, did = env.seed_allow()
-    p1, p2 = Project(name="p1"), Project(name="p2")
+    p2 = Project(name="p2")
+    # A real Session and Run in p1: Phase 2 forbids project-only linkage, and
+    # the decision must be linked before the execution can contradict it.
+    provision_project(env.conn, project_key="cross-project-p1", agent_ids=("agent-1",))
+    lifecycle = SessionRunLifecycleService(env.conn)
     with env.conn:
-        ds.insert_project(env.conn, p1)
+        session, _ = lifecycle.start_session(
+            agent_id="agent-1", project_scope="cross-project-p1",
+            agent_name="agent", metadata={}, operation_key="cross-project-session",
+        )
+        run, _ = lifecycle.start_run(
+            session.session_id, agent_id="agent-1", project_scope="cross-project-p1",
+            objective="cross project", metadata={}, operation_key="cross-project-run",
+        )
+    with env.conn:
         ds.insert_project(env.conn, p2)
-        ds.link_decision_hierarchy(env.conn, did, project_id=p1.project_id, session_id=None, run_id=None)
+        ds.link_action_hierarchy(
+            env.conn, aid, project_id=session.project_id,
+            session_id=session.session_id, run_id=run.run_id,
+        )
+        ds.link_decision_hierarchy(
+            env.conn, did, project_id=session.project_id,
+            session_id=session.session_id, run_id=run.run_id,
+        )
     e = env.ex.create_execution(
         action_id=aid, decision_id=did, project_id=p2.project_id, executor_type="connector",
         executor_id="gh1", request_id="r-x", idempotency_key="idem-cross-project",

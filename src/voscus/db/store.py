@@ -134,6 +134,10 @@ _VALID_EVENT_TYPE: frozenset[str] = frozenset({
     # metadata_json rather than a linkage column.
     "project_created",
     "project_grant_added",
+    # Refused hierarchy linkage (migration 034). One event; the machine-readable
+    # reason rides in metadata_json. action_id/decision_id are permitted but not
+    # required — an incomplete-hierarchy rejection can precede any Action.
+    "hierarchy_link_rejected",
 })
 
 

@@ -16,6 +16,7 @@ from voscus.agent_runtime.errors import (
     ExecutionTimedOutError,
 )
 from voscus.capabilities import ActorIdentity
+from voscus.db.errors import HierarchyError
 from voscus.db.lifecycle_service import (
     LifecycleNotFoundError,
     LifecycleTransitionError,
@@ -44,6 +45,7 @@ from voscus.routes.support import (
     check_agent_api_key,
     inject_request_id,
     load_json_object_request,
+    hierarchy_conflict_error,
     read_project_key,
     request_id_error,
     resolve_header_request_id,
@@ -232,10 +234,6 @@ def _lifecycle_linkage(data: dict[str, Any], agent_id: str, request_id: str):
     run_id = _optional_str(data, "run_id")
     if session_id is None and run_id is None:
         return (None, None, None), None
-    if session_id is None:
-        return None, request_id_error(
-            409, "invalid_lifecycle_transition", "run_id requires session_id", request_id,
-        )
     lifecycle = current_app.config.get("VOSCUS_LIFECYCLE_SERVICE")
     if lifecycle is None:
         return None, request_id_error(
@@ -250,6 +248,8 @@ def _lifecycle_linkage(data: dict[str, Any], agent_id: str, request_id: str):
             project_scope=project_key,
             session_id=session_id, run_id=run_id, require_active=True,
         )
+    except HierarchyError as exc:
+        return None, hierarchy_conflict_error(exc, request_id)
     except (LifecycleNotFoundError, LifecycleTransitionError):
         return None, request_id_error(
             409, "invalid_lifecycle_transition",

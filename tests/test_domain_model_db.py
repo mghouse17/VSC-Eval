@@ -215,9 +215,26 @@ def test_decision_action_relationship_fails_before_linking(conn, svc):
 
 
 def test_link_action_hierarchy_rejects_unknown_action_id(conn):
+    """An all-NULL call is a standalone no-op, so the unknown-id path needs a
+    real triple to reach. Phase 2's two-shapes rule makes the former legal by
+    construction rather than an error worth raising."""
+    project, session, run = _make_hierarchy(conn)
     with pytest.raises(DatabaseError):
         with conn:
-            ds.link_action_hierarchy(conn, "no-such-action", project_id=None, session_id=None, run_id=None)
+            ds.link_action_hierarchy(
+                conn, "no-such-action", project_id=project.project_id,
+                session_id=session.session_id, run_id=run.run_id,
+            )
+
+
+def test_link_action_hierarchy_ignores_an_all_null_call(conn):
+    """(NULL, NULL, NULL) means standalone: nothing to write, nothing to fail.
+
+    It returns False without touching the row, so a caller that resolved no
+    hierarchy does not need to branch before calling."""
+    assert ds.link_action_hierarchy(
+        conn, "no-such-action", project_id=None, session_id=None, run_id=None,
+    ) is False
 
 
 def test_synthetic_fixture_db_re_migrates_without_data_loss(tmp_path):
