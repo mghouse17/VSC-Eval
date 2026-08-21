@@ -584,6 +584,66 @@ provenance questions.
 free-form string — the requirement is provenance **queryable without parsing
 free-form logs**, which an open vocabulary cannot guarantee.
 
+#### As implemented (migration 035)
+
+`Action.initiated_by` is an optional `ActionOrigin | None` defaulting to
+`None` ("origin not recorded"), persisted as a nullable `actions.initiated_by`
+column whose `CHECK` enforces the six values — the authoritative store has no
+reason to accept arbitrary text once the vocabulary is ratified.
+
+**A column, not only audit metadata**, because this section's own rationale is
+provenance *queryable without parsing free-form logs*, which a value living
+inside `metadata_json` cannot satisfy.
+
+**One authority.** `actions.initiated_by` is authoritative; the copy inside
+`action_recorded` metadata is an immutable historical snapshot. Both are
+written from the same value inside one transaction, so:
+
+| Column | Audit snapshot | Result |
+|---|---|---|
+| NULL | absent / null | valid — legacy or origin unknown |
+| `connector` | `connector` | valid |
+| non-NULL `X` | non-NULL `Y`, `X ≠ Y` | integrity failure |
+| non-NULL | absent / null | integrity failure |
+| NULL | non-NULL | integrity failure |
+
+Only the first row is a legitimate asymmetry, and only because 035 introduces
+the column as NULL while historical metadata predates the field. After 035, a
+value on exactly one side is corruption too — that is what a partial writer or
+auditor regression looks like, and treating it as "legacy compatibility" would
+let it hide indefinitely. `load_canonical_action` raises rather than picking a
+winner: choosing one would launder whichever write went wrong into an answer.
+
+**Populated only where origin is structurally certain.** The GitHub gateway and
+verified-webhook paths record `connector`. The guarded filesystem/shell/git
+paths deliberately stay `None`: the same normalizer serves an SDK agent and a
+direct API caller, so a fixed value would record confident wrong provenance —
+exactly what a closed vocabulary exists to prevent. Threading true origin from
+the authenticated route is follow-up work.
+
+The SDK cannot supply it at all: `/decisions` validates the **Phase 0 engine**
+action, which rejects unknown fields as `invalid_action`. Server-side only.
+
+#### Origin is not identity
+
+```
+Project
+└── Session
+    └── Run
+        initiated_by = "agent-1"        <- an ACTOR ID (who started the run)
+        └── Action
+            initiated_by = "agent"      <- an ORIGIN CATEGORY (what kind of system)
+            actor.actor_id = "agent-1"  <- the actor identity, kept separate
+```
+
+Both values above are correct simultaneously and neither is derived from the
+other. Three distinct origins — `policy_system`, `recovery_system`,
+`connector` — all appear as `actor_type="system"`, which is precisely why the
+coarser field cannot answer provenance questions.
+
+Never write an id into `initiated_by`. `initiated_by = "agent-123"` is invalid
+and rejected at construction and by the column CHECK.
+
 #### Naming collision — flagged, not fixed
 
 `runs.initiated_by` **already exists and means something different**: it holds
@@ -651,6 +711,58 @@ restate a lineage two ways.
 **Cross-project edges are refused** at the application layer. As with the
 Execution→Approval conditional rule, SQLite cannot express this cross-table
 condition as a `CHECK`.
+
+#### As implemented (migration 035) — PARENT_OF only
+
+`action_relationships` **exists** and is the sole authoritative representation
+of Action parentage. `relationship_type` currently admits exactly one value:
+
+```
+PARENT_OF   from_action_id (parent)  ->  to_action_id (child)
+```
+
+The other six types remain their own chunk. **Widening is not a one-line
+edit**: SQLite cannot alter a table-level CHECK in place, so admitting them
+requires an `atomic:rebuild` of this table (the 027/031/033 pattern). That is
+accepted migration cost and deliberately not dodged with a relationship-type
+lookup table nobody needs yet.
+
+Four enforcement layers, each answering what the others structurally cannot:
+
+| Layer | Guarantees |
+|---|---|
+| Repository (`db/action_relationships.py`) | authorization, typed errors, duplicate semantics |
+| Foreign keys | the referenced Project and both Actions exist |
+| CHECK / UNIQUE / partial index | no self-parent, no duplicate edge, one parent per child |
+| Triggers | both Actions belong to that Project; no cycle |
+| Append-only triggers | a causal assertion is history and cannot be rewritten |
+
+**Standalone Actions cannot participate.** That is enforced by the membership
+trigger requiring both Actions to be fully Phase 2 linked — **not** by
+`project_id NOT NULL`, which only scopes the relationship row and proves
+nothing about what the referenced Actions belong to.
+
+**Duplicate semantics** are deterministic, because the row carries more
+assertion than the edge itself:
+
+| Request vs stored | Outcome |
+|---|---|
+| Identical edge, `created_by`, and canonical evidence | idempotent replay — existing relationship returned, no insert, no second audit event |
+| Same child, different parent | `relationship_multiplicity_conflict` |
+| Same edge, different `created_by` or evidence | `relationship_conflict`; the stored row is never rewritten |
+
+Evidence compares **canonically** (`dumps_json`, sort-keyed), so key ordering
+is never a false conflict. `created_at` is server-generated and excluded from
+replay equality.
+
+**Creation takes a position in the canonical ordering.** Unlike hierarchy
+linkage — always committed alongside `action_recorded`, so that event already
+fixes its place — a causal edge can be asserted long after both Actions exist.
+Without its own event it would have no position at all, and timeline/replay
+reconstruct ordering from `audit_log`. So one `action_relationship_recorded` is
+appended **in the same transaction** as the INSERT; a failed append takes the
+edge with it. The row stays authoritative state; the event is ordering
+evidence, and `audit_log` does not become a second relationship store.
 
 #### `actions.parent_action_id` is NOT added
 
@@ -756,7 +868,38 @@ ambiguous without settling it:
 Both are persisted in columns literally named `schema_version` —
 `actions.schema_version` defaults to `'0.2.0'`, `decisions.schema_version` to
 `'1.0'`. **The same column name carries two different versioning axes on two
-tables.** Read each in the context of its table; never compare them.
+tables.** Read each in the context of its table; never compare them. `0.2.0` is
+not "older than" `1.0`; they count different things.
+
+**Erratum.** Migration 006's header comment says `schema_version` on
+"actions/decisions" defaults to `'0.2.0'`, but its own SQL sets `decisions` to
+`'1.0'`. **The SQL is authoritative.** The comment is left in place — an
+applied historical migration is the wrong artifact to edit for prose, even
+though this framework would tolerate it (`schema_migrations` stores only
+`version`/`applied_at`, the runner does no content hashing, and
+`ENFORCEMENT_SOURCES` excludes migrations).
+
+#### Public names for new surfaces
+
+Persistence column names are unchanged; this is semantic clarity at the public
+boundary, not database churn.
+
+| Public name | Persistence source | Meaning |
+|---|---|---|
+| `action_payload_schema_version` | `actions.schema_version` | Phase 0 engine payload contract |
+| `domain_schema_version` | `decisions.schema_version` | Decision / domain-model contract |
+
+Every new timeline, replay, or normalized-history projection uses these, via
+`voscus.projection.schema_versions`, which also provides
+`assert_no_ambiguous_version_field` for a projection to self-check.
+
+**Three legacy responses are preserved, not renamed.** Approvals detail,
+approval resolution, and executions each emit a bare `schema_version`
+incidentally through a `**to_dict()` spread. Each carries only **one** axis, so
+it is unambiguous in context; no test asserts it and `docs/api.md` never
+promised it, but the SDK silently preserves unknown fields in `raw`, so
+consumers cannot be enumerated and removal would be a silent break. A test pins
+the current behavior so the decision is explicit rather than assumed.
 
 **Decision on `Action.initiated_by` (§10.4): no version bump.** The freeze
 policy in `domain-model.md` §2 permits additive, backward-compatible changes

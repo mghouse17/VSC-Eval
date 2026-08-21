@@ -136,6 +136,7 @@ vocabulary; new enums are defined here.
 | `ReversibilityDifficulty` | `easy`, `medium`, `hard`, `irreversible` | re-exported from `voscus.engine.types` |
 | `DecisionOutcome` | `ALLOW`, `WARN`, `ESCALATE`, `BLOCK` | re-exported as `FinalDecision` from `voscus.engine.types` — see §10 |
 | `ActorType` | `agent`, `human`, `system`, `admin` | new; identical vocabulary to `audit_log.actor_type` |
+| `ActionOrigin` | `agent`, `operator`, `policy_system`, `recovery_system`, `connector`, `external_api` | new; **origin category** of an Action, orthogonal to `ActorType` — see §7 disambiguation |
 | `ProjectStatus` | `active`, `archived` | new |
 | `SessionStatus` | `pending`, `active`, `completed`, `failed`, `cancelled`, `expired` | new; widened from the original `active`/`ended`/`expired` by migration 027 |
 | `RunStatus` | `pending`, `running`, `succeeded`, `failed`, `cancelled`, `timed_out` | new |
@@ -288,6 +289,8 @@ adapter; no Phase 0 write path was changed.
 |---|---|---|
 | Blast-radius / policy input | `execution_scope` (enum: local/repository/tenant/production/organization/global) | The engine's own scope vocabulary — governs risk floors and policy matching. |
 | Fine-grained target context | `target.scope` (free string, optional) | A connector-supplied label (e.g. a branch name or account tier) — **not** used for risk scoring. Distinct from `execution_scope`. |
+| Origin vs. identity | `initiated_by` vs. `actor` | **Different questions, both stored.** `initiated_by` answers *what kind of system started this* (`agent`, `operator`, `policy_system`, `recovery_system`, `connector`, `external_api`); `actor.actor_id` answers *who*. Neither is derivable from the other — `policy_system`, `recovery_system` and `connector` all appear as `actor_type="system"`. Never store an id in `initiated_by`. |
+| `Action.initiated_by` vs. `Run.initiated_by` | same name, different meaning | `Action.initiated_by` is an **origin category** from the closed vocabulary above. `Run.initiated_by` is an **actor id** (`start_run` passes the authenticated `agent_id`). `Run.initiated_by="agent-1"` and `Action.initiated_by="agent"` are both correct simultaneously. Neither is ever copied into the other. |
 | Deployment environment | `context.environment` (free non-empty string) | Kept **open vocabulary**, not a closed enum — Phase 0 already validates this as "any non-empty string" and connectors report arbitrary environment names (`"prod-us-east"`, `"qa2"`, …). Locking it to an enum would be a Phase 0 behavior change, which is out of scope. Recommended convention: `local`/`dev`/`staging`/`production`. |
 | Blast radius (computed) | *not stored on Action* | Blast radius is a per-evaluation output, stored on `Decision.evidence.blast_radius` — it is derived, not an Action property. |
 
@@ -313,6 +316,7 @@ adapter; no Phase 0 write path was changed.
 | `project_id` | string\|null | no | `null` | Owning Project. | no | low |
 | `session_id` | string\|null | no | `null` | Owning Session. | no | low |
 | `run_id` | string\|null | no | `null` | Owning Run. | no | low |
+| `initiated_by` | ActionOrigin\|null | no | `null` | **Origin category** that started this Action — not actor identity (see §7 disambiguation). `null` = not recorded. | no | low |
 | `actor` | ActorRef | yes | — | Who proposed/executed this. | no | medium (may include principal) |
 | `action_type` | ActionType | yes | — | Universal action category. | no | low |
 | `target` | TargetRef | yes | — | What is being acted on. | no | medium |
@@ -515,7 +519,7 @@ within a Session. A Run contains **one or more** Actions.
 | `external_run_id` | string\|null | no | `null` | Provider-native run/job id. | no | low |
 | `run_type` | string | yes | — | e.g. `"agent_task"`, `"ci_job"`. | no | low |
 | `status` | RunStatus | yes | `pending` | §11.4. | yes (status transition) | low |
-| `initiated_by` | string | yes | — | Actor id that started the run. | no | low |
+| `initiated_by` | string | yes | — | **Actor id** that started the run — NOT an origin category. Distinct from `Action.initiated_by`; see §7 disambiguation. | no | low |
 | `started_at` | datetime\|null | no | `null` | | yes (set once) | low |
 | `completed_at` | datetime\|null | no | `null` | Required iff status is terminal. | yes (set once) | low |
 | `failure_code` | string\|null | no | `null` | Required iff status is `failed`. | yes (set once) | low |

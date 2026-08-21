@@ -664,6 +664,23 @@ def load_canonical_action(conn: sqlite3.Connection, action_id: str) -> Action | 
     metadata = json.loads(audit_row["metadata_json"])
     engine_action = EngineAction.from_dict(metadata["action"])
     source = "api" if metadata.get("request_id") is not None else "unknown"
+
+    # ONE authority: actions.initiated_by. The audit copy is an immutable
+    # historical snapshot, checked but never preferred. Both are written from
+    # the same value inside persist_evaluation's single transaction, so the
+    # only legitimate asymmetry is BOTH absent -- a pre-035 row, or one whose
+    # origin was never recorded. Anything else means one of the two durability
+    # paths wrote the wrong thing, and choosing a winner would launder that bug
+    # into an answer (docs/phase2-scope.md 10.4).
+    origin = d.get("initiated_by")
+    snapshot = metadata.get("initiated_by")  # absent and explicit null both -> None
+    if origin != snapshot:
+        raise DatabaseError(
+            f"Action {action_id!r} provenance disagrees: actions.initiated_by="
+            f"{origin!r} but its action_recorded snapshot says {snapshot!r}; "
+            "refusing to guess which write is correct"
+        )
+
     return Action.from_engine_action(
         engine_action,
         actor=ActorRef(actor_type=ActorType.AGENT, actor_id=engine_action.agent_id),
@@ -675,4 +692,5 @@ def load_canonical_action(conn: sqlite3.Connection, action_id: str) -> Action | 
         project_id=d.get("project_id"),
         session_id=d.get("session_id"),
         run_id=d.get("run_id"),
+        initiated_by=origin,
     )

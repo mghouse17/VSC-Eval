@@ -39,6 +39,11 @@ __all__ = [
     "HierarchyIncompleteError",
     "HierarchyMismatchError",
     "HierarchyReparentError",
+    "RelationshipError",
+    "RelationshipConflictError",
+    "RelationshipMultiplicityError",
+    "RelationshipCycleError",
+    "RelationshipMembershipError",
 ]
 
 
@@ -238,3 +243,55 @@ class HierarchyReparentError(HierarchyError):
     linkage is an idempotent no-op and does not raise."""
 
     code = "hierarchy_reparenting_conflict"
+
+
+# ---------------------------------------------------------------------------
+# Action relationships (PARENT_OF)
+# ---------------------------------------------------------------------------
+#
+# action_relationships is the SOLE authoritative representation of Action
+# parentage; there is no actions.parent_action_id. These errors let the
+# repository refuse a bad edge deterministically, BEFORE SQLite raises a bare
+# IntegrityError -- the DB triggers are a backstop against direct SQL, not the
+# thing a caller should ever see. See docs/phase2-scope.md 10.5.
+
+
+class RelationshipError(Exception):
+    """Base for Action-relationship failures. Carries a stable ``code``."""
+
+    code: str = "relationship_error"
+
+
+class RelationshipMembershipError(RelationshipError):
+    """An edge references an Action that is not fully Phase 2 linked, or that
+    belongs to a different Project than the relationship.
+
+    Standalone (unlinked) Actions cannot participate in relationships at all:
+    they have no Project, so they cannot satisfy the membership invariant.
+    """
+
+    code = "relationship_membership_invalid"
+
+
+class RelationshipMultiplicityError(RelationshipError):
+    """A child already has a different parent. PARENT_OF permits at most one."""
+
+    code = "relationship_multiplicity_conflict"
+
+
+class RelationshipCycleError(RelationshipError):
+    """The edge would close a cycle in the PARENT_OF graph."""
+
+    code = "relationship_cycle"
+
+
+class RelationshipConflictError(RelationshipError):
+    """The same edge already exists with a materially different immutable
+    assertion -- a different ``created_by`` or different evidence.
+
+    Distinct from an idempotent replay, which succeeds silently. Re-asserting
+    an identical edge is a no-op; re-asserting it with different provenance is
+    a conflict, never a silent overwrite of the original claim.
+    """
+
+    code = "relationship_conflict"

@@ -445,6 +445,18 @@ bound-record counts. Keep the Project with real history; give the others a
 different key or retire them. There is no safe automatic resolution — any
 generated key changes what existing callers must send.
 
+### Erratum: migration 006's `schema_version` comment
+
+Migration 006's header comment states that `schema_version` on
+"actions/decisions" defaults to `'0.2.0'`. Its own SQL sets **`actions` to
+`'0.2.0'` and `decisions` to `'1.0'`**, and the SQL is authoritative. The two
+columns belong to different versioning axes — the Phase 0 engine payload
+contract and the canonical domain-model contract respectively — and are never
+comparable (docs/phase2-scope.md 10.8).
+
+The comment is deliberately left in place: an applied historical migration is
+the wrong artifact to edit for prose.
+
 **No rollback support in Phase 0.** Migrations are append-only; schema changes
 require new migration files.
 

@@ -228,6 +228,11 @@ AUDIT_LINKAGE: Final[dict[str, LinkageRule]] = {
     # Permitted, not required: the Action may not exist yet when an incomplete
     # hierarchy is refused, and a reparent attempt names the row it protected.
     "hierarchy_link_rejected": _rule(permitted=("action_id", "decision_id")),
+
+    # --- action relationships -----------------------------------------------
+    # action_id carries the CHILD; the parent and the relationship id ride in
+    # metadata_json, the same way the session/run events carry their ids.
+    "action_relationship_recorded": _rule(permitted=("action_id",)),
 }
 
 

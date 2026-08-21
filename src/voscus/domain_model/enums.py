@@ -34,6 +34,7 @@ __all__ = [
     "ReversibilityDifficulty",
     "DecisionOutcome",
     "AuthorizationDisposition",
+    "ActionOrigin",
     "ActorType",
     "ProjectStatus",
     "SessionStatus",
@@ -83,6 +84,33 @@ class ActorType(str, Enum):
     HUMAN = "human"
     SYSTEM = "system"
     ADMIN = "admin"
+
+
+class ActionOrigin(str, Enum):
+    """WHICH KIND OF SYSTEM initiated an Action — origin, never identity.
+
+    Deliberately distinct from :class:`ActorType`, and both are stored.
+    ``ActorRef`` records *who*; this records *which origin path*. Neither is
+    derivable from the other: three separate origins here (``POLICY_SYSTEM``,
+    ``RECOVERY_SYSTEM``, ``CONNECTOR``) all present as ``actor_type="system"``,
+    which is exactly why the coarser field cannot answer provenance questions.
+
+    Never store an agent id, operator id, or principal here — that is
+    ``ActorRef.actor_id``. Correct::
+
+        initiated_by = ActionOrigin.AGENT
+        actor.actor_id = "agent-123"
+
+    Also distinct from ``Run.initiated_by``, which despite the shared name holds
+    an actor id rather than an origin class. See docs/phase2-scope.md 10.4.
+    """
+
+    AGENT = "agent"
+    OPERATOR = "operator"
+    POLICY_SYSTEM = "policy_system"
+    RECOVERY_SYSTEM = "recovery_system"
+    CONNECTOR = "connector"
+    EXTERNAL_API = "external_api"
 
 
 class ProjectStatus(str, Enum):

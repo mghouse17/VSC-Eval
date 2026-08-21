@@ -352,6 +352,8 @@ class DatabaseService:
         action: Action,
         evaluation: EvaluationResult,
         request_id: str | None = None,
+        *,
+        initiated_by: str | None = None,
     ) -> tuple[str, str, str | None]:
         """Persist action, decision, audit events, and optional escalation atomically.
 
@@ -378,12 +380,18 @@ class DatabaseService:
         blast_radius = evaluation.blast_radius
         explanation = evaluation.explanation
         with unit_of_work(self._conn):
-            action_id = record_action(self._conn, action)
+            action_id = record_action(self._conn, action, initiated_by=initiated_by)
             action_meta: dict[str, Any] = {
                 "audit_schema_version": "1.0",
                 "request_id": request_id,
                 "policy_version": decision_result.policy_version,
                 "action": action.to_dict(),
+                # Snapshot, not a second authority: actions.initiated_by is
+                # authoritative. Written here from the SAME value in the SAME
+                # transaction, so the two can never legitimately disagree --
+                # and load_canonical_action treats disagreement as corruption
+                # rather than picking a winner (docs/phase2-scope.md 10.4).
+                "initiated_by": initiated_by,
             }
             append_audit_event(
                 self._conn,

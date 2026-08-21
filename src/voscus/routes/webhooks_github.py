@@ -36,6 +36,7 @@ from voscus.connectors.github import (
     UnsupportedGitHubEventError,
 )
 from voscus.db import DatabaseService
+from voscus.domain_model.enums import ActionOrigin
 from voscus.engine.errors import ENGINE_EVALUATION_ERRORS
 from voscus.engine.orchestrator import evaluate_action
 from voscus.engine.provenance import CONNECTOR_OBSERVED
@@ -159,7 +160,10 @@ def receive_github_webhook():  # pylint: disable=too-many-return-statements,too-
 
     try:
         action_id, _decision_id, _escalation_id = svc.persist_evaluation(
-            action, evaluation=result, request_id=request_id
+            action, evaluation=result, request_id=request_id,
+            # A verified provider webhook: the connector observed this, no
+            # agent asked for it.
+            initiated_by=ActionOrigin.CONNECTOR.value,
         )
     except sqlite3.IntegrityError:
         # Idempotent retry: the delivery's deterministic action_id is already

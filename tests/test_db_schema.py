@@ -686,6 +686,45 @@ def test_decisions_table_has_policy_version_column(conn):
     assert "policy_version" in cols
 
 
+def test_actions_has_no_parent_action_id_column(conn):
+    """Parentage lives in action_relationships and nowhere else.
+
+    Absence is an architectural invariant, not an omission: a denormalized
+    parent pointer would be a second truth with no tiebreaker, so a timeline
+    and a detail view could disagree about the same Action
+    (docs/phase2-scope.md 10.5).
+
+    Every other assertion in this file is a SUBSET check (`<=` / `in`) and
+    would not notice a column being added. This negative form is deliberate —
+    a future reader may otherwise "optimize" the graph into a duplicate.
+    """
+    cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(actions)").fetchall()
+    }
+    assert "parent_action_id" not in cols
+    assert "parent_id" not in cols
+    # And no other table smuggles one in either.
+    for table in ("decisions", "executions"):
+        other = {
+            row["name"]
+            for row in conn.execute(
+                f"PRAGMA table_info({table})"  # nosec B608 - fixed names
+            ).fetchall()
+        }
+        assert "parent_action_id" not in other, table
+
+
+def test_actions_has_the_initiated_by_column(conn):
+    """Origin provenance is a queryable column, not only audit metadata —
+    10.4's rationale is provenance queryable without parsing free-form logs."""
+    cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(actions)").fetchall()
+    }
+    assert "initiated_by" in cols
+
+
 # ---------------------------------------------------------------------------
 # 14. Audit Hash Chain (migration 005)
 # ---------------------------------------------------------------------------

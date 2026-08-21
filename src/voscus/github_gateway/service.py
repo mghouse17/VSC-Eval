@@ -49,6 +49,7 @@ from voscus.db.lease_heartbeat import (
 from voscus.db.operation_ledger import normalize_project_scope
 from voscus.db.service import DatabaseService
 from voscus.db.store import append_audit_event
+from voscus.domain_model.enums import ActionOrigin
 from voscus.db.txn import immediate_transaction, owned_transaction, unit_of_work
 from voscus.domain_model.enums import ApprovalStatus, ExecutionStatus
 from voscus.engine.orchestrator import EvaluationResult, evaluate_action
@@ -380,7 +381,10 @@ class GitHubGateway:  # pylint: disable=too-many-instance-attributes
         # cannot be recorded against work that rolled back.
         with immediate_transaction(self._conn):
             action_id, decision_id, escalation_id = self._db.persist_evaluation(
-                assessment.action, evaluation, request_id
+                assessment.action, evaluation, request_id,
+                # Structurally certain: this path only ever runs on behalf of
+                # the provider gateway acting on a repository.
+                initiated_by=ActionOrigin.CONNECTOR.value,
             )
             if run_id is not None:
                 link_action_hierarchy(
