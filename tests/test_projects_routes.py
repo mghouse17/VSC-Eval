@@ -462,7 +462,10 @@ def test_resolution_has_exactly_one_canonical_path(tmp_path):
         text = path.read_text(encoding="utf-8")
         if "FROM project_keys" in text or "INTO project_keys" in text:
             readers.append(path.name)
-    assert set(readers) <= {"project_service.py", "lifecycle_service.py"}, readers
+    assert set(readers) == {"project_service.py"}, (
+        "project_keys must be read by exactly one module; "
+        f"found {sorted(readers)}"
+    )
 
 
 def test_unknown_key_and_missing_grant_are_indistinguishable(tmp_path):
@@ -565,9 +568,9 @@ def test_gateway_provisioned_project_is_usable_by_the_workspace_executor(tmp_pat
     )
     assert session.status_code == 201, session.get_json()
 
-    # An unprovisioned key is still refused on the executor.
+    # An unprovisioned key is refused on the executor.
     refused = executor.test_client().post(
         "/sessions", json={"agent_name": "codex"},
         headers=_agent(operation_key="never-provisioned", project_key="no-such-key"),
     )
-    assert refused.status_code in (201, 404)  # 201 only while the compat path lives
+    assert refused.status_code == 404

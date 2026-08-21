@@ -21,7 +21,6 @@ from voscus.domain_model.enums import (
     TERMINAL_RUN_STATUSES,
     TERMINAL_SESSION_STATUSES,
 )
-from voscus.domain_model.project import Project
 from voscus.domain_model.run import Run
 from voscus.domain_model.session import Session
 
@@ -349,63 +348,23 @@ class SessionRunLifecycleService:
     def _resolve_project_id(self, agent_id: str, project_key: str) -> str:
         """Resolve a caller key to the durable project_id for authorization.
 
-        Delegates to :meth:`ProjectService.resolve_key_for_agent` — the single
-        canonical resolution path — and falls back to DEPRECATED implicit
-        provisioning only while the explicit Projects API is being rolled out.
+        Delegates to :meth:`ProjectService.resolve_key_for_agent`, the
+        single canonical resolution path in the system, and translates its
+        error into this module's vocabulary so callers keep one exception
+        type. That translation is the only reason this wrapper exists.
 
-        The fallback is removed in the follow-up change; nothing new should
-        depend on it. See docs/phase2-scope.md §5.5 and §10.2.
+        **Never creates.** An unknown key, or one this agent holds no grant
+        for, is an error rather than an invitation to provision -- Projects
+        come from the operator-authorized POST /projects and nowhere else
+        (docs/phase2-scope.md 10.2). Both misses raise identically, so an
+        agent cannot tell 'no such Project' from 'not yours'.
         """
         try:
             return self._projects.resolve_key_for_agent(
                 project_key=project_key, agent_id=agent_id,
             )
-        except ProjectNotFoundError:
-            return self._provision_implicitly(agent_id, project_key)
-
-    def _provision_implicitly(self, agent_id: str, project_key: str) -> str:
-        """DEPRECATED compatibility path — implicit Project creation.
-
-        Retained ONLY so existing callers keep working until the explicit
-        Projects API lands; it is deleted in the same release. Caller owns the
-        transaction.
-
-        Reached ONLY when resolution already failed, so the caller holds no
-        grant for this key. Two cases, and the distinction is load-bearing:
-
-        * **Key already bound to a Project** — refuse. Self-granting into a
-          Project the operator did not share would let any agent join another
-          team's workspace by guessing a key, which is strictly worse than the
-          behaviour being replaced.
-        * **Key unbound** — mint a Project and grant this agent, the Phase 1
-          behaviour, so existing single-agent callers keep working.
-
-        Minting a *second* Project for an already-bound key is deliberately not
-        an option either: that is exactly the collision that makes migration
-        031 fail closed, and this path must not keep manufacturing more.
-        """
-        bound = self._conn.execute(
-            "SELECT project_id FROM project_keys WHERE project_key = ?", (project_key,),
-        ).fetchone()
-        if bound is not None:
-            raise LifecycleNotFoundError("project not found")
-        project = Project(
-            name="Agent API project scope", created_by=agent_id,
-            metadata={"project_scope": project_key},
-        )
-        domain_store.insert_project(self._conn, project)
-        self._conn.execute(
-            """INSERT INTO project_keys (project_key, project_id, created_by)
-               VALUES (?, ?, ?)""",
-            (project_key, project.project_id, agent_id),
-        )
-        self._conn.execute(
-            """INSERT OR IGNORE INTO api_project_scopes
-                   (agent_id, project_scope, project_id)
-               VALUES (?, ?, ?)""",
-            (agent_id, project_key, project.project_id),
-        )
-        return project.project_id
+        except ProjectNotFoundError as exc:
+            raise LifecycleNotFoundError("project not found") from exc
 
     def _owned_session_row(self, session_id: str, agent_id: str, project_id: str):
         """Both authorization dimensions, on the DURABLE identity.

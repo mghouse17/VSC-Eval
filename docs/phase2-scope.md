@@ -206,29 +206,33 @@ unreconstructable workflows.
 > announced change — it is the one place Phase 2 tightens an existing
 > accepted request shape.
 
-### 5.5 Current implementation discrepancy — automatic Project creation
+### 5.5 Projects are provisioned explicitly
 
-`LifecycleService._project_id` currently **auto-creates** a Project on first
-use of an unrecognized (`agent_id`, `project_scope`) pair, with the hardcoded
-name `"Agent API project scope"` and `created_by` set to the agent id.
+**Implicit Project creation is gone.** A Project exists only because an
+operator created it through `POST /projects`; presenting an unknown
+`project_key`, or one the agent holds no grant for, is refused with the same
+non-disclosing 404 used everywhere else on the agent surface.
 
-**This behavior is deprecated and does not represent the Phase 2 contract.**
+Resolution has exactly one path,
+`ProjectService.resolve_key_for_agent`. `LifecycleService._project_id` — the
+old get-or-create helper — is **deleted**, not reduced to a lookup wrapper: a
+function whose name and history said "create if missing" must not remain the
+entry point to an authorization check.
 
-The normative Phase 2 behavior is defined in **§10.2**: Projects are
-operator-provisioned explicitly, and unknown project identifiers are
-rejected. Auto-creation remains **temporarily, for compatibility only**,
-until the Projects API and its migration land together.
+What this closed: any authenticated agent could previously mint Projects by
+varying a header, those Projects carried no meaningful name, description,
+owner, or idempotency key, and Project archival was a no-op because
+re-presenting an archived key simply produced a fresh Project.
 
-Why it is deprecated: any authenticated agent can mint Projects implicitly by
-varying a header; Projects so created carry no meaningful name, no
-description, no human owner, and no idempotency key; and the requirement to
-prevent new Sessions under archived Projects has no effect, because an
-archived scope simply yields a fresh Project.
+Consequences for operators:
 
-Treat auto-created Projects as an implementation artifact, never a product
-feature.
-
----
+- A deployment starts with **no** Projects. Provision before an agent connects.
+  The docker containment and control-plane-outage proofs do exactly this, from
+  the trusted plane, and are the worked example.
+- Existing auto-created Projects keep working — migration 031 backfills their
+  keys and no `project_id` is rewritten.
+- `__default__` is an ordinary key: legal, but it must be provisioned like any
+  other. An absent project header no longer conjures a Project.
 
 ## 6. Sources of truth
 
@@ -317,23 +321,35 @@ do not yet exist.
 
 ---
 
-## 9. Guarantees requiring test coverage
+## 9. Contract test coverage
 
 Per this repository's rule that a security- or contract-sensitive behavior
-must be **both documented and enforced by tests**, the following claims are
-documented here and are **not yet covered**. They are owed a follow-up
-change:
+must be **both documented and enforced by tests**, every normative claim in
+this document is pinned by a named test.
 
-| Claim | Section | Status |
+| Claim | Section | Test |
 |---|---|---|
-| Multiple Runs may be RUNNING concurrently in one Session | §4 | **untested** |
-| No Phase 2 path produces `PENDING` for a Run or Session | §7 | **untested** |
-| `Session.actor` is never updated after insertion | §3 | **untested** |
-| Auto-Project creation behavior is pinned pending its resolution | §5.5 | **untested** |
+| Multiple Runs may be RUNNING concurrently in one Session | §4 | `test_multiple_runs_are_running_concurrently_in_one_session` |
+| No Phase 2 path produces `PENDING`, but the value stays reserved | §7 | `test_no_phase2_path_produces_pending_but_the_value_stays_reserved` |
+| `Session.actor` is never updated after insertion | §3 | `test_session_actor_is_never_updated_after_insertion` |
+| An unknown project key creates nothing | §5.5 | `test_unknown_project_key_creates_nothing` |
+| A bound key without a grant is still refused | §5.5 | `test_an_agent_cannot_reach_a_project_it_was_not_granted` |
+| Agent reads need Project **and** ownership, non-disclosingly | §5.1 | `test_agent_reads_require_both_project_and_ownership` |
+| Unknown key and missing grant are indistinguishable | §5.1 | `test_unknown_key_and_missing_grant_are_indistinguishable` |
+| Operator reads span every agent and every Project | §10.6 | `test_operator_sees_every_project_and_every_agents_sessions` |
+| Operator and agent read paths are structurally separate | §10.6 | `test_operator_reads_expose_no_agent_dimension` |
+| Exactly one Project-key resolution path exists | §10.6 | `test_resolution_has_exactly_one_canonical_path` |
+| Many keys resolve to one Project, never the reverse | §10.6 | `test_many_keys_resolve_to_one_project_but_a_key_binds_to_only_one` |
+| Header alias resolves identically; conflicts are refused | §5.1 | `test_legacy_and_modern_project_headers_resolve_identically_but_must_agree` |
+| Migration fails closed on historical key collisions | §10.6 | `tests/test_migration_031_project_keys.py` |
+| Gateway-provisioned Projects resolve on the workspace executor | §10.6 | `test_gateway_provisioned_project_is_usable_by_the_workspace_executor` |
 
-Already covered in `tests/test_lifecycle_routes.py`: concurrent idempotency
-collapse, non-disclosing cross-owner reads, terminal-session run refusal, and
-atomic decision linkage.
+Each was verified by mutation: the guarded behavior was broken deliberately
+and the named test observed to fail. A test that has never failed has not
+been shown to test anything.
+
+Still owed, and tracked in §11.1 rather than here: a lifecycle **event
+coverage** test for §10.9, which the timeline endpoint depends on.
 
 ---
 
@@ -395,16 +411,16 @@ cross-**tenant** tests are not.
 
 **Decision.** Projects are created deliberately through `POST /projects` with
 a name, description, owner, metadata, and an idempotency key.
-`LifecycleService._project_id` **stops auto-creating**. An agent presenting an
-unregistered `project_scope` receives the same **non-disclosing 404** used
+`LifecycleService._project_id` is **deleted**. An agent presenting an
+unregistered `project_key` receives the same **non-disclosing 404** used
 everywhere else for cross-owner reads.
 
 **Creation is operator-credentialed.** Letting agents call `POST /projects`
 would reintroduce implicit Project minting through the front door. Agents read
 Projects; operators create them.
 
-**Rationale.** Fail-closed. It makes archival meaningful — today an archived
-scope simply yields a fresh Project, so the archive requirement is a no-op. It
+**Rationale.** Fail-closed. It makes archival meaningful — previously an
+archived key simply yielded a fresh Project, so the requirement was a no-op. It
 satisfies the duplicate-prevention requirement. And it removes the ability of
 any authenticated agent to mint Projects by varying a header.
 
@@ -415,16 +431,16 @@ Projects API read-only.
 
 **Consequences.**
 
-- **This is a breaking API change.** A first session under a new scope now
-  fails where it previously succeeded. It must ship **together with** the
-  Projects API, never before it.
+- **This is a breaking API change.** A first session under an unprovisioned
+  key now fails where it previously succeeded. A deployment starts with no
+  Projects and must provision before an agent connects.
 - Existing auto-created Projects remain valid. They are identifiable by the
   name `"Agent API project scope"` and warrant a one-time inventory.
-- `test_auto_project_creation_behavior_is_pinned` **inverts** when this lands.
-  That is expected and was pre-announced in §5.5 and in the test's own
-  docstring.
-- Archived Projects must refuse new Sessions, which only becomes enforceable
-  once this decision is implemented.
+- `test_auto_project_creation_behavior_is_pinned` was **inverted** into
+  `test_unknown_project_key_creates_nothing`, as its own docstring
+  pre-announced.
+- Archived Projects refusing new Sessions is now enforceable, and remains
+  owed as §4 lifecycle work.
 
 ### 10.3 Session state set — no PAUSED, no TIMED_OUT, no UNKNOWN
 

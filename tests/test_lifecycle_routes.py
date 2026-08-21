@@ -11,7 +11,10 @@ from tests.factories import make_action_dict
 from voscus.app import create_app
 from voscus.config import Config
 from voscus.db import domain_store
-from voscus.db.lifecycle_service import SessionRunLifecycleService
+from voscus.db.lifecycle_service import (
+    LifecycleNotFoundError,
+    SessionRunLifecycleService,
+)
 from voscus.db.store import connect_db, initialize_db
 from tests.project_provisioning import provision_for_app, provision_project
 from voscus.domain_model.enums import RunStatus, SessionStatus
@@ -439,47 +442,61 @@ def test_session_actor_is_never_updated_after_insertion(tmp_path):
         conn.close()
 
 
-def test_auto_project_creation_behavior_is_pinned(tmp_path):
-    """phase2-scope.md §5.5 pins CURRENT behavior; it does not endorse it.
+def test_unknown_project_key_creates_nothing(tmp_path):
+    """Implicit Project creation is gone (phase2-scope.md 5.5, 10.2).
 
-    _project_id auto-creates a Project on first use of an unrecognized
-    (agent_id, project_scope) pair. That is an OPEN hardening decision: an
-    authenticated agent can mint Projects implicitly by varying a header, and
-    the resulting Projects carry no meaningful name, description, human owner,
-    or idempotency key. When the Projects API work resolves this, THIS TEST IS
-    EXPECTED TO CHANGE — update it deliberately, alongside §5.5.
+    This test replaces test_auto_project_creation_behavior_is_pinned, which
+    pinned the old get-or-create behaviour and whose docstring pre-announced
+    this inversion. What it pinned was a real hole: any authenticated agent
+    could mint Projects by varying a header, and Project archival was a no-op
+    because re-presenting an archived key produced a fresh Project.
     """
-    conn = connect_db(str(tmp_path / "auto-project.db"))
+    conn = connect_db(str(tmp_path / "no-auto-project.db"))
     try:
         initialize_db(conn)
         service = SessionRunLifecycleService(conn)
-        first, _ = service.start_session(
-            agent_id="agent-1", project_scope="project-1", agent_name="codex",
-            metadata={}, operation_key="auto-1",
-        )
-        conn.commit()
-        project = domain_store.load_project(conn, first.project_id)
-        assert project.name == "Agent API project scope"
-        assert project.created_by == "agent-1"
-        assert project.description is None
-        assert project.metadata["project_scope"] == "project-1"
+        before = conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
 
-        # The same (agent, scope) reuses the project rather than minting another.
-        second, _ = service.start_session(
-            agent_id="agent-1", project_scope="project-1", agent_name="codex",
-            metadata={}, operation_key="auto-2",
-        )
-        conn.commit()
-        assert second.project_id == first.project_id
+        with pytest.raises(LifecycleNotFoundError):
+            service.start_session(
+                agent_id="agent-1", project_scope="never-provisioned",
+                agent_name="codex", metadata={}, operation_key="unknown-key",
+            )
+        # Nothing was created on the way to failing.
+        assert conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == before
+        assert conn.execute("SELECT COUNT(*) FROM project_keys").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM api_project_scopes").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
 
-        # A new scope on the SAME credential silently mints a second Project.
-        # This is precisely the behavior §5.5 flags for resolution.
-        third, _ = service.start_session(
-            agent_id="agent-1", project_scope="project-2", agent_name="codex",
-            metadata={}, operation_key="auto-3",
+        # A provisioned key works, so the refusal above is about provisioning
+        # rather than the path being broken outright.
+        provision_project(conn, project_key="provisioned", agent_ids=("agent-1",))
+        session, created = service.start_session(
+            agent_id="agent-1", project_scope="provisioned", agent_name="codex",
+            metadata={}, operation_key="known-key",
         )
         conn.commit()
-        assert third.project_id != first.project_id
-        assert conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 2
+        assert created and session.session_id
+    finally:
+        conn.close()
+
+
+def test_an_agent_cannot_reach_a_project_it_was_not_granted(tmp_path):
+    """A bound key is not enough; the agent needs a grant.
+
+    Without this, removing auto-create would still leave a Project reachable
+    by anyone who guessed its key -- a worse hole than the one being closed.
+    """
+    conn = connect_db(str(tmp_path / "ungranted.db"))
+    try:
+        initialize_db(conn)
+        provision_project(conn, project_key="theirs", agent_ids=("agent-2",))
+        service = SessionRunLifecycleService(conn)
+        with pytest.raises(LifecycleNotFoundError):
+            service.start_session(
+                agent_id="agent-1", project_scope="theirs", agent_name="codex",
+                metadata={}, operation_key="intrude",
+            )
+        assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
     finally:
         conn.close()
