@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import ast
+import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
+from pathlib import Path
 
 import pytest
 
@@ -17,8 +21,10 @@ from voscus.db.lifecycle_service import (
 )
 from voscus.db.store import connect_db, initialize_db
 from tests.project_provisioning import provision_for_app, provision_project
-from voscus.domain_model.enums import RunStatus, SessionStatus
+from voscus.domain_model.action import ActorRef
+from voscus.domain_model.enums import ActorType, RunStatus, SessionStatus
 from voscus.domain_model.run import Run
+from voscus.domain_model.session import Session
 
 
 class LifecycleConfig(Config):
@@ -442,6 +448,19 @@ def test_session_actor_is_never_updated_after_insertion(tmp_path):
         conn.close()
 
 
+def _provisioning_counts(conn):
+    """Row counts for every table an implicit-provisioning regression would write.
+
+    Returned together so a test compares one value and cannot forget a table:
+    projects (the Project itself), project_keys (the key binding), and
+    api_project_scopes (the agent grant).
+    """
+    return {
+        table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        for table in ("projects", "project_keys", "api_project_scopes")
+    }
+
+
 def test_unknown_project_key_creates_nothing(tmp_path):
     """Implicit Project creation is gone (phase2-scope.md 5.5, 10.2).
 
@@ -455,21 +474,21 @@ def test_unknown_project_key_creates_nothing(tmp_path):
     try:
         initialize_db(conn)
         service = SessionRunLifecycleService(conn)
-        before = conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
+        before = _provisioning_counts(conn)
 
         with pytest.raises(LifecycleNotFoundError):
             service.start_session(
                 agent_id="agent-1", project_scope="never-provisioned",
                 agent_name="codex", metadata={}, operation_key="unknown-key",
             )
-        # Nothing was created on the way to failing.
-        assert conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == before
-        assert conn.execute("SELECT COUNT(*) FROM project_keys").fetchone()[0] == 0
-        assert conn.execute("SELECT COUNT(*) FROM api_project_scopes").fetchone()[0] == 0
+        # Nothing was created on the way to failing. Compared against the
+        # captured counts rather than literal zeroes: what matters is that the
+        # refused call added nothing, not what the fixture started with.
+        assert _provisioning_counts(conn) == before
         assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
 
-        # A provisioned key works, so the refusal above is about provisioning
-        # rather than the path being broken outright.
+        # Leg 3 of the contract. Without it, a mutation that simply made every
+        # resolution fail would satisfy the refusal above and still be wrong.
         provision_project(conn, project_key="provisioned", agent_ids=("agent-1",))
         session, created = service.start_session(
             agent_id="agent-1", project_scope="provisioned", agent_name="codex",
@@ -477,6 +496,7 @@ def test_unknown_project_key_creates_nothing(tmp_path):
         )
         conn.commit()
         assert created and session.session_id
+        assert session.status is SessionStatus.ACTIVE
     finally:
         conn.close()
 
@@ -492,11 +512,333 @@ def test_an_agent_cannot_reach_a_project_it_was_not_granted(tmp_path):
         initialize_db(conn)
         provision_project(conn, project_key="theirs", agent_ids=("agent-2",))
         service = SessionRunLifecycleService(conn)
+        before = _provisioning_counts(conn)
         with pytest.raises(LifecycleNotFoundError):
             service.start_session(
                 agent_id="agent-1", project_scope="theirs", agent_name="codex",
                 metadata={}, operation_key="intrude",
             )
         assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+        # The refusal must not quietly grant what it just denied.
+        assert _provisioning_counts(conn) == before
+
+        # And the same agent succeeds once an operator grants it, so the
+        # refusal is about the missing grant rather than a path that always
+        # fails.
+        provision_project(conn, project_key="theirs", agent_ids=("agent-1",))
+        session, created = service.start_session(
+            agent_id="agent-1", project_scope="theirs", agent_name="codex",
+            metadata={}, operation_key="granted",
+        )
+        conn.commit()
+        assert created and session.status is SessionStatus.ACTIVE
     finally:
         conn.close()
+
+
+# --- no scheduler semantics --------------------------------------------------
+#
+# Concurrent sibling Runs are permitted. Voscus records and governs Runs; it
+# does not serialize, schedule, prioritize, or allocate execution slots between
+# them. The proof is deliberately behavioral -- overlapping RUNNING siblings and
+# the byte-identity of the earlier Run -- and never an assertion about the shape
+# of start_run's source. A later start_run may legitimately read session
+# metadata, a last-activity timestamp, or run counts for metrics without
+# becoming a scheduler; a test that pinned "only one session-state read" would
+# fail while the contract still held.
+
+
+def test_starting_a_sibling_run_leaves_the_existing_run_untouched():
+    """phase2-scope.md §4: starting Run B must not complete, fail, pause, or
+    otherwise touch Run A, and must not be refused because A is active. Three
+    runs rather than two, so the absence of any sequencing is unambiguous."""
+    app = _app()
+    client = app.test_client()
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+    session = client.post(
+        "/sessions", json={"agent_name": "codex"},
+        headers=_headers(operation_key="sibling-session"),
+    ).get_json()
+    path = f"/sessions/{session['session_id']}/runs"
+
+    def start(objective, key):
+        response = client.post(
+            path, json={"objective": objective}, headers=_headers(operation_key=key),
+        )
+        assert response.status_code == 201, response.get_json()
+        return response.get_json()["run_id"]
+
+    def row(run_id):
+        return dict(conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone())
+
+    run_a = start("stage-a", "sibling-run-a")
+    a_before = row(run_a)
+    run_b = start("stage-b", "sibling-run-b")
+    run_c = start("stage-c", "sibling-run-c")
+
+    # Every durable field of A, not merely its status.
+    assert row(run_a) == a_before, "starting a sibling Run must not mutate an existing Run"
+
+    for run_id in (run_a, run_b, run_c):
+        fetched = client.get(f"/runs/{run_id}", headers=_headers(operation_key="unused"))
+        assert fetched.status_code == 200
+        assert fetched.get_json()["status"] == "running"
+    assert client.get(
+        f"/sessions/{session['session_id']}", headers=_headers(operation_key="unused"),
+    ).get_json()["status"] == "active"
+    assert conn.execute(
+        "SELECT COUNT(*) FROM runs WHERE session_id = ? AND status = 'running'",
+        (session["session_id"],),
+    ).fetchone()[0] == 3
+
+
+def test_every_production_creation_path_commits_active_or_running(tmp_path):
+    """L2/L3 stated as an enumeration rather than a sample.
+
+    Every production entry point that can create a Session or a Run is listed
+    here and asserted on its *committed* state. The writer inventory below only
+    alarms when this enumeration goes stale; it proves nothing on its own.
+    """
+    app = _app()
+    client = app.test_client()
+    memory = app.config["VOSCUS_DB_SERVICE"].connection
+
+    # Entry points 1 and 2: the HTTP routes.
+    session = client.post(
+        "/sessions", json={"agent_name": "codex"},
+        headers=_headers(operation_key="route-session"),
+    ).get_json()
+    run = client.post(
+        f"/sessions/{session['session_id']}/runs", json={"objective": "work"},
+        headers=_headers(operation_key="route-run"),
+    ).get_json()
+    assert memory.execute(
+        "SELECT status FROM sessions WHERE session_id = ?", (session["session_id"],),
+    ).fetchone()[0] == "active"
+    assert memory.execute(
+        "SELECT status FROM runs WHERE run_id = ?", (run["run_id"],),
+    ).fetchone()[0] == "running"
+
+    # Entry points 3 and 4: the service methods, which the routes delegate to
+    # and which any future surface would also call.
+    conn = connect_db(str(tmp_path / "entry-points.db"))
+    try:
+        initialize_db(conn)
+        provision_project(conn, project_key="project-1", agent_ids=("agent-1",))
+        service = SessionRunLifecycleService(conn)
+        created_session, _ = service.start_session(
+            agent_id="agent-1", project_scope="project-1", agent_name="codex",
+            metadata={}, operation_key="service-session",
+        )
+        created_run, _ = service.start_run(
+            created_session.session_id, agent_id="agent-1",
+            project_scope="project-1", objective="work", metadata={},
+            operation_key="service-run",
+        )
+        conn.commit()
+        assert conn.execute(
+            "SELECT status FROM sessions WHERE session_id = ?",
+            (created_session.session_id,),
+        ).fetchone()[0] == "active"
+        assert conn.execute(
+            "SELECT status, started_at FROM runs WHERE run_id = ?",
+            (created_run.run_id,),
+        ).fetchone()["status"] == "running"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE status = 'pending'"
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM runs WHERE status = 'pending'"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_the_known_lifecycle_writer_set_has_not_changed():
+    """Diagnostic staleness alarm -- deliberately NOT acceptance-critical.
+
+    It inventories production *callers* of the persistence primitives, not
+    ``INSERT INTO`` sites. A new recovery path calling
+    ``insert_run(conn, Run(status=RunStatus.PENDING, ...))`` leaves the SQL
+    primitive in exactly one place, so a statement-level inventory would stay
+    green while a new Phase 2 writer produced PENDING. The caller set is what
+    changes.
+
+    This test proves nothing semantic. When it fails, the change is not
+    accepted until the new caller is classified: a Phase 2 creation path needs
+    behavioral ACTIVE/RUNNING coverage in
+    ``test_every_production_creation_path_commits_active_or_running``; a
+    compatibility or internal path needs a documented reason the creation-state
+    rules do not apply to it.
+    """
+    expected = {
+        "insert_session": {"SessionRunLifecycleService.start_session"},
+        "insert_run": {"SessionRunLifecycleService.start_run"},
+    }
+    found: dict[str, set[str]] = {name: set() for name in expected}
+
+    def walk(node, stack, path):
+        named = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        if named:
+            stack.append(node.name)
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+            if name in found:
+                found[name].add(".".join(stack) or f"<module:{path.name}>")
+        for child in ast.iter_child_nodes(node):
+            walk(child, stack, path)
+        if named:
+            stack.pop()
+
+    for source in sorted(Path("src/voscus").rglob("*.py")):
+        walk(ast.parse(source.read_text(encoding="utf-8"), filename=str(source)), [], source)
+
+    assert found == expected, (
+        "A new production lifecycle persistence caller was added; classify it as "
+        "a Phase 2 creation path or a compatibility/internal path and add "
+        "behavioral ACTIVE/RUNNING coverage before accepting it. "
+        f"Expected {expected}, found {found}."
+    )
+
+
+def test_a_reserved_pending_session_stays_readable():
+    """The compatibility half of §7, for Sessions as well as Runs.
+
+    PENDING is reserved, not removed: a historical or fixture-constructed
+    PENDING Session must still round-trip through the domain model and the
+    CHECK constraint. This is test-only fixture construction, deliberately not
+    a writer -- which is exactly why ``domain_store.insert_session`` must not be
+    changed to reject the value.
+    """
+    conn = connect_db(":memory:")
+    try:
+        initialize_db(conn)
+        project_id = provision_project(
+            conn, project_key="reserved", agent_ids=("agent-1",),
+        )
+        reserved = Session(
+            project_id=project_id, source="test", status=SessionStatus.PENDING,
+            actor=ActorRef(actor_type=ActorType.AGENT, actor_id="agent-1"),
+        )
+        domain_store.insert_session(conn, reserved)
+        conn.commit()
+        loaded = domain_store.load_session(conn, reserved.session_id)
+        assert loaded is not None and loaded.status is SessionStatus.PENDING
+    finally:
+        conn.close()
+
+
+def test_the_api_refuses_to_change_a_session_actor():
+    """§3 at the public boundary: the update surface does not accept `actor` at
+    all. Pinning the allowlist is the contract -- a widened allowlist is the
+    cheapest way this invariant could be lost."""
+    app = _app()
+    client = app.test_client()
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+    session = client.post(
+        "/sessions", json={"agent_name": "codex"},
+        headers=_headers(operation_key="actor-api-session"),
+    ).get_json()
+    before = conn.execute(
+        "SELECT actor_json FROM sessions WHERE session_id = ?",
+        (session["session_id"],),
+    ).fetchone()["actor_json"]
+
+    rejected = (
+        {"status": "active", "actor": {"actor_type": "agent", "actor_id": "agent-2"}},
+        {"status": "active", "agent_name": "mallory"},
+        {"actor": {"actor_type": "agent", "actor_id": "agent-2"}},
+    )
+    for index, body in enumerate(rejected):
+        response = client.patch(
+            f"/sessions/{session['session_id']}", json=body,
+            headers=_headers(operation_key=f"actor-api-{index}"),
+        )
+        assert response.status_code == 400, response.get_json()
+        assert response.get_json()["error"]["code"] == "invalid_request"
+
+    assert conn.execute(
+        "SELECT actor_json FROM sessions WHERE session_id = ?",
+        (session["session_id"],),
+    ).fetchone()["actor_json"] == before
+
+
+def test_direct_sql_cannot_reassign_a_session_actor(tmp_path):
+    """§3 structurally, via migration 037.
+
+    The service and the API both decline to touch actor_json, but until 037 a
+    repair script or a future generic update helper could reassign a Session's
+    provenance to another agent with one statement. Identity invariants get the
+    same DB-level enforcement `sessions_project_is_immutable` already has.
+    """
+    conn = connect_db(str(tmp_path / "actor-sql.db"))
+    try:
+        initialize_db(conn)
+        provision_project(conn, project_key="project-1", agent_ids=("agent-1",))
+        service = SessionRunLifecycleService(conn)
+        session, _ = service.start_session(
+            agent_id="agent-1", project_scope="project-1", agent_name="codex",
+            metadata={}, operation_key="actor-sql-session",
+        )
+        conn.commit()
+        before = conn.execute(
+            "SELECT actor_json FROM sessions WHERE session_id = ?",
+            (session.session_id,),
+        ).fetchone()["actor_json"]
+
+        with pytest.raises(sqlite3.IntegrityError) as caught:
+            with conn:
+                conn.execute(
+                    "UPDATE sessions SET actor_json = ? WHERE session_id = ?",
+                    (
+                        json.dumps({"actor_type": "agent", "actor_id": "mallory"}),
+                        session.session_id,
+                    ),
+                )
+        assert "actor is immutable" in str(caught.value)
+        assert conn.execute(
+            "SELECT actor_json FROM sessions WHERE session_id = ?",
+            (session.session_id,),
+        ).fetchone()["actor_json"] == before
+
+        # Same-value updates stay a permitted no-op, matching every other
+        # immutability trigger in this schema (they all compare with IS NOT).
+        with conn:
+            conn.execute(
+                "UPDATE sessions SET actor_json = ? WHERE session_id = ?",
+                (before, session.session_id),
+            )
+        assert conn.execute(
+            "SELECT actor_json FROM sessions WHERE session_id = ?",
+            (session.session_id,),
+        ).fetchone()["actor_json"] == before
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("terminal", ["completed", "failed", "cancelled", "expired"])
+def test_no_terminal_session_accepts_a_new_run(terminal):
+    """Every ratified terminal Session state refuses a new Run deterministically.
+
+    The replay-after-termination half of this contract is covered by
+    ``test_existing_run_replays_after_parent_session_ends_but_new_run_is_refused``
+    and is not duplicated here. What this adds is the other three terminal
+    states, which that test never reached.
+    """
+    client = _app().test_client()
+    session = client.post(
+        "/sessions", json={"agent_name": "codex"},
+        headers=_headers(operation_key=f"terminal-{terminal}-session"),
+    ).get_json()
+    ended = client.patch(
+        f"/sessions/{session['session_id']}", json={"status": terminal},
+        headers=_headers(operation_key=f"terminal-{terminal}-end"),
+    )
+    assert ended.status_code == 200 and ended.get_json()["status"] == terminal
+    refused = client.post(
+        f"/sessions/{session['session_id']}/runs", json={"objective": "too late"},
+        headers=_headers(operation_key=f"terminal-{terminal}-run"),
+    )
+    assert refused.status_code == 409
+    assert refused.get_json()["error"]["code"] == "invalid_lifecycle_transition"

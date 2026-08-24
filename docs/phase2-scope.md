@@ -58,6 +58,22 @@ level to this hierarchy.
 after insertion: `LifecycleService.complete_session` writes only `status`,
 `ended_at`, `failure_code`, `failure_summary`, and `summary`.
 
+**Enforced structurally since migration 037.** Four layers, because the first
+three all depend on nobody writing the wrong code:
+
+| Layer | Guarantees |
+|---|---|
+| Frozen dataclass | no in-process caller can mutate a loaded `Session` |
+| Service | `complete_session` names its columns; there is no generic update helper |
+| API | `PATCH /sessions/{id}` allowlists `{status, summary}`; `actor` is a `400 invalid_request` |
+| Trigger | `sessions_actor_is_immutable` — direct SQL cannot reassign a Session to another actor |
+
+Until 037 the actor was the one identity invariant on `sessions` with no
+DB-level guard, while its sibling `project_id` had carried one since 033. A
+same-value write stays a permitted no-op, matching every other immutability
+trigger in this schema (they all compare with `IS NOT`, so a transition to or
+from NULL is covered too).
+
 **Multi-agent sessions are deferred to Phase 6.** Until then, multiple agents
 collaborating on one body of work operate through **separate Sessions under
 the same Project**. The Project is the shared boundary; the Session is not.
@@ -105,9 +121,21 @@ a Phase 2-era row as absent.
 
 ### Explicit non-goals for concurrency
 
+**Voscus records and governs Runs; it does not serialize, schedule, prioritize,
+or allocate execution slots between them.**
+
 Scheduling limits, fairness, quotas, backpressure, and DAG orchestration are
 **not** Phase 2 concerns. Nothing in this section should be read as a
 commitment to bound concurrency.
+
+Concretely, starting a sibling Run must not complete, fail, or pause an existing
+Run, must not be refused because one is active, must not take a Session-level
+execution lock, must not touch an existing Run's timestamps, and must not
+introduce ordering or fairness semantics. The only requirements are that the
+Session is active, the caller is authorized, the Run belongs to that
+Session/Project, and normal idempotency rules are satisfied. Pinned by
+`test_starting_a_sibling_run_leaves_the_existing_run_untouched`, which asserts
+the earlier Run's row is byte-identical after two siblings start.
 
 ---
 
@@ -197,6 +225,13 @@ The invariant therefore reads: **every Action created within a Phase 2 Run
 resolves to a Project, Session, and Run.** Legacy standalone Actions may
 remain unlinked. Backward compatibility buys nothing if it also buys
 unreconstructable workflows.
+
+**A standalone Action is never auto-upgraded.** Nothing — not the routes, not
+the migrations — synthesizes a Project, Session, or Run to put a legacy record
+in. Fabricating a lifecycle would invent governance history that never happened
+and would make the hierarchy assertions above vacuously true. Pinned by
+`test_a_standalone_decision_creates_no_lifecycle_records` and, across the whole
+migration chain, by `tests/test_phase1_migration_compatibility.py`.
 
 > **Behavior change, now shipped.** A `session_id` without a `run_id` used to
 > be accepted and linked the Action to the Session only. It is now
@@ -347,6 +382,17 @@ enums and in the `CHECK` constraints on `runs` and `sessions`.
 created `running`. Readers must still tolerate the values — they are legal in
 the schema — but no Phase 2 writer produces them.
 
+The contract is pinned as an **enumeration of production creation entry points**
+(`test_every_production_creation_path_commits_active_or_running`), each asserted
+on its committed state. A separate diagnostic,
+`test_the_known_lifecycle_writer_set_has_not_changed`, inventories the
+production *callers* of `domain_store.insert_session` / `insert_run` and fails
+when a new one appears — it proves nothing semantic, it says the enumeration has
+gone stale and a new caller needs classifying. Note the two primitives
+deliberately still accept `PENDING`: constructing historical and compatibility
+fixtures depends on it, and the contract is on the creation paths, not on the
+persistence primitive.
+
 They are deliberately **not removed** here. Narrowing a `CHECK` constraint
 means another table rebuild under a frozen schema version, which is a
 migration decision, not a documentation one.
@@ -396,6 +442,14 @@ this document is pinned by a named test.
 | Claim | Section | Test |
 |---|---|---|
 | Multiple Runs may be RUNNING concurrently in one Session | §4 | `test_multiple_runs_are_running_concurrently_in_one_session` |
+| Starting a sibling Run leaves the existing Run byte-identical | §4 | `test_starting_a_sibling_run_leaves_the_existing_run_untouched` |
+| Every production creation path commits ACTIVE / RUNNING | §7 | `test_every_production_creation_path_commits_active_or_running` |
+| A reserved PENDING Session stays readable | §7 | `test_a_reserved_pending_session_stays_readable` |
+| The update API does not accept `actor` at all | §3 | `test_the_api_refuses_to_change_a_session_actor` |
+| Direct SQL cannot reassign a Session's actor | §3 | `test_direct_sql_cannot_reassign_a_session_actor`, `tests/test_migration_037_session_actor_immutable.py` |
+| Every terminal Session state refuses a new Run | §10.3 | `test_no_terminal_session_accepts_a_new_run` |
+| A standalone Decision synthesizes no lifecycle records | §5.4 | `test_a_standalone_decision_creates_no_lifecycle_records` |
+| A Phase 1 database survives the whole migration chain | §12 | `tests/test_phase1_migration_compatibility.py` |
 | No Phase 2 path produces `PENDING`, but the value stays reserved | §7 | `test_no_phase2_path_produces_pending_but_the_value_stays_reserved` |
 | `Session.actor` is never updated after insertion | §3 | `test_session_actor_is_never_updated_after_insertion` |
 | An unknown project key creates nothing | §5.5 | `test_unknown_project_key_creates_nothing` |
@@ -977,3 +1031,33 @@ unblocked.
 | Renaming `runs.initiated_by` → `initiated_by_actor_id` | §10.4 — costs a table rebuild, no functional urgency |
 | Cross-type relationship cycle detection | §10.5 — no demonstrated case |
 | Re-opening tenancy | §10.1 — a deployment-model precondition, required before the first multi-customer deployment |
+
+---
+
+## 12. Phase 1 compatibility manifest
+
+"Phase 1 still works" is an unbounded promise. This table is the bounded one: it
+enumerates the Phase 1 surfaces Phase 2 deliberately preserved, the one it
+deliberately tightened, and the executable proof for each. **A surface absent
+from this table is out of scope, not implicitly guaranteed.**
+
+| Phase 1 surface | Decision | Evidence |
+|---|---|---|
+| `POST /decisions` with no `session_id`/`run_id` | Preserved | `test_route_accepts_standalone_and_fully_linked_only`, `test_a_standalone_decision_creates_no_lifecycle_records` |
+| `session_id` **or** `run_id` alone | **Tightened** to `409 incomplete_hierarchy` (§5.4) — announced, not compatible | `test_route_accepts_standalone_and_fully_linked_only` |
+| Standalone Action, persisted shape | Preserved | `test_phase_one_standalone_actions_are_untouched` |
+| Standalone Action, read path | Preserved (`load_canonical_action`) | `test_phase_1_records_are_still_readable_through_their_production_readers` |
+| Decision read path | Preserved (`load_decision`) | same |
+| Approval read path | Preserved (`load_approval`, `compose_approval_detail`) | same |
+| Execution read path | Preserved (`load_execution`, `ExecutionService.get_execution`) | same |
+| `GET /approvals/{id}`, `GET /executions/{id}` over a migrated DB | Preserved | `test_phase_1_records_are_still_readable_over_http` |
+| Audit history and hash chain | Preserved | `test_a_phase_1_database_survives_the_phase_2_migration_chain` |
+| SDK decision call omitting Session/Run | Preserved — the request body carries `action` alone | `tests/sdk/test_workflow_decisions.py::test_request_decision_builds_post_decisions_and_parses` |
+| A serialized Action with no `initiated_by` | Preserved — optional, never required | `tests/test_action_origin.py::test_an_action_dict_without_the_key_still_deserializes` |
+| Bare `schema_version` in approvals/executions responses | Preserved | `tests/test_schema_version_axes.py::test_domain_to_dict_still_emits_the_bare_field` |
+
+Two kinds of evidence are required for the record types, because neither implies
+the other: **row survival** (ids, columns and the hash chain byte-preserved
+across 026→037) and **read paths** (the shipped production reader still consumes
+the row). A reader that grew a Phase 2 hierarchy assumption would leave every
+byte-identity assertion green while the historical record became unreadable.

@@ -801,6 +801,55 @@ def test_phase_one_standalone_actions_are_untouched(env):
         )
 
 
+def test_a_standalone_decision_creates_no_lifecycle_records():
+    """L6: a Phase 1 caller that supplies no lifecycle context stays standalone.
+
+    ``test_phase_one_standalone_actions_are_untouched`` proves the persisted
+    shape through the service; this proves the *public route* still accepts the
+    Phase 1 request and, critically, that nothing synthesizes a hierarchy to put
+    the record in. Auto-upgrading a legacy Action into a fabricated
+    Project/Session/Run would leave every linkage assertion in this file green
+    while inventing governance history that never happened.
+
+    The session/run counts are the load-bearing half. The 409 contracts for the
+    half-linked shapes are pinned by
+    ``test_route_accepts_standalone_and_fully_linked_only`` and are not repeated
+    here.
+    """
+    app = _app()
+    client = app.test_client()
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+
+    def counts():
+        return {
+            table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in ("projects", "sessions", "runs")
+        }
+
+    before = counts()
+    response = client.post(
+        "/decisions", json={"action": make_action_dict(agent_id="agent-1")},
+        headers=_headers(operation_key="legacy-standalone"),
+    )
+    assert response.status_code == 200, response.get_json()
+    body = response.get_json()
+
+    assert _hierarchy_of(conn, "actions", "action_id", body["action_id"]) == (
+        None, None, None,
+    )
+    assert _hierarchy_of(conn, "decisions", "decision_id", body["decision_id"]) == (
+        None, None, None,
+    )
+    assert counts() == before, (
+        "a standalone Decision must not synthesize Project/Session/Run records"
+    )
+
+    # And it reads back through the supported Phase 1 reader, not merely as a row.
+    action = ds.load_canonical_action(conn, body["action_id"])
+    assert action is not None and action.session_id is None
+    assert action.initiated_by is None
+
+
 def test_legacy_corruption_can_still_be_simulated_for_read_side_tests(env):
     """The escape hatch tests depend on is real, and scoped.
 

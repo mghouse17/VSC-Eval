@@ -5,6 +5,13 @@ Reference document only — no implementation code. Compiled by reading all 26 f
 `src/voscus/routes/support.py`, every file in `src/voscus/db/` and `src/voscus/approvals/`, and
 the domain-model layer (`src/voscus/domain_model/session.py`, `run.py`, `action.py`, `enums.py`).
 
+> **This was compiled when the manifest ended at migration 026.** Migrations 027
+> and later changed some of what §1 describes; the statements known to have gone
+> stale are corrected inline below. For the *current* Phase 2 lifecycle contract
+> — Session and Run creation states, actor immutability, Project provisioning,
+> and Phase 1 compatibility — `docs/phase2-scope.md` is authoritative. Do not
+> infer historical migration behavior from prose here.
+
 ---
 
 ## 1. What already exists
@@ -14,8 +21,14 @@ Sessions/Runs. This section is the exact, current state — table-by-table, colu
 
 ### 1.1 Table: `sessions`
 
-Created in migration `006_domain_model_core.sql`; extended (additive only, never rebuilt) in
-`026_api_session_run_lifecycle.sql`.
+Created in migration `006_domain_model_core.sql`; extended in
+`026_api_session_run_lifecycle.sql`, then **rebuilt** in
+`027_session_status_vocabulary.sql`.
+
+> **Corrected.** This section originally said the table was extended "additive
+> only, never rebuilt". Migration 027 rebuilds `sessions` (`voscus:atomic:rebuild`),
+> widening the status CHECK and adding `failure_code`, `failure_summary`, and
+> `summary`. The table below reflects the live shape.
 
 | Column | Type | Constraints | From migration |
 |---|---|---|---|
@@ -25,9 +38,12 @@ Created in migration `006_domain_model_core.sql`; extended (additive only, never
 | `external_session_id` | TEXT | nullable | 006 |
 | `actor_json` | TEXT | NOT NULL (full `ActorRef` JSON blob) | 006 |
 | `source` | TEXT | NOT NULL | 006 |
-| `status` | TEXT | NOT NULL, DEFAULT `'active'`, CHECK `status IN ('active','ended','expired')` | 006 |
+| `status` | TEXT | NOT NULL, DEFAULT `'active'`, CHECK `status IN ('pending','active','completed','failed','cancelled','expired')` | 006, widened by 027 |
 | `started_at` | TEXT | NOT NULL | 006 |
 | `ended_at` | TEXT | nullable | 006 |
+| `failure_code` | TEXT | nullable | 027 |
+| `failure_summary` | TEXT | nullable | 027 |
+| `summary` | TEXT | nullable | 027 |
 | `metadata_json` | TEXT | NOT NULL, DEFAULT `'{}'` | 006 |
 | `created_at` | TEXT | NOT NULL, DEFAULT `CURRENT_TIMESTAMP` | 006 |
 | `owner_agent_id` | TEXT | nullable | 026 |
@@ -42,6 +58,16 @@ UNIQUE `(owner_agent_id, project_scope, create_idempotency_key)` WHERE `owner_ag
 `uq_api_sessions_completion_key` UNIQUE `(owner_agent_id, project_scope, completion_idempotency_key)`
 WHERE `completion_idempotency_key IS NOT NULL`; `idx_api_sessions_owner
 (owner_agent_id, project_scope, session_id)` (all 026).
+
+Triggers: `sessions_project_is_immutable` (033); `sessions_actor_is_immutable`
+(037).
+
+Runtime facts this table does not show, all normative in `docs/phase2-scope.md`:
+
+- Phase 2 creates every Session `active`. `pending` is legal in the CHECK and is
+  **retained as a reserved compatibility value that no Phase 2 writer produces**.
+- `actor_json` is written once and never updated. Since migration 037 that is
+  enforced by a trigger, not only by the absence of a code path.
 
 **Important asymmetry**: the `Session` domain-model dataclass (`domain_model/session.py`) does
 **not** have `owner_agent_id`/`project_scope`/idempotency-key fields. Those 026 columns are
