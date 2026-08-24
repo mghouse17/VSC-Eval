@@ -19,9 +19,8 @@ from typing import Iterator
 
 __all__ = ["legacy_hierarchy_writes", "HIERARCHY_GUARD_TRIGGERS"]
 
-# Every guard migration 033 installs. Matched by name so a future guard added to
-# 033 is disabled here too, rather than silently surviving and breaking a test
-# whose intent was to bypass all of them.
+# Every hierarchy/ownership guard installed by migrations 033 and 038. Matched
+# by name so corruption-read tests can still simulate pre-guard state.
 HIERARCHY_GUARD_TRIGGERS = (
     "actions_hierarchy_must_be_one_tree_insert",
     "actions_hierarchy_must_be_one_tree_update",
@@ -31,12 +30,15 @@ HIERARCHY_GUARD_TRIGGERS = (
     "decisions_hierarchy_is_immutable_once_linked",
     "sessions_project_is_immutable",
     "runs_hierarchy_is_immutable",
+    "decisions_action_is_immutable",
+    "sessions_api_ownership_is_immutable_once_set",
+    "runs_api_ownership_is_immutable_once_set",
 )
 
 
 @contextmanager
 def legacy_hierarchy_writes(conn: sqlite3.Connection) -> Iterator[None]:
-    """Temporarily allow hierarchy states that migration 033 forbids.
+    """Temporarily allow hierarchy states that migrations 033/038 forbid.
 
     Drops 033's guard triggers and suspends CHECK enforcement for the duration,
     then restores both from ``sqlite_master`` so the restoration cannot drift

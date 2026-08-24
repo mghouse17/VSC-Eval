@@ -33,6 +33,7 @@ from voscus.db.operation_ledger import (
     recovery_reference,
     transition,
 )
+from voscus.db.project_service import ProjectNotFoundError, ProjectService
 from voscus.db.store import append_audit_event
 from voscus.db.txn import owned_transaction
 from voscus.domain_model.enums import ExecutionStatus
@@ -146,19 +147,13 @@ def _serialize_github(row: github_ledger.LedgerRow) -> dict[str, Any]:
 
 
 def _bridged_project(conn, principal_id: str, project_scope: str) -> str | None:
-    """The lifecycle project UUID an authenticated (agent, scope) maps to.
-
-    ``api_project_scopes`` (migration 026) is the only sanctioned crossing
-    between the two namespaces, written on the real request path by
-    ``SessionRunLifecycleService._project_id``. It is created lazily on an
-    agent's first session for a scope, so a missing row is normal.
-    """
-    row = conn.execute(
-        "SELECT project_id FROM api_project_scopes "
-        "WHERE agent_id = ? AND project_scope = ?",
-        (principal_id, project_scope),
-    ).fetchone()
-    return row[0] if row is not None else None
+    """Resolve through the same canonical repository as lifecycle requests."""
+    try:
+        return ProjectService(conn).resolve_key_for_agent(
+            project_key=project_scope, agent_id=principal_id,
+        )
+    except ProjectNotFoundError:
+        return None
 
 
 def _project_link_is_compatible(conn, principal_id, project_scope, execution) -> bool:

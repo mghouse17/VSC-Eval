@@ -204,7 +204,9 @@ def test_router_sends_only_provider_paths_to_credentialed_service():
     assert "location ^~ /recovery/" in config
     assert "location = /approvals" in config
     assert "location ^~ /approvals/" in config
-    assert config.count("proxy_pass http://voscus-provider-gateway:5000") == 4
+    assert "location = /projects" in config
+    assert "location ^~ /projects/" in config
+    assert config.count("proxy_pass http://voscus-provider-gateway:5000") == 6
     assert "location = /git/operations" in config
     assert config.count("proxy_pass http://voscus-git-transport:5000") == 1
     assert "proxy_pass http://voscus:5000" in config

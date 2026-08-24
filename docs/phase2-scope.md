@@ -314,8 +314,10 @@ operator created it through `POST /projects`; presenting an unknown
 `project_key`, or one the agent holds no grant for, is refused with the same
 non-disclosing 404 used everywhere else on the agent surface.
 
-Resolution has exactly one path,
-`ProjectService.resolve_key_for_agent`. `LifecycleService._project_id` — the
+Resolution has exactly one repository path,
+`ProjectService.resolve_key_for_agent`, backed by migration 038's read-only
+`resolved_project_grants` view. Recovery joins the same view, so a raw grant
+whose key binding disagrees is never authority. `LifecycleService._project_id` — the
 old get-or-create helper — is **deleted**, not reduced to a lookup wrapper: a
 function whose name and history said "create if missing" must not remain the
 entry point to an authorization check.
@@ -341,6 +343,7 @@ Consequences for operators:
 |---|---|---|
 | Session state | `sessions` table, written **only** through `LifecycleService` | Single writer; every transition inside `immediate_transaction`; caller-supplied state rejected |
 | Run state | `runs` table, written **only** through `LifecycleService` | Same discipline |
+| Project-key authorization | `resolved_project_grants` view over `project_keys` + `api_project_scopes` | A grant and global key binding must agree on one durable `project_id` |
 | Governance records | `actions`, `decisions`, `escalations`/approvals, `executions` | `decisions` is the authoritative live decision record (`docs/database.md`); `ExecutionService` is the sole execution state machine |
 | Audit history | `audit_log` | Append-only, hash-chained; never a derived view |
 | Metrics | **none — derived** | See below |

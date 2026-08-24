@@ -82,9 +82,11 @@ def _now_iso() -> str:
 class ProjectService:
     """Sole writer for Projects, Project keys, and agent grants.
 
-    Also the **only** Project-key resolution path: nothing else may read
-    ``project_keys``. ``LifecycleService._project_id`` — the historical
-    get-or-create helper — is removed in favour of
+    Also the **only** Project-key resolution repository. Migration 038's
+    read-only ``resolved_project_grants`` view is the canonical relational
+    projection used by lifecycle and recovery consumers.
+    ``LifecycleService._project_id`` — the historical get-or-create helper —
+    is removed in favour of
     :meth:`resolve_key_for_agent` so that one name covers resolution and one
     covers provisioning, and neither silently does the other's job.
     """
@@ -177,6 +179,14 @@ class ProjectService:
         with immediate_transaction(self._conn):
             if domain_store.load_project(self._conn, project_id) is None:
                 raise ProjectNotFoundError("project not found")
+            binding = self._conn.execute(
+                "SELECT project_id FROM project_keys WHERE project_key = ?",
+                (project_key,),
+            ).fetchone()
+            if binding is None:
+                raise ProjectNotFoundError("project key not found")
+            if binding["project_id"] != project_id:
+                raise ProjectConflictError("project key is bound to another project")
             existing = self._conn.execute(
                 """SELECT project_id FROM api_project_scopes
                    WHERE agent_id = ? AND project_scope = ?""",
@@ -207,11 +217,8 @@ class ProjectService:
         to provision — that is the whole point of the Phase 2 contract.
         """
         row = self._conn.execute(
-            """SELECT k.project_id FROM project_keys AS k
-               JOIN api_project_scopes AS g
-                 ON g.project_id = k.project_id
-                AND g.project_scope = k.project_key
-               WHERE k.project_key = ? AND g.agent_id = ?""",
+            """SELECT project_id FROM resolved_project_grants
+               WHERE project_key = ? AND agent_id = ?""",
             (project_key, agent_id),
         ).fetchone()
         if row is None:

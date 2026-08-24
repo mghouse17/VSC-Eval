@@ -390,6 +390,33 @@ def test_decision_linkage_is_write_once(env):
     assert _hierarchy_of(env, "decisions", "decision_id", decision_id) == original
 
 
+def test_a_linked_decision_cannot_move_to_another_action_in_the_same_run(env):
+    db = DatabaseService(env)
+    session, run = _tree(env, key="decision-parent")
+    action_a, decision_id = _action_and_decision(db, request_id="parent-a")
+    action_b, _ = _action_and_decision(db, request_id="parent-b")
+    with env:
+        for action_id in (action_a, action_b):
+            ds.link_action_hierarchy(
+                env, action_id, project_id=session.project_id,
+                session_id=session.session_id, run_id=run.run_id,
+            )
+        ds.link_decision_hierarchy(
+            env, decision_id, project_id=session.project_id,
+            session_id=session.session_id, run_id=run.run_id,
+        )
+
+    with pytest.raises(sqlite3.IntegrityError, match="action is immutable"):
+        with env:
+            env.execute(
+                "UPDATE decisions SET action_id = ? WHERE decision_id = ?",
+                (action_b, decision_id),
+            )
+    assert env.execute(
+        "SELECT action_id FROM decisions WHERE decision_id = ?", (decision_id,),
+    ).fetchone()[0] == action_a
+
+
 def test_a_decision_cannot_claim_a_hierarchy_its_action_lacks(env):
     db = DatabaseService(env)
     session, run = _tree(env, key="authoritative")
@@ -418,6 +445,36 @@ def test_session_project_is_immutable(env):
                 "UPDATE sessions SET project_id = ? WHERE session_id = ?",
                 (other.project_id, session.session_id),
             )
+
+
+@pytest.mark.parametrize("table,id_column", [
+    ("sessions", "session_id"),
+    ("runs", "run_id"),
+])
+@pytest.mark.parametrize("column,value", [
+    ("owner_agent_id", "agent-2"),
+    ("project_scope", "other-key"),
+])
+def test_api_ownership_is_immutable_once_assigned(
+    env, table, id_column, column, value,
+):
+    session, run = _tree(env, key="owner-immutable")
+    row_id = session.session_id if table == "sessions" else run.run_id
+    before = env.execute(
+        f"SELECT owner_agent_id, project_scope FROM {table} WHERE {id_column} = ?",  # nosec B608
+        (row_id,),
+    ).fetchone()
+    with pytest.raises(sqlite3.IntegrityError, match="API owner and project key"):
+        with env:
+            env.execute(
+                f"UPDATE {table} SET {column} = ? WHERE {id_column} = ?",  # nosec B608
+                (value, row_id),
+            )
+    after = env.execute(
+        f"SELECT owner_agent_id, project_scope FROM {table} WHERE {id_column} = ?",  # nosec B608
+        (row_id,),
+    ).fetchone()
+    assert tuple(after) == tuple(before)
 
 
 def test_run_parentage_is_immutable(env):

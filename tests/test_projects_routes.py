@@ -17,6 +17,8 @@ import hashlib
 import inspect
 import sqlite3
 
+import pytest
+
 from voscus.app import create_app
 from voscus.config import Config
 from voscus.db.project_service import (
@@ -109,6 +111,37 @@ def test_project_creation_emits_audit_evidence():
         ).fetchall()
     ]
     assert events == ["project_created", "project_grant_added"]
+
+
+def test_default_project_key_can_be_explicitly_provisioned_and_used_without_header():
+    app = _app()
+    client = app.test_client()
+    created = client.post(
+        "/projects",
+        json={
+            "project_key": "__default__", "name": "Default workspace",
+            "grant_agent_ids": ["agent-1"],
+        },
+        headers=_op("create-default"),
+    )
+    assert created.status_code == 201, created.get_json()
+
+    # No Project header: the agent boundary resolves the explicitly provisioned
+    # default key. This must never create another Project implicitly.
+    session = client.post(
+        "/sessions", json={"agent_name": "codex"},
+        headers={"X-Voscus-API-Key": "key-1", "Idempotency-Key": "default-session"},
+    )
+    assert session.status_code == 201, session.get_json()
+    connection = app.config["VOSCUS_DB_SERVICE"].connection
+    stored_project_id = connection.execute(
+        "SELECT project_id FROM sessions WHERE session_id = ?",
+        (session.get_json()["session_id"],),
+    ).fetchone()[0]
+    assert stored_project_id == created.get_json()["project_id"]
+    assert connection.execute(
+        "SELECT COUNT(*) FROM projects"
+    ).fetchone()[0] == 1
 
 
 def test_project_creation_requires_the_operator_credential():
@@ -485,6 +518,40 @@ def test_unknown_key_and_missing_grant_are_indistinguishable(tmp_path):
             except ProjectNotFoundError as exc:
                 errors.append(str(exc))
         assert errors[0] == errors[1], "the two misses must be indistinguishable"
+    finally:
+        conn.close()
+
+
+def test_only_a_grant_matching_the_global_key_binding_can_authorize(tmp_path):
+    conn = _conn(tmp_path, "resolved-grants.db")
+    try:
+        service = ProjectService(conn)
+        first, _ = service.create_project(
+            project_key="first", name="First", owner="operator-alice",
+            grant_agent_ids=("agent-1",), operation_key="k1",
+        )
+        second, _ = service.create_project(
+            project_key="second", name="Second", owner="operator-alice", operation_key="k2",
+        )
+        with pytest.raises(ProjectConflictError):
+            service.grant_agent(
+                project_id=second.project_id, agent_id="agent-1",
+                project_key="first", actor_id="operator-alice",
+            )
+
+        # Defense in depth for direct SQL or an old repair script: a malformed
+        # grant is excluded by the canonical view and grants no authority.
+        conn.execute(
+            "INSERT INTO api_project_scopes (agent_id, project_scope, project_id) "
+            "VALUES (?, ?, ?)",
+            ("agent-raw", "first", second.project_id),
+        )
+        conn.commit()
+        with pytest.raises(ProjectNotFoundError):
+            service.resolve_key_for_agent(project_key="first", agent_id="agent-raw")
+        assert service.resolve_key_for_agent(
+            project_key="first", agent_id="agent-1",
+        ) == first.project_id
     finally:
         conn.close()
 

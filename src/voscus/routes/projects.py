@@ -27,7 +27,11 @@ from voscus.db.project_service import (
     ProjectOperatorReads,
     ProjectService,
 )
-from voscus.db.operation_ledger import ReservedScopeError, normalize_project_scope
+from voscus.db.operation_ledger import (
+    DEFAULT_PROJECT_SCOPE,
+    ReservedScopeError,
+    normalize_project_scope,
+)
 from voscus.domain_model.common import DomainModelError
 from voscus.payload_safety import assess_payload_safety
 from voscus.routes.support import (
@@ -210,7 +214,11 @@ def create_project():
         # The key shares the caller-supplied scope namespace, so it must clear
         # the same reserved-prefix gate agents' headers do. Otherwise an
         # operator could provision a key no agent is ever allowed to send.
-        normalize_project_scope(project_key)
+        # The internal default sentinel is the one reserved spelling operators
+        # must be able to provision: an absent agent header resolves to it.
+        # Agents still cannot submit the literal sentinel in a header.
+        if project_key != DEFAULT_PROJECT_SCOPE:
+            normalize_project_scope(project_key)
         project, created = ProjectService(connection).create_project(
             project_key=project_key,
             name=_required_string(data, "name"),

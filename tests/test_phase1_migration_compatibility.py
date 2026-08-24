@@ -1,10 +1,10 @@
-"""A real pre-Phase-2 database survives the whole Phase 2 migration chain.
+"""A released Phase-1 database survives the whole Phase 2 migration chain.
 
 The question this file answers is *"does a database that was valid at migration
-025 survive 026 -> 037?"* -- not *"does today's writer still run against an old
+030 survive 031 -> 038?"* -- not *"does today's writer still run against an old
 schema?"* Those are different questions, and only the first one is migration
-compatibility. So the fixture is built at the 025 schema and every assertion is
-made against what 025 could legitimately hold.
+compatibility. So the fixture is built at the 030 schema and every assertion is
+made against what 030 could legitimately hold.
 
 Two kinds of evidence, because neither implies the other:
 
@@ -35,17 +35,27 @@ from voscus.db import domain_store
 from voscus.db.audit_hash import verify_audit_chain
 from voscus.db.migration_runner import apply_migrations, applied_versions
 from voscus.db.execution_service import ExecutionService
+from voscus.db.lifecycle_service import SessionRunLifecycleService
+from voscus.db.project_service import ProjectService
 from voscus.db.service import DatabaseService
 from voscus.db.store import append_audit_event, connect_db
-from voscus.domain_model.enums import ExecutionStatus
+from voscus.domain_model.action import ActorRef
+from voscus.domain_model.enums import ActorType, ExecutionStatus, RunStatus
+from voscus.domain_model.project import Project
+from voscus.domain_model.run import Run
+from voscus.domain_model.session import Session
 
 _MIGRATIONS = Path("src/voscus/db/migrations")
 
-# The first Phase 2 lifecycle migration. Everything strictly before it is the
-# Phase 1 schema, which is what a deployment upgrading into Phase 2 actually has.
-_FIRST_PHASE_2 = "026_api_session_run_lifecycle"
+# The Phase 1 release at the branch base contains migrations through 030.
+# Chunk A starts at 031, so the upgrade proof must begin from the schema an
+# actual deployed Phase 1 database has rather than from the older 025 schema.
+_FIRST_PHASE_2 = "031_project_keys_and_grants"
 
-_LINKED_TABLES = ("actions", "decisions", "escalations", "executions")
+_LINKED_TABLES = (
+    "projects", "sessions", "runs",
+    "actions", "decisions", "escalations", "executions",
+)
 
 
 class _Phase1Config(Config):
@@ -76,6 +86,7 @@ def _split(tmp_path: Path) -> tuple[Path, Path]:
 def _rows(conn, table: str) -> dict[str, dict]:
     """Every row of a table, keyed by its primary key, as plain dicts."""
     key = {
+        "projects": "project_id", "sessions": "session_id", "runs": "run_id",
         "actions": "action_id", "decisions": "decision_id",
         "escalations": "escalation_id", "executions": "execution_id",
         "audit_log": "audit_id",
@@ -87,22 +98,24 @@ def _rows(conn, table: str) -> dict[str, dict]:
 
 
 def _seed_phase1(tmp_path: Path):
-    """A representative Phase 1 database, built against the 025 schema.
+    """A representative Phase 1 database, built against the released 030 schema.
 
     Seeding route per record type, chosen for fidelity to that schema rather
     than for convenience:
 
+    * Project / Session / Run -- the exact columns written by the Phase 1
+      lifecycle service. The current service deliberately requires migration
+      031, so the fixture names those released columns explicitly.
     * Action / Decision / escalation-approval -- ``DatabaseService`` primitives.
-      Inspection confirms these are unchanged by 026-037 for a standalone
+      Inspection confirms these are unchanged by 031-038 for a standalone
       record: ``record_action`` keeps a byte-identical pre-035 INSERT while
       ``initiated_by`` is None, and neither the decision nor the escalation
-      writer references a column 025 lacks.
+      writer references a column migration 030 lacks.
     * ``audit_log`` -- always through the real append path. A raw-SQL audit row
       carries no valid ``previous_hash``/``entry_hash``, which would make the
       chain assertion vacuous. Non-negotiable.
-    * Execution -- ``domain_store.insert_execution``, whose INSERT names only
-      columns present at 025 (029 and 030 add triggers and indexes to
-      ``executions``, never columns).
+    * Execution -- ``domain_store.insert_execution`` against the released
+      schema, including the 029/030 guards.
     """
     before, rest = _split(tmp_path)
     conn = connect_db(str(tmp_path / "phase1.db"))
@@ -111,6 +124,43 @@ def _seed_phase1(tmp_path: Path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     service = DatabaseService(conn)
+
+    project = Project(name="Agent API project scope", created_by="agent-1")
+    session = Session(
+        project_id=project.project_id,
+        actor=ActorRef(
+            actor_type=ActorType.AGENT, actor_id="agent-1", agent_name="codex",
+        ),
+        source="api",
+    )
+    run = Run(
+        project_id=project.project_id, session_id=session.session_id,
+        run_type="agent_task", status=RunStatus.RUNNING,
+        initiated_by="agent-1", started_at=datetime.now(timezone.utc),
+    )
+    with conn:
+        domain_store.insert_project(conn, project)
+        conn.execute(
+            "INSERT INTO api_project_scopes (agent_id, project_scope, project_id) "
+            "VALUES (?, ?, ?)",
+            ("agent-1", "phase-1-project", project.project_id),
+        )
+        domain_store.insert_session(conn, session)
+        conn.execute(
+            """UPDATE sessions SET owner_agent_id = ?, project_scope = ?,
+                      create_idempotency_key = ?, create_fingerprint = ?
+               WHERE session_id = ?""",
+            ("agent-1", "phase-1-project", "phase-1-session", "legacy-session-fp",
+             session.session_id),
+        )
+        domain_store.insert_run(conn, run)
+        conn.execute(
+            """UPDATE runs SET owner_agent_id = ?, project_scope = ?, objective = ?,
+                      create_idempotency_key = ?, create_fingerprint = ?
+               WHERE run_id = ?""",
+            ("agent-1", "phase-1-project", "phase 1 work", "phase-1-run",
+             "legacy-run-fp", run.run_id),
+        )
     action, evaluation = escalating_delete(workspace)
     action_id, decision_id, approval_id = service.persist_evaluation(
         action, evaluation, "phase-1-request",
@@ -124,6 +174,7 @@ def _seed_phase1(tmp_path: Path):
     authorized = datetime(2026, 7, 22, 12, 0, tzinfo=timezone.utc)
     execution = make_execution(
         action_id=action_id, decision_id=decision_id, approval_id=approval_id,
+        idempotency_key="phase-1-execution",
         status=ExecutionStatus.SUCCEEDED, result_summary="phase 1 side effect",
         authorized_at=authorized,
         started_at=authorized + timedelta(seconds=1),
@@ -141,6 +192,8 @@ def _seed_phase1(tmp_path: Path):
     ids = {
         "action_id": action_id, "decision_id": decision_id,
         "approval_id": approval_id, "execution_id": execution.execution_id,
+        "project_id": project.project_id, "session_id": session.session_id,
+        "run_id": run.run_id,
     }
     snapshot = {table: _rows(conn, table) for table in (*_LINKED_TABLES, "audit_log")}
     return conn, rest, ids, snapshot
@@ -179,11 +232,11 @@ def test_a_phase_1_database_survives_the_phase_2_migration_chain(tmp_path):
             ).fetchone()
             assert tuple(row) == (None, None, None), f"{table} was auto-upgraded"
 
-        # Nothing synthesized a tree to put the legacy records in.
-        for table in ("projects", "sessions", "runs"):
-            assert conn.execute(
-                f"SELECT COUNT(*) FROM {table}"  # noqa: S608
-            ).fetchone()[0] == 0, f"migration invented a {table} row"
+        # The existing lifecycle tree survives, while the standalone governance
+        # records are not auto-upgraded into it.
+        assert conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 1
 
         # Parentage between the governance records is intact.
         assert conn.execute(
@@ -239,6 +292,19 @@ def test_phase_1_records_are_still_readable_through_their_production_readers(tmp
         service = DatabaseService(conn)
         assert service.verify_audit_chain().valid is True
         assert ExecutionService(conn).get_execution(ids["execution_id"]) is not None
+        assert ProjectService(conn).resolve_key_for_agent(
+            project_key="phase-1-project", agent_id="agent-1",
+        ) == ids["project_id"]
+        lifecycle = SessionRunLifecycleService(conn)
+        loaded_session, _summary = lifecycle.get_session_for_agent(
+            ids["session_id"], agent_id="agent-1", project_scope="phase-1-project",
+        )
+        loaded_run, objective, _run_summary = lifecycle.get_run_for_agent(
+            ids["run_id"], agent_id="agent-1", project_scope="phase-1-project",
+        )
+        assert loaded_session.session_id == ids["session_id"]
+        assert loaded_run.run_id == ids["run_id"]
+        assert objective == "phase 1 work"
         # The approval *detail* composer, which is what GET /approvals/<id>
         # serves and the layer most likely to grow a hierarchy join.
         detail = compose_approval_detail(conn, ids["approval_id"])
@@ -276,6 +342,19 @@ def test_phase_1_records_are_still_readable_over_http(tmp_path):
     body = execution.get_json()
     assert body["execution_id"] == ids["execution_id"]
     assert body["action_id"] == ids["action_id"]
+
+    lifecycle_headers = {
+        "X-Voscus-API-Key": "key-1",
+        "X-Voscus-Project-ID": "phase-1-project",
+    }
+    session = client.get(
+        f"/sessions/{ids['session_id']}", headers=lifecycle_headers,
+    )
+    assert session.status_code == 200, session.get_json()
+    assert session.get_json()["session_id"] == ids["session_id"]
+    run = client.get(f"/runs/{ids['run_id']}", headers=lifecycle_headers)
+    assert run.status_code == 200, run.get_json()
+    assert run.get_json()["run_id"] == ids["run_id"]
 
 
 @pytest.mark.parametrize("table", _LINKED_TABLES)

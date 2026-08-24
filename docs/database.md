@@ -445,6 +445,39 @@ bound-record counts. Keep the Project with real history; give the others a
 different key or retire them. There is no safe automatic resolution — any
 generated key changes what existing callers must send.
 
+### Upgrading past migration 033 — historical partial hierarchy links
+
+The released Phase 1 API accepted `session_id` without `run_id`. Migration 033
+deliberately does not guess how to repair those rows: inventing a Run creates
+governance history, while silently discarding the Session link destroys it.
+Before upgrading, inventory both authoritative tables:
+
+```sql
+SELECT 'action' AS kind, action_id AS record_id,
+       project_id, session_id, run_id
+FROM actions
+WHERE (project_id IS NULL) + (session_id IS NULL) + (run_id IS NULL) NOT IN (0, 3)
+UNION ALL
+SELECT 'decision', decision_id, project_id, session_id, run_id
+FROM decisions
+WHERE (project_id IS NULL) + (session_id IS NULL) + (run_id IS NULL) NOT IN (0, 3);
+```
+
+Take a database backup and resolve every returned Action/Decision pair as one
+operator decision:
+
+- if the operation belonged to a real existing Run under that Session, set the
+  same validated `(project_id, session_id, run_id)` triple on both rows;
+- if it was genuinely standalone, clear all three columns on both rows and
+  retain the inventory/export as the migration decision record.
+
+Never synthesize a Run merely to satisfy the constraint. Re-run the inventory,
+then verify the chosen Run belongs to the chosen Session and Project before
+starting the application. Migration 033 fails closed until the inventory is
+empty. Valid Phase 1 Project, Session, Run, Action, Decision, Approval,
+Execution, and audit records are covered from the released migration-030
+boundary by `tests/test_phase1_migration_compatibility.py`.
+
 ### Erratum: migration 006's `schema_version` comment
 
 Migration 006's header comment states that `schema_version` on
