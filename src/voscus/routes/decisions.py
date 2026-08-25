@@ -11,7 +11,7 @@ from flask import Blueprint, current_app, jsonify, request
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from voscus.db import DatabaseService, domain_store
-from voscus.db.errors import HierarchyError
+from voscus.db.errors import HierarchyError, TerminalLifecycleLinkError
 from voscus.db.lifecycle_service import (
     LifecycleNotFoundError,
     LifecycleTransitionError,
@@ -496,6 +496,21 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
                 extra={"request_id": request_id, "reason": exc.code},
             )
         return hierarchy_conflict_error(exc, request_id)
+    # Defence in depth. This route rechecks the lifecycle inside the same
+    # BEGIN IMMEDIATE transaction that links, so no other writer can close the
+    # Session in between and _link_hierarchy's own guard should be unreachable
+    # here. If it ever does fire, it is a client-side lifecycle conflict and
+    # must say so -- falling through to the handler below would answer 503
+    # "persistence unavailable", which is both untrue and an invitation to
+    # retry a request that can never succeed.
+    except TerminalLifecycleLinkError as exc:
+        if ledger_row is not None:
+            _release_ledger_after_transient_failure(
+                svc_for_ledger, ledger_row, request_id
+            )
+        return _make_rid_error(
+            409, exc.code, "The linked lifecycle is not active", request_id,
+        )
     # Fail closed on ANY persistence failure: a 200 must guarantee durability.
     except Exception as exc:  # pylint: disable=broad-except
         _log.error(

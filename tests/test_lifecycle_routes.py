@@ -196,6 +196,22 @@ def test_existing_run_replays_after_parent_session_ends_but_new_run_is_refused()
     body = {"objective": "existing"}
     first = client.post(path, json=body, headers=_headers(operation_key="existing-run"))
     assert first.status_code == 201
+
+    # A Session may not be declared COMPLETE while a child Run is still open --
+    # that history would say the work finished successfully and that part of it
+    # was still executing. This test used to end the Session with the Run left
+    # RUNNING, which is the behaviour the guard now refuses.
+    premature = client.patch(
+        f"/sessions/{session['session_id']}", json={"status": "completed"},
+        headers=_headers(operation_key="premature-end"),
+    )
+    assert premature.status_code == 409, premature.get_json()
+    assert premature.get_json()["error"]["code"] == "session_has_running_runs"
+
+    assert client.patch(
+        f"/runs/{first.get_json()['run_id']}", json={"status": "succeeded"},
+        headers=_headers(operation_key="end-existing-run"),
+    ).status_code == 200
     client.patch(
         f"/sessions/{session['session_id']}", json={"status": "completed"},
         headers=_headers(operation_key="end-session"),
@@ -831,8 +847,14 @@ def test_no_terminal_session_accepts_a_new_run(terminal):
         "/sessions", json={"agent_name": "codex"},
         headers=_headers(operation_key=f"terminal-{terminal}-session"),
     ).get_json()
+    # failed and cancelled require a stated reason; completed and expired do
+    # not. Supplying it keeps this test about the terminal-Run barrier rather
+    # than about the evidence rule, which has its own coverage.
+    body = {"status": terminal}
+    if terminal in ("failed", "cancelled"):
+        body["summary"] = f"reason for {terminal}"
     ended = client.patch(
-        f"/sessions/{session['session_id']}", json={"status": terminal},
+        f"/sessions/{session['session_id']}", json=body,
         headers=_headers(operation_key=f"terminal-{terminal}-end"),
     )
     assert ended.status_code == 200 and ended.get_json()["status"] == terminal

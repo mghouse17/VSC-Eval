@@ -26,6 +26,8 @@ conventions shared across them.
 | `/projects` | GET | named operator | no (read) | List every Project in the deployment |
 | `/projects/{project_id}` | GET | named operator | no (read) | Fetch one Project and its keys |
 | `/projects/{project_id}/sessions` | GET | named operator | no (read) | Sessions in the Project **across all agents** |
+| `/projects/{project_id}` | PATCH | named operator | no (convergent) | Update `name`/`description`/`metadata`; `status` is refused |
+| `/projects/{project_id}/archive` | POST | named operator | no (convergent) | Archive: retention, never deletion. No request body |
 | `/recovery/operations` | GET | named operator + owning agent keys | no (read) | List UNKNOWN/stuck operations in one project scope |
 | `/recovery/operations/{operation_ref}` | GET | named operator + owning agent keys | no (read) | Inspect safe recovery evidence |
 | `/recovery/operations/{operation_ref}/evidence` | GET | named operator + owning agent keys | no (read) | Obtain a fresh server-owned provider evidence descriptor |
@@ -65,6 +67,29 @@ unguarded HTTP fallback.
 ---
 
 ## Session and run lifecycle
+
+**Project update and archive carry no `Idempotency-Key`.** Both are
+state-convergent — a repeated `PATCH` with the same body converges on the same
+row, and archive is guarded by `WHERE status = 'active'` — so there is no
+duplicate-creation risk to protect against, and requiring the header without a
+durable ledger behind it would be theater. A request that changes nothing returns
+200 and emits no audit event. `POST /projects` keeps its required key.
+
+**Session and Run completion replay is identified by the idempotency key, not by
+the resulting status.** Re-asserting a terminal status under a *new* key is a new
+request and returns `409 invalid_lifecycle_transition`; an exact replay on the
+original key returns the stored record and emits no second event. A replay is
+answered before evidence and transition validation, so a record written before a
+later rule still replays.
+
+**`POST /sessions` resolves authorization before its replay lookup**, so an exact
+replay after the agent's grant is revoked returns `404`, matching the other three
+lifecycle methods.
+
+Error codes added with the Project lifecycle: `project_archived` (409, a new
+Session under an archived Project), `session_has_running_runs` (409, completing a
+Session whose child Run is still open), `project_state_conflict` (409, a lost
+archive race).
 
 `POST /sessions`, `PATCH /sessions/{id}`, `POST /sessions/{id}/runs`, and
 `PATCH /runs/{id}` require agent authentication and `Idempotency-Key`. An optional

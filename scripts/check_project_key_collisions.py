@@ -16,9 +16,16 @@ Expect collisions on ``__default__``: every agent that ever ran without the
 ``X-Voscus-Project-ID`` header got its own auto-created Project under that
 sentinel, so any deployment with two or more agents collides there.
 
+``--inventory`` answers a different question on the same database: not "what
+blocks 031" but "what Projects does this deployment actually have, and where did
+each come from". Explicit provisioning arrived with 031/032, so a deployment
+upgraded from Phase 1 carries Projects nobody deliberately created. That mode
+lists every Project -- not only colliding ones -- with its keys, grants,
+provenance and bound-record counts.
+
 Exit codes
 ----------
-0   no collisions; migration 031 may be applied
+0   no collisions; migration 031 may be applied  (always 0 for --inventory)
 1   at least one collision; resolve before migrating
 2   usage or database error
 """
@@ -31,7 +38,7 @@ import sqlite3
 import sys
 from typing import Any
 
-__all__ = ["find_collisions", "main"]
+__all__ = ["find_collisions", "inventory_projects", "main"]
 
 
 _COLLIDING_SCOPES = """
@@ -121,6 +128,140 @@ def find_collisions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     return collisions
 
 
+# Provenance classifications. Deliberately only as strong as the evidence.
+#
+# A key carrying create_idempotency_key was written by ProjectService, which is
+# the only writer that sets it -- that is real evidence of explicit
+# provisioning. A NULL there is NOT evidence of a migration-031 backfill: a raw
+# alias inserted after 031 legally carries NULL too, and the test suite creates
+# exactly those. Reporting such a row as "031-backfilled" would be a guess
+# dressed as a finding, so it is named for what is actually known: nothing.
+_EXPLICIT = "explicitly_provisioned"
+_NO_PROVENANCE = "no_creation_provenance"
+_UNAVAILABLE = "classification_unavailable"
+
+_ALL_PROJECTS = """
+    SELECT project_id, name, description, status, created_by, created_at,
+           metadata_json
+    FROM projects
+    ORDER BY created_at ASC, project_id ASC
+"""
+
+_KEYS_FOR_PROJECT = """
+    SELECT project_key, create_idempotency_key
+    FROM project_keys
+    WHERE project_id = ?
+    ORDER BY project_key ASC
+"""
+
+_AGENTS_FOR_PROJECT = """
+    SELECT DISTINCT agent_id
+    FROM api_project_scopes
+    WHERE project_id = ?
+    ORDER BY agent_id ASC
+"""
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,),
+    ).fetchone() is not None
+
+
+def inventory_projects(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Every Project in the database, with keys, grants and provenance.
+
+    Ordered by ``(created_at, project_id)`` so equal timestamps still sort
+    deterministically -- two runs against an unchanged database produce
+    byte-identical output, which is what makes this usable as a diffable record.
+
+    Before migration 031 there is no ``project_keys`` table at all, so key
+    listing and provenance are reported as ``classification_unavailable`` rather
+    than inferred from the grant table. The grants themselves are still listed:
+    they exist in both schema versions and say which agents could reach the
+    Project.
+    """
+    conn.row_factory = sqlite3.Row
+    has_keys = _table_exists(conn, "project_keys")
+    has_grants = _table_exists(conn, "api_project_scopes")
+    projects: list[dict[str, Any]] = []
+    for row in conn.execute(_ALL_PROJECTS).fetchall():
+        project_id = row["project_id"]
+        if has_keys:
+            keys = [
+                {
+                    "project_key": key["project_key"],
+                    "provenance": (
+                        _EXPLICIT if key["create_idempotency_key"] is not None
+                        else _NO_PROVENANCE
+                    ),
+                }
+                for key in conn.execute(_KEYS_FOR_PROJECT, (project_id,)).fetchall()
+            ]
+        else:
+            keys = []
+        projects.append({
+            "project_id": project_id,
+            "name": row["name"],
+            "status": row["status"],
+            "created_by": row["created_by"],
+            "created_at": row["created_at"],
+            # Presence, not content: an inventory says which Projects predate a
+            # field requirement, and dumping arbitrary metadata into an operator
+            # report would leak whatever a caller put there.
+            "has_description": bool(row["description"]),
+            "has_metadata": (row["metadata_json"] or "{}").strip() not in ("", "{}"),
+            "keys": keys,
+            "keys_classified": has_keys,
+            "granted_agents": (
+                [r["agent_id"] for r in
+                 conn.execute(_AGENTS_FOR_PROJECT, (project_id,)).fetchall()]
+                if has_grants else []
+            ),
+            "bound_records": {
+                table: _count_bound(conn, table, project_id)
+                for table in _COUNTED_TABLES
+            },
+        })
+    return projects
+
+
+def _render_inventory(projects: list[dict[str, Any]]) -> str:
+    if not projects:
+        return "No Projects found in this database.\n"
+    lines = [
+        f"{len(projects)} Project(s).",
+        "",
+        "provenance is per KEY, and only as strong as the evidence:",
+        f"  {_EXPLICIT}  key carries a creation idempotency key",
+        f"  {_NO_PROVENANCE}   key carries none -- a 031 backfill OR a raw alias;",
+        "                          the database cannot tell these apart",
+        f"  {_UNAVAILABLE}  pre-031 schema: no project_keys table",
+        "",
+    ]
+    for project in projects:
+        agents = ", ".join(project["granted_agents"]) or "(none)"
+        lines.append(f"project_id : {project['project_id']}")
+        lines.append(f"  name        : {project['name']}")
+        lines.append(f"  status      : {project['status']}")
+        lines.append(f"  created     : {project['created_at']}  by {project['created_by']}")
+        lines.append(f"  description : {'present' if project['has_description'] else 'absent'}")
+        lines.append(f"  metadata    : {'present' if project['has_metadata'] else 'empty'}")
+        if not project["keys_classified"]:
+            lines.append(f"  keys        : {_UNAVAILABLE}")
+        elif not project["keys"]:
+            lines.append("  keys        : (none -- unreachable by any caller)")
+        else:
+            for key in project["keys"]:
+                lines.append(
+                    f"  key         : {key['project_key']!r}  [{key['provenance']}]"
+                )
+        lines.append(f"  agents      : {agents}")
+        lines.append(f"  records     : {_format_counts(project['bound_records'])}")
+        lines.append("")
+    return "\n".join(lines)
+
+
 def _format_counts(counts: dict[str, int]) -> str:
     parts = [
         f"{table}={value}" if value >= 0 else f"{table}=n/a"
@@ -167,6 +308,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", required=True, help="Path to the Voscus SQLite database")
     parser.add_argument("--json", action="store_true", dest="as_json",
                         help="Emit machine-readable JSON instead of a report")
+    parser.add_argument("--inventory", action="store_true",
+                        help="List every Project with keys, grants and provenance "
+                             "instead of reporting collisions")
     args = parser.parse_args(argv)
 
     try:
@@ -175,12 +319,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"cannot open database {args.db!r}: {exc}", file=sys.stderr)
         return 2
     try:
-        collisions = find_collisions(conn)
+        if args.inventory:
+            projects = inventory_projects(conn)
+        else:
+            collisions = find_collisions(conn)
     except sqlite3.Error as exc:
         print(f"database error: {exc}", file=sys.stderr)
         return 2
     finally:
         conn.close()
+
+    if args.inventory:
+        # Always exit 0: an inventory reports, it does not gate. Only the
+        # collision mode blocks a migration.
+        if args.as_json:
+            print(json.dumps({"projects": projects}, indent=2, sort_keys=True))
+        else:
+            print(_render_inventory(projects), end="")
+        return 0
 
     if args.as_json:
         print(json.dumps({"collisions": collisions}, indent=2, sort_keys=True))

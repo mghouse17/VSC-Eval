@@ -933,8 +933,21 @@ Authorization is re-checked at dispatch: an Approval that expires between
 active ──(archive)──▶ archived
 ```
 
-No transition out of `archived` is modeled in this schema (re-activation, if
-ever needed, is a Phase 1.x product decision, not a data-model one).
+No transition out of `archived`, and this is now enforced twice: the transition
+matrix (`voscus.domain_model.lifecycle_transitions.ALLOWED_PROJECT_TRANSITIONS`)
+refuses the operation, and migration 039's `projects_status_is_forward_only`
+trigger refuses the write. Re-activation would silently re-admit new Sessions to
+a Project whose history was closed.
+
+Archiving is **retention, not deletion**: no Session, Run, Action, Decision,
+approval, execution or audit row is touched, and every historical read keeps
+working. The single effect is that new Session creation under the Project is
+refused; Sessions already open keep their own lifecycle and are **not**
+cancelled. See `docs/phase2-scope.md` §5.6.
+
+`project_id`, `schema_version`, `created_at` and `created_by` are immutable, also
+structurally as of 039 (`projects_identity_is_immutable`). `name`, `description`
+and `metadata` are the mutable descriptive fields.
 
 ### 15.2 Session (no reopen)
 
@@ -949,9 +962,23 @@ active ──(timeout)────▶ expired
 `cancelled`/`expired`); `status` must stay `pending`/`active` while `ended_at`
 is unset. `failure_code`/`failure_summary` are required exactly when status
 is `failed`, forbidden otherwise. There is no transition back to `active` —
-a new Session is created instead (see §9 "Session vs. Run"). `pending` is
-reserved for a future created-but-not-yet-active flow and is not produced by
-any code path today.
+a new Session is created instead (see §9 "Session vs. Run").
+
+`pending` remains a legal compatibility value. Migration 027 did not convert
+migrated records to PENDING, and no managed Phase 2 lifecycle writer emits it.
+Readers must continue to accept it, but it has **no modeled outgoing
+transition** — there is no activation operation for it to be the source of.
+
+It is not, however, unreachable: `domain_store.insert_session` accepts it
+deliberately so fixtures and historical records can carry it (see
+`docs/phase2-scope.md` §7).
+
+Terminal states likewise have no outgoing transition, **including to
+themselves**. Re-asserting a settled outcome under a new idempotency key is a new
+request and is refused; an exact replay on the original key is a different
+question, answered before the transition is considered at all. The complete
+matrix, the replay rule, the terminal-evidence requirements and the child-Run
+rule for `completed` are in `docs/phase2-scope.md` §7.
 
 ### 15.3 Run
 
@@ -962,10 +989,16 @@ running ──▶ succeeded
         └──▶ timed_out
 ```
 
-Runs are **created directly in `running`** with `started_at` set — see
-`docs/phase2-scope.md` §7. `pending` is a reserved `schema_version 1.0`
-compatibility value that no code path produces; there is consequently no
-`pending → running` or `pending → cancelled` transition to describe.
+Runs are created by the managed Phase 2 writer
+`SessionRunLifecycleService.start_run`, which emits `running` with `started_at`
+set — see `docs/phase2-scope.md` §7. `pending` remains a legal compatibility
+value that no managed Phase 2 lifecycle writer emits; there is consequently no
+modeled `pending → running` or `pending → cancelled` transition to describe.
+
+As with Sessions, this is a statement about the managed writers, not about
+reachability: `domain_store.insert_run` accepts `pending`, and
+`test_no_phase2_path_produces_pending_but_the_value_stays_reserved` constructs
+exactly such a Run to prove the value stays readable.
 
 `completed_at` is required iff status ∈ {succeeded, failed, cancelled,
 timed_out} (`TERMINAL_RUN_STATUSES`) and forbidden otherwise.

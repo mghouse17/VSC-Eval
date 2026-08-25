@@ -196,6 +196,16 @@ routes:
   - {method: GET, rule: "/projects/<project_id>/sessions",
      classification: operator_only, roles: [provider_gateway],
      router_exposed: true, router_location: "^~ /projects/"}
+  # Descriptive metadata only; `status` is refused here. Lifecycle state moves
+  # through the archive route below, which is one auditable operation.
+  - {method: PATCH, rule: "/projects/<project_id>", classification: operator_only,
+     roles: [provider_gateway], router_exposed: true,
+     router_location: "^~ /projects/"}
+  # Archiving is retention, not deletion: nothing is removed and no historical
+  # read is revoked -- new Sessions are simply refused under the Project.
+  - {method: POST, rule: "/projects/<project_id>/archive",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /projects/"}
   - {method: GET, rule: /recovery/operations, classification: operator_only,
      roles: [provider_gateway], router_exposed: true,
      router_location: "^~ /recovery/"}

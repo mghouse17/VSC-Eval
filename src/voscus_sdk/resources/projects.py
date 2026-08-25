@@ -22,6 +22,22 @@ from voscus_sdk.resources.base import Resource
 __all__ = ["ProjectsResource"]
 
 
+class _Unset:
+    """Distinguishes an omitted argument from an explicit ``None``.
+
+    ``PATCH /projects/{id}`` accepts ``"description": null`` to clear the field,
+    so ``None`` is a meaningful *value* there, not an absence. A plain
+    ``description: str | None = None`` default cannot express both, which is why
+    a sentinel is needed rather than the usual ``is not None`` check.
+    """
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return "<unset>"
+
+
+_UNSET = _Unset()
+
+
 def _query(params: Mapping[str, Any]) -> str:
     pairs = [f"{k}={v}" for k, v in params.items() if v is not None]
     return ("?" + "&".join(pairs)) if pairs else ""
@@ -60,6 +76,70 @@ class ProjectsResource(Resource):
         response = self._transport.request(
             "POST", "/projects", json=payload,
             idempotency_key=idempotency_key or generate_idempotency_key(),
+        )
+        return self._parse_model(Project, response)
+
+    def update(
+        self, project_id: str, *, name: str | None = None,
+        description: str | None | _Unset = _UNSET,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Project:
+        """Update descriptive Project metadata -- ``PATCH /projects/{project_id}``.
+
+        Only arguments you pass are sent, so omitting one leaves it untouched.
+        ``description`` additionally distinguishes three states, because the
+        server accepts JSON ``null`` there to clear the field::
+
+            update(pid, name="x")              # description absent -- unchanged
+            update(pid, description=None)      # "description": null -- cleared
+            update(pid, description="text")    # "description": "text"
+
+        ``name`` and ``metadata`` take no such sentinel, and the asymmetry is
+        deliberate rather than an oversight: neither is nullable server-side (a
+        name must be a non-empty string and metadata must be an object), so for
+        them ``None`` genuinely does mean "omitted" and a third state would
+        describe something the API cannot express.
+
+        Carries no idempotency key: the operation converges on the same row when
+        retried, and a body that changes nothing is a no-op server-side.
+
+        ``project_id``, ``created_at``, ``created_by`` and ``status`` are not
+        accepted -- identity is immutable and lifecycle state moves through
+        :meth:`archive`.
+        """
+        payload: dict[str, Any] = {}
+        if name is not None:
+            if not isinstance(name, str) or not name.strip():
+                raise VoscusValidationError("name must be a non-empty string")
+            payload["name"] = name
+        if not isinstance(description, _Unset):
+            if description is not None and not isinstance(description, str):
+                raise VoscusValidationError("description must be a string or null")
+            payload["description"] = description
+        if metadata is not None:
+            payload["metadata"] = dict(metadata)
+        if not payload:
+            raise VoscusValidationError(
+                "update requires at least one of name, description or metadata"
+            )
+        response = self._transport.request(
+            "PATCH", f"/projects/{project_id}", json=payload,
+        )
+        return self._parse_model(Project, response)
+
+    def archive(self, project_id: str) -> Project:
+        """Archive a Project -- ``POST /projects/{project_id}/archive``.
+
+        Retention, not deletion: no Session, Run, Action, Decision, approval or
+        execution is removed, and every historical read keeps working. The one
+        effect is that new Sessions are refused under this Project; Sessions
+        already open keep their own lifecycle and are not cancelled.
+
+        Idempotent -- archiving an archived Project returns it unchanged -- so
+        no idempotency key is required.
+        """
+        response = self._transport.request(
+            "POST", f"/projects/{project_id}/archive",
         )
         return self._parse_model(Project, response)
 

@@ -224,6 +224,11 @@ AUDIT_LINKAGE: Final[dict[str, LinkageRule]] = {
     "project_created": _rule(),
     "project_grant_added": _rule(),
 
+    # --- project lifecycle mutations ---------------------------------------
+    # Same reasoning as project_created: a Project mutation is not an Action.
+    "project_updated": _rule(),
+    "project_archived": _rule(),
+
     # --- refused hierarchy linkage -----------------------------------------
     # Permitted, not required: the Action may not exist yet when an incomplete
     # hierarchy is refused, and a reparent attempt names the row it protected.

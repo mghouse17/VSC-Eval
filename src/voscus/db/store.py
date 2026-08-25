@@ -134,6 +134,12 @@ _VALID_EVENT_TYPE: frozenset[str] = frozenset({
     # metadata_json rather than a linkage column.
     "project_created",
     "project_grant_added",
+    # Project lifecycle mutations (migration 039). Same shape again: not
+    # Actions, so project_id, the changed field NAMES and the old/new status
+    # live in metadata_json. Field VALUES deliberately do not -- audit is
+    # canonical ordering evidence, not a second Project-state store.
+    "project_updated",
+    "project_archived",
     # Refused hierarchy linkage (migration 034). One event; the machine-readable
     # reason rides in metadata_json. action_id/decision_id are permitted but not
     # required — an incomplete-hierarchy rejection can precede any Action.

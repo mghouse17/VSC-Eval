@@ -39,6 +39,7 @@ __all__ = [
     "HierarchyIncompleteError",
     "HierarchyMismatchError",
     "HierarchyReparentError",
+    "TerminalLifecycleLinkError",
     "RelationshipError",
     "RelationshipConflictError",
     "RelationshipMultiplicityError",
@@ -243,6 +244,32 @@ class HierarchyReparentError(HierarchyError):
     linkage is an idempotent no-op and does not raise."""
 
     code = "hierarchy_reparenting_conflict"
+
+
+class TerminalLifecycleLinkError(Exception):
+    """A new Action or Decision would be linked into a Session that is no longer
+    ACTIVE, or a Run that is no longer RUNNING.
+
+    Deliberately **not** a :class:`HierarchyError`. That family means "these ids
+    do not form one valid tree"; this means "the tree is valid but closed". The
+    two need different fixes from the caller, which is why
+    ``routes.support.hierarchy_conflict_error`` documents lifecycle *state*
+    errors as out of its scope.
+
+    Raised by ``domain_store._link_hierarchy`` -- inside the caller's
+    transaction -- rather than only by the pre-dispatch
+    ``resolve_hierarchy(require_active=True)`` check. The route-level check
+    gives a fast client error; this one closes the window between that check and
+    the linking commit, which the guarded and gateway paths leave open because
+    they link in a LATER transaction than the one they validated in.
+
+    Carries ``code`` purely so every raise site names the surface it reached;
+    routes map it to the same ``409 invalid_lifecycle_transition`` the
+    pre-dispatch check already produces, so a caller sees one contract whether
+    or not it lost the race.
+    """
+
+    code = "invalid_lifecycle_transition"
 
 
 # ---------------------------------------------------------------------------

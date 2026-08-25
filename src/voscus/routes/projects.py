@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import sqlite3
 from typing import Any
+from uuid import uuid4
 
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, g, jsonify, request
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from voscus.db.project_service import (
     ProjectConflictError,
@@ -46,7 +48,43 @@ from voscus.routes.support import (
 projects_blueprint = Blueprint("projects", __name__)
 
 _CREATE_FIELDS = {"project_key", "name", "description", "metadata", "grant_agent_ids"}
+
+# Descriptive metadata only. `status` is deliberately absent: lifecycle state
+# moves through POST /projects/{id}/archive, which is one auditable operation
+# with its own transition rule, not a field an arbitrary PATCH can set.
+# Identity (project_id, created_at, created_by) is absent because it is
+# immutable, and migration 039 enforces that even against direct SQL.
+_UPDATE_FIELDS = {"name", "description", "metadata"}
 _MAX_LIMIT = 200
+
+
+@projects_blueprint.errorhandler(RequestEntityTooLarge)
+def handle_request_entity_too_large(_: RequestEntityTooLarge):
+    """Structured 413 for a body over ``MAX_CONTENT_LENGTH``.
+
+    Without this, ``app.py``'s catch-all returns ``HTTPException`` instances
+    unchanged -- deliberately, so standard status semantics survive -- and an
+    oversized body would come back as Werkzeug's default HTML rather than the
+    documented JSON error envelope. Every other route module carrying a body
+    already registers this (``decisions``, ``evaluate``, ``executions``);
+    ``projects`` was the gap, and the archive route's body contract now depends
+    on it.
+
+    The request id is recovered rather than minted. ``_context()`` resolves the
+    id but does not stash it in ``g``, so the ``g``-only pattern used by the
+    webhook blueprint would discard a perfectly good caller-supplied
+    ``X-Request-ID`` on every oversized request. Re-reading the header is safe
+    precisely because headers are readable regardless of the body-size limit --
+    the same fallback ladder ``evaluate.py`` uses.
+    """
+    request_id = getattr(g, "voscus_request_id", None)
+    if request_id is None:
+        resolved_id, _present, header_error = resolve_header_request_id()
+        request_id = resolved_id if header_error is None else str(uuid4())
+    g.voscus_request_id = request_id
+    return request_id_error(
+        413, "payload_too_large", "Request payload is too large", request_id,
+    )
 
 
 class _BadRequest(ValueError):
@@ -173,12 +211,14 @@ def _project_body(project, keys: list[str], request_id: str) -> dict[str, Any]:
     }
 
 
-def _error(exc: Exception, request_id: str):
+def _error(exc: Exception, request_id: str, *, conflict_code: str = "idempotency_conflict"):
     if isinstance(exc, ProjectConflictError):
-        return request_id_error(
-            409, "idempotency_conflict",
-            "The idempotency key was reused for a different request", request_id,
+        message = (
+            "The idempotency key was reused for a different request"
+            if conflict_code == "idempotency_conflict"
+            else "The project changed concurrently"
         )
+        return request_id_error(409, conflict_code, message, request_id)
     if isinstance(exc, ProjectNotFoundError):
         return request_id_error(404, "project_not_found", "Project not found", request_id)
     if isinstance(exc, _BadRequest):
@@ -236,6 +276,135 @@ def create_project():
     response.status_code = 201 if created else 200
     response.headers["Location"] = f"/projects/{project.project_id}"
     return response
+
+
+def _update_body(request_id: str):
+    """Load and gate the PATCH body. Returns (fields, error)."""
+    loaded = load_json_object_request(required_fields=())
+    if loaded.error is not None:
+        return None, inject_request_id(loaded.error, request_id)
+    data = loaded.data
+    assert data is not None
+    if "status" in data:
+        # Named explicitly rather than lumped in with unknown fields: `status` IS
+        # a Project field, it simply is not reachable from here, and saying so
+        # points the caller at the route that does move it.
+        return None, request_id_error(
+            400, "invalid_request",
+            "status is not mutable through this route; "
+            "use POST /projects/{project_id}/archive", request_id,
+        )
+    unknown = sorted(set(data) - _UPDATE_FIELDS)
+    if unknown:
+        return None, request_id_error(
+            400, "invalid_request", f"Unknown field(s): {', '.join(unknown)}", request_id,
+        )
+    fields: dict[str, Any] = {}
+    if "name" in data:
+        fields["name"] = _required_string(data, "name")
+    if "description" in data:
+        fields["description"] = _optional_string(data, "description")
+    if "metadata" in data:
+        metadata = data["metadata"]
+        if not isinstance(metadata, dict):
+            return None, request_id_error(
+                400, "invalid_request", "metadata must be an object", request_id,
+            )
+        if not assess_payload_safety(metadata).safe:
+            return None, request_id_error(
+                400, "payload_rejected_unsafe",
+                "Payload contains credential-like material", request_id,
+            )
+        fields["metadata"] = metadata
+    return fields, None
+
+
+@projects_blueprint.patch("/projects/<project_id>")
+def update_project(project_id: str):
+    """Update descriptive Project metadata.
+
+    No ``Idempotency-Key``: the operation is state-convergent, so a retry with
+    the same body converges on the same row and there is no duplicate to guard
+    against. A body that changes nothing returns 200 having written nothing --
+    not even an audit event, which would otherwise record a mutation that never
+    happened.
+    """
+    request_id, operator_id, context_error = _context()
+    if context_error is not None:
+        return context_error
+    assert request_id is not None and operator_id is not None
+    connection, conn_error = _connection(request_id)
+    if conn_error is not None:
+        return conn_error
+    try:
+        fields, body_error = _update_body(request_id)
+        if body_error is not None:
+            return body_error
+        assert fields is not None
+        project, _changed = ProjectService(connection).update_project(
+            project_id=project_id, fields=fields, actor_id=operator_id,
+        )
+        keys = ProjectOperatorReads(connection).project_keys(project_id=project_id)
+    except (ProjectConflictError, ProjectNotFoundError, DomainModelError,
+            _BadRequest, ValueError, sqlite3.Error) as exc:
+        return _error(exc, request_id)
+    return jsonify(_project_body(project, keys, request_id)), 200
+
+
+@projects_blueprint.post("/projects/<project_id>/archive")
+def archive_project(project_id: str):
+    """Archive a Project: retention, never deletion.
+
+    Nothing is removed and no historical read is revoked. The single effect is
+    that new Sessions are refused under this Project; Sessions already open keep
+    their own lifecycle. Idempotent -- archiving an archived Project returns 200
+    and emits no second event -- so it needs no ``Idempotency-Key`` either.
+
+    Takes no request body, and enforces it rather than merely saying so.
+    Archiving carries no parameters, so a body can only mean the caller expected
+    it to change something -- silently discarding it is how
+    ``{"status": "active"}`` earns a 200 and a false belief. Three outcomes, in
+    precedence order:
+
+    ==================================  ==========================
+    body over ``MAX_CONTENT_LENGTH``    413 ``payload_too_large``
+    any other non-empty body            400 ``invalid_request``
+    genuinely bodyless                  200 (archive, or replay)
+    ==================================  ==========================
+
+    Size wins structurally, not by statement order: ``get_data()`` raises
+    ``RequestEntityTooLarge`` before it can return bytes, so the 400 branch is
+    unreachable for an oversized body. Nothing is parsed as JSON, so ``{}`` is
+    refused like any other body -- it is not "empty enough", and treating it so
+    would re-open exactly the hole this closes.
+
+    Authorization runs first. A caller who cannot archive learns that, not
+    whether their body was well-formed.
+    """
+    request_id, operator_id, context_error = _context()
+    if context_error is not None:
+        return context_error
+    assert request_id is not None and operator_id is not None
+    if request.get_data():
+        return request_id_error(
+            400, "invalid_request",
+            "This endpoint takes no request body", request_id,
+        )
+    connection, conn_error = _connection(request_id)
+    if conn_error is not None:
+        return conn_error
+    try:
+        project, _changed = ProjectService(connection).archive_project(
+            project_id=project_id, actor_id=operator_id,
+        )
+        keys = ProjectOperatorReads(connection).project_keys(project_id=project_id)
+    except (ProjectConflictError, ProjectNotFoundError, DomainModelError,
+            ValueError, sqlite3.Error) as exc:
+        # A lost archive race is a concurrent-modification conflict, not a
+        # reused idempotency key -- the shared mapper's default would say the
+        # wrong thing about a request that carries no key at all.
+        return _error(exc, request_id, conflict_code="project_state_conflict")
+    return jsonify(_project_body(project, keys, request_id)), 200
 
 
 @projects_blueprint.get("/projects")

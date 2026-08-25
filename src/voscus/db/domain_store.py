@@ -27,13 +27,14 @@ from voscus.db.errors import (
     HierarchyIncompleteError,
     HierarchyMismatchError,
     HierarchyReparentError,
+    TerminalLifecycleLinkError,
 )
 from voscus.db.store import DatabaseError, append_audit_event
 from voscus.db.txn import unit_of_work
 from voscus.domain_model.action import Action, ActorRef, TargetRef
 from voscus.domain_model.approval import Approval
 from voscus.domain_model.decision import Decision, risk_level_for_score
-from voscus.domain_model.enums import ActorType, DecisionOutcome
+from voscus.domain_model.enums import ActorType, DecisionOutcome, RunStatus, SessionStatus
 from voscus.domain_model.execution import Execution
 from voscus.domain_model.project import Project
 from voscus.domain_model.run import Run
@@ -316,17 +317,35 @@ def _link_hierarchy(  # pylint: disable=too-many-arguments
     if not _validate_link_shape(project_id, session_id, run_id):
         return False  # (NULL, NULL, NULL): standalone, nothing to write.
 
+    # The lifecycle predicates live IN the statement, beside the write-once
+    # predicate, for the same reason: a check made by an earlier statement in
+    # the transaction is only as good as the ordering of that transaction, and
+    # this primitive is called from three services with three different
+    # transaction shapes. Inlining them stays correct even for a caller holding
+    # only a deferred transaction.
     cur = conn.execute(
         f"""UPDATE {table} SET project_id = ?, session_id = ?, run_id = ?
             WHERE {id_column} = ?
               AND project_id IS NULL AND session_id IS NULL
-              AND run_id IS NULL""",  # nosec B608 - fixed internal names
-        (project_id, session_id, run_id, row_id),
+              AND run_id IS NULL
+              AND EXISTS (
+                  SELECT 1 FROM sessions AS s
+                  JOIN runs AS r ON r.session_id = s.session_id
+                  WHERE s.session_id = ? AND s.project_id = ? AND s.status = ?
+                    AND r.run_id = ? AND r.project_id = ? AND r.status = ?
+              )""",  # nosec B608 - fixed internal names
+        (
+            project_id, session_id, run_id, row_id,
+            session_id, project_id, SessionStatus.ACTIVE.value,
+            run_id, project_id, RunStatus.RUNNING.value,
+        ),
     )
     if cur.rowcount == 1:
         return True
 
-    # Lost the guard. Three distinct causes; the caller deserves to know which.
+    # Lost the guard. Disambiguated in a fixed order, because an UPDATE whose
+    # WHERE fails never reaches the migration 033 triggers -- nothing else in
+    # the schema classifies these for us.
     existing = conn.execute(
         f"SELECT project_id, session_id, run_id FROM {table} "  # nosec B608 - fixed names
         f"WHERE {id_column} = ?",
@@ -336,11 +355,74 @@ def _link_hierarchy(  # pylint: disable=too-many-arguments
         raise DatabaseError(f"No {id_column[:-3]} found with {id_column} {row_id!r}")
     current = (existing["project_id"], existing["session_id"], existing["run_id"])
     if current == (project_id, session_id, run_id):
-        return False  # Identical replay: a no-op, not a conflict.
-    raise HierarchyReparentError(
-        f"{table[:-1]} {row_id!r} is already linked to "
-        f"project={current[0]!r} session={current[1]!r} run={current[2]!r} "
-        "and hierarchy linkage is write-once"
+        # Identical replay: a no-op, not a conflict -- and deliberately decided
+        # BEFORE any lifecycle check. Re-requesting the linkage a row already
+        # has must keep succeeding after its Session ends, or retrying a
+        # committed operation would start failing as history closed behind it.
+        return False
+    if current != (None, None, None):
+        raise HierarchyReparentError(
+            f"{table[:-1]} {row_id!r} is already linked to "
+            f"project={current[0]!r} session={current[1]!r} run={current[2]!r} "
+            "and hierarchy linkage is write-once"
+        )
+    # Still unlinked, so it was the EXISTS that failed.
+    _raise_link_precondition(
+        conn, project_id=project_id, session_id=session_id, run_id=run_id,
+    )
+    raise AssertionError("unreachable")  # pragma: no cover - _raise always raises
+
+
+def _raise_link_precondition(
+    conn: sqlite3.Connection, *, project_id: str, session_id: str, run_id: str,
+) -> None:
+    """Name why the linkage precondition failed. Always raises.
+
+    Membership is reported BEFORE state so a mismatched id is never mislabelled
+    "terminal" -- the two need different fixes from the caller.
+
+    Naming a mismatch discloses nothing: every production caller resolves the
+    pair through ``SessionRunLifecycleService.resolve_hierarchy`` first, so the
+    caller is already authorized for both ids by the time linkage runs (the same
+    argument that method's own docstring makes).
+    """
+    session = conn.execute(
+        "SELECT project_id, status FROM sessions WHERE session_id = ?", (session_id,),
+    ).fetchone()
+    run = conn.execute(
+        "SELECT project_id, session_id, status FROM runs WHERE run_id = ?", (run_id,),
+    ).fetchone()
+    if session is None:
+        raise DatabaseError(f"No session found with session_id {session_id!r}")
+    if run is None:
+        raise DatabaseError(f"No run found with run_id {run_id!r}")
+    if (
+        session["project_id"] != project_id
+        or run["project_id"] != project_id
+        or run["session_id"] != session_id
+    ):
+        raise HierarchyMismatchError(
+            f"hierarchy does not form one tree: session {session_id!r} is in "
+            f"project {session['project_id']!r} and run {run_id!r} is in project "
+            f"{run['project_id']!r} session {run['session_id']!r}, but linkage "
+            f"claimed project {project_id!r} session {session_id!r}"
+        )
+    if session["status"] != SessionStatus.ACTIVE.value:
+        raise TerminalLifecycleLinkError(
+            f"session {session_id!r} is {session['status']!r}, not active; "
+            "a closed session accepts no new actions"
+        )
+    if run["status"] != RunStatus.RUNNING.value:
+        raise TerminalLifecycleLinkError(
+            f"run {run_id!r} is {run['status']!r}, not running; "
+            "a closed run accepts no new actions"
+        )
+    # Every predicate holds, yet no row was updated. Fail closed rather than
+    # report a silent no-op: something changed the row between the UPDATE and
+    # this re-read, and returning False would claim a linkage that never landed.
+    raise DatabaseError(
+        f"hierarchy linkage for {run_id!r} matched no row despite every "
+        "precondition holding; the target changed concurrently"
     )
 
 

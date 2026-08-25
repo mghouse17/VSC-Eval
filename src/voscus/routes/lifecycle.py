@@ -11,10 +11,12 @@ from voscus.db.lifecycle_service import (
     LifecycleConflictError,
     LifecycleNotFoundError,
     LifecycleTransitionError,
+    ProjectArchivedError,
+    SessionHasRunningRunsError,
     SessionRunLifecycleService,
 )
 from voscus.db.operation_ledger import ReservedScopeError, normalize_project_scope
-from voscus.domain_model.common import DomainModelError
+from voscus.domain_model.common import DomainModelError, LifecycleError
 from voscus.domain_model.enums import RunStatus, SessionStatus
 from voscus.payload_safety import assess_payload_safety
 from voscus.routes.support import (
@@ -131,7 +133,7 @@ def _run_body(run, objective: str, summary: str | None, request_id: str) -> dict
     }
 
 
-def _error(exc: Exception, request_id: str):
+def _error(exc: Exception, request_id: str):  # pylint: disable=too-many-return-statements
     if isinstance(exc, LifecycleNotFoundError):
         return request_id_error(404, "lifecycle_not_found", "Resource not found", request_id)
     if isinstance(exc, LifecycleConflictError):
@@ -139,12 +141,24 @@ def _error(exc: Exception, request_id: str):
             409, "idempotency_conflict", "Idempotency key conflicts with prior intent",
             request_id,
         )
+    # Both subclass LifecycleTransitionError, so they must be matched FIRST or
+    # the generic branch below would answer for them and erase the distinction
+    # between "this Project is closed", "finish your runs" and "that transition
+    # is illegal" -- three different fixes for the caller.
+    if isinstance(exc, (ProjectArchivedError, SessionHasRunningRunsError)):
+        return request_id_error(409, exc.code, str(exc), request_id)
     if isinstance(exc, LifecycleTransitionError):
         return request_id_error(
             409, "invalid_lifecycle_transition", "Lifecycle transition is not allowed",
             request_id,
         )
     if isinstance(exc, _BadRequest):
+        return request_id_error(400, "invalid_request", str(exc), request_id)
+    # A missing terminal-outcome reason is a malformed request, not a lifecycle
+    # conflict, so it keeps the 400 the generic DomainModelError branch would
+    # give it -- but with the specific message, because "supply a summary" is
+    # actionable and names no resource the caller cannot already see.
+    if isinstance(exc, LifecycleError):
         return request_id_error(400, "invalid_request", str(exc), request_id)
     if isinstance(exc, (DomainModelError, ValueError)):
         return request_id_error(

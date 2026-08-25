@@ -337,6 +337,104 @@ Consequences for operators:
 - `__default__` is an ordinary key: legal, but it must be provisioned like any
   other. An absent project header no longer conjures a Project.
 
+### 5.6 Project lifecycle — `active` → `archived`
+
+A Project has exactly two states and one edge:
+
+```
+active ──(archive)──▶ archived
+```
+
+There is **no edge out of `archived`**, at either layer:
+`ALLOWED_PROJECT_TRANSITIONS` refuses the operation and migration 039's
+`projects_status_is_forward_only` trigger refuses the write. Un-archiving would
+silently re-admit new Sessions to a Project whose history was closed.
+
+**Archiving is retention, not deletion.** Nothing is removed and no historical
+read is revoked — not a Session, Run, Action, Decision, approval, execution, or
+audit row. The single effect is:
+
+```
+archived Project  ──▶  new Session creation refused (409 project_archived)
+                  ──▶  existing Sessions keep their own lifecycle, uncancelled
+                  ──▶  all history stays readable through its authorized path
+```
+
+Archiving deliberately does **not** cascade. Cancelling a Project's live Sessions
+would be orchestration, not a lifecycle mutation, and it would rewrite history
+that is still being written. A Run under an archived Project can still be
+started and completed, because its Session is still active.
+
+#### Creation fields
+
+Ratified contract, replacing the ambiguity in the entry checklist:
+
+> Require Project `name` and server-derived `owner`; accept optional
+> `description` and `metadata`; formally defer repository/workspace identity for
+> Phase 2.
+
+| Field | Required | Source | Mutability |
+|---|---|---|---|
+| `project_key` | yes, non-empty, clears the reserved-prefix gate | request body | immutable binding; a Project may gain more keys |
+| `name` | yes, non-empty | request body | mutable |
+| `owner` | yes, **server-derived** from the authenticated operator; never read from the body | → `Project.created_by` | **immutable** |
+| `description` | no — absent or null is legal | request body | mutable |
+| `metadata` | no — defaults to `{}` | request body | mutable |
+| repository / workspace identity | **not modeled** | — | — |
+
+`owner` is server-derived so an operator cannot forge attribution. It is not
+optional — it is always present, just never caller-supplied.
+
+`description` and `metadata` are optional because no reader requires either, and
+requiring `metadata` would force callers to send `{}`, which is evidence of
+nothing. Note this is *not* justified by historical compatibility: new-write
+validation and historical read tolerance are separate layers, and tightening the
+writer would not have made old Projects unreadable.
+
+**Repository identity is deliberately not modeled** — "where applicable" is
+resolved as "not applicable in Phase 2". The reason is not migration cost;
+SQLite `ALTER TABLE ADD COLUMN` is additive. It is that **no current reader needs
+it**: nothing in `src/` resolves a Project from a repository, and a Project may
+span several connectors (`domain-model.md`). `project_key` must not be pressed
+into the role — it is a caller-facing lookup key with no identity semantics.
+Repository-specific values belong in `metadata` until a reader exists. Revisit
+when the first path must resolve a Project *from* a repository.
+
+#### Mutation surface
+
+| Operation | Route | Idempotency-Key | Notes |
+|---|---|---|---|
+| create | `POST /projects` | **required** | durable ledger in `project_keys` |
+| update | `PATCH /projects/{id}` | not required | allowlist `{name, description, metadata}`; `status` refused |
+| archive | `POST /projects/{id}/archive` | not required | no request body |
+
+Update and archive carry no idempotency key because both are **state-convergent**:
+a repeated `PATCH` with the same body converges on the same row, and archive is
+guarded by `WHERE status = 'active'`. There is no duplicate-creation risk, and
+requiring the header without a durable ledger behind it would be theater.
+
+**A mutation that changes nothing emits no event.** An identical `PATCH` returns
+200 having written neither the row nor the audit log; archiving an archived
+Project does the same. A second event would put a mutation in the canonical
+ordering that never happened — precisely the kind of hole §10.9 cannot tolerate.
+
+Archived Projects still accept descriptive updates: archiving is retention, not
+a freeze, and correcting a name on closed history is legitimate.
+
+#### The audit guarantee, scoped honestly
+
+Every Project lifecycle mutation **through `ProjectService`** commits with its
+audit event in one transaction, proven by fault injection.
+
+That scope is a real limitation, not a hedge. A SQLite trigger cannot append a
+hash-chained audit row, so the schema can enforce identity and direction but
+**cannot compel evidence**. Migration 039's triggers protect `project_id`,
+`schema_version`, `created_at`, `created_by` and the status direction; they do
+not force an event. What keeps the guarantee true is that `ProjectService` is the
+only writer, which a census test pins.
+
+---
+
 ## 6. Sources of truth
 
 | Fact | Authoritative store | Notes |
@@ -399,6 +497,132 @@ persistence primitive.
 They are deliberately **not removed** here. Narrowing a `CHECK` constraint
 means another table rebuild under a frozen schema version, which is a
 migration decision, not a documentation one.
+
+---
+
+### The Session transition matrix
+
+Stated as a table rather than as prose, and enforced by
+`voscus.domain_model.lifecycle_transitions.ALLOWED_SESSION_TRANSITIONS`:
+
+| from \ to | pending | active | completed | failed | cancelled | expired |
+|---|---|---|---|---|---|---|
+| **pending** | — | — | — | — | — | — |
+| **active** | — | — | **yes** | **yes** | **yes** | **yes** |
+| **completed** | — | — | — | — | — | — |
+| **failed** | — | — | — | — | — | — |
+| **cancelled** | — | — | — | — | — | — |
+| **expired** | — | — | — | — | — | — |
+
+Every cell is enumerated by
+`test_every_ordered_status_pair_is_classified`, all thirty-six of them, each
+attempted under a fresh operation key. Refusals are `409
+invalid_lifecycle_transition`.
+
+**`PENDING` has no outgoing edge.** PENDING remains a legal compatibility value.
+Migration 027 did not convert migrated records to PENDING, and no managed Phase 2
+lifecycle writer emits it. Readers must continue to accept it, but it has no
+modeled outgoing transition.
+
+The value is **not** unreachable, and the contract does not claim it is:
+`domain_store.insert_session` accepts it deliberately so fixtures and historical
+records can carry it (§7), which is what
+`test_a_pending_session_stays_readable_through_the_agent_surface` exercises.
+Adding `pending → active` is still declined, because it would mean inventing an
+activation surface for a state no managed writer produces and reopening the
+deliberate no-reopen rule (`domain-model.md` §15.2).
+
+**Terminal states have no outgoing edge, including to themselves.** A Session is
+never reopened; a new Session is created instead.
+
+### Replay is identified by the key, never by the resulting status
+
+A repeated request is not a transition, and the two are answered in that order:
+
+> An **exact replay** exists only when the stored `completion_idempotency_key`
+> equals the supplied operation key **and** the stored `completion_fingerprint`
+> equals the computed fingerprint. An exact replay returns the stored record
+> **before** evidence and transition validation. A request carrying a **new**
+> operation key against a terminal record is a new request and returns **409**,
+> even when it asks for the status the record already holds.
+
+So `completed → completed` is forbidden as a transition and legal as a replay,
+and which one a caller gets depends entirely on the idempotency key presented.
+
+The ordering is load-bearing in one specific way: **replay precedes evidence
+validation** so that a Session completed before the evidence rule existed — a
+historical `failed` row with no summary — still replays on its original key. A
+committed record is history, and history is not re-validated against rules it
+predates.
+
+This applies symmetrically to `PATCH /runs/{id}`. One rule for one concept: the
+alternative was Sessions answering 409 and Runs answering 200 to the same
+question.
+
+> **Announced change.** Both surfaces previously returned 200 when the stored
+> status already equalled the requested one, whatever key was presented.
+
+### Terminal outcome evidence
+
+| Terminal status | Reason / failure code | Final result summary | Storage | API field |
+|---|---|---|---|---|
+| `completed` | none (forbidden) | optional | `sessions.summary` | `summary` |
+| `failed` | `failure_code = "reported_failed"`, server-set | **required, non-empty** | `sessions.failure_summary` **and** `sessions.summary` | `summary` |
+| `cancelled` | the reason **is** the summary | **required, non-empty** | `sessions.summary` | `summary` |
+| `expired` | none (reaper-supplied) | optional | `sessions.summary` | `summary` |
+
+A missing required summary is `400 invalid_request`, **not** 409: a malformed
+request is not a lifecycle conflict, and collapsing the two would tell a caller
+their Session is closed when it is open. Emptiness is checked after `.strip()`,
+so a single space does not satisfy it — but the caller's exact bytes are what
+gets stored and fingerprinted, because normalizing before hashing would let two
+different requests replay as one.
+
+**Known limitation, accepted deliberately.** `failure_code` names the *source* of
+the failure report ("the agent reported this Session failed"), not its cause, so
+**Phase 2 has no machine-readable causal reason for a failed Session**; the
+narrative `summary` carries both reason and result. A caller-supplied code would
+need a bounded vocabulary Phase 2 has not ratified, and free text is a second
+summary field with no queryable vocabulary. A later chunk adding a bounded enum
+must also join it to the replay fingerprint.
+
+### Child Runs and Session completion
+
+```
+ACTIVE ──▶ COMPLETED   refused while any child Run is pending or running
+ACTIVE ──▶ FAILED / CANCELLED / EXPIRED   permitted regardless
+```
+
+Only `COMPLETED` is gated (`409 session_has_running_runs`). Declaring a Session
+successfully complete while a child is still executing makes the recorded history
+self-contradictory; failing, cancelling or expiring it claims no such thing.
+
+Gating every terminal edge was rejected: it would leave the future session reaper
+unable to expire an abandoned Session whose Runs were abandoned with it, and the
+only way out would be cascade cancellation — orchestration this layer does not do.
+
+The guard is on **all** non-terminal Run states, `pending` and `running`, derived
+as the complement of `TERMINAL_RUN_STATUSES`. `complete_run` does not check
+Session status, so a Run under a terminal Session stays closable and the history
+remains completable.
+
+This is lifecycle consistency, **not scheduling**: sibling Runs still start
+freely while another is running (§4).
+
+### A closed Session or Run accepts no new Actions
+
+Enforced in `domain_store._link_hierarchy` — the single primitive every linkage
+writer passes through — as a predicate inside its guarded UPDATE, requiring the
+Session `active`, the Run `running`, and both to belong to the claimed tree.
+
+It lives there rather than only at the routes because the route check and the
+linking write are in one transaction for `/decisions` but **not** for the guarded
+and gateway paths, which validate in the route and link later inside the
+runtime's or the gateway service's own transaction. Between the two, a lifecycle
+can close.
+
+Identical linkage replay stays legal regardless of lifecycle state: re-requesting
+the linkage a row already has is a no-op, decided before any lifecycle check.
 
 ---
 
@@ -477,6 +701,29 @@ this document is pinned by a named test.
 | Persist + audit + link share one commit | §5.4 | `test_a_failure_during_linkage_rolls_back_the_action_entirely` |
 | Migration 033 fails closed on shape, existence and membership | §5.4 | `tests/test_migration_033_hierarchy_invariants.py` |
 | Gateway-provisioned Projects resolve on the workspace executor | §10.6 | `test_gateway_provisioned_project_is_usable_by_the_workspace_executor` |
+| Project `active` → `archived`, and no edge back | §5.6 | `test_archive_transitions_once_and_replays_without_a_second_event`, `test_archived_cannot_return_to_active_at_either_layer` |
+| Archiving deletes nothing and keeps history readable | §5.6 | `test_archiving_deletes_nothing_and_keeps_every_history_readable` |
+| An archived Project refuses new Sessions, keeps existing ones | §5.6 | `test_an_archived_project_refuses_new_sessions_but_keeps_the_old_ones`, `test_the_archived_refusal_is_a_409_not_a_404` |
+| Every new Project commits ACTIVE; `status` is unsettable | §5.6 | `test_every_new_project_is_committed_active_and_status_is_unsettable` |
+| Project identity is immutable via API and direct SQL | §5.6 | `test_direct_sql_cannot_rewrite_project_identity`, `test_project_identity_becomes_structurally_immutable` |
+| A no-op Project mutation emits no event | §5.6 | `test_a_no_op_update_writes_nothing_at_all`, `test_project_replays_add_no_second_event` |
+| Project mutation and its audit event share one commit | §5.6 | `test_a_failed_audit_append_rolls_the_project_mutation_back` |
+| `ProjectService` is the only Project writer | §5.6 | `test_project_state_is_written_only_by_the_project_service` |
+| All 36 Session status pairs are classified | §7 | `test_every_ordered_status_pair_is_classified`, `test_the_matrix_is_exactly_active_to_terminal` |
+| Replay is identified by key, not by resulting status | §7 | `test_the_same_terminal_status_under_a_new_key_is_refused`, `test_an_exact_replay_returns_the_record_and_emits_no_second_event` |
+| The same rule applies to Run completion | §7 | `tests/test_run_completion_replay.py` |
+| A record predating the evidence rule still replays | §7 | `test_a_session_completed_before_the_evidence_rule_still_replays` |
+| Terminal evidence: required for failed/cancelled, 400 not 409 | §7 | `test_failed_and_cancelled_require_a_stated_reason`, `test_completed_and_expired_need_no_reason` |
+| A required summary is stored and fingerprinted unstripped | §7 | `test_a_required_summary_is_stored_and_fingerprinted_unstripped` |
+| COMPLETED is gated on child Runs; other terminals are not | §7 | `test_completing_a_session_is_refused_while_a_child_run_is_open`, `test_abnormal_termination_is_permitted_with_an_open_child_run` |
+| The child-Run rule is consistency, not scheduling | §7 | `test_the_child_run_rule_is_consistency_not_scheduling` |
+| A closed Session or Run refuses a new linked Action | §7 | `tests/test_terminal_lifecycle_link_barrier.py` |
+| Linkage errors reach every route as 409, never 500 | §7 | `test_every_guarded_route_maps_linkage_errors_to_409`, `test_the_decisions_route_answers_409_when_the_lifecycle_closes_mid_request` |
+| Session transition and its audit event share one commit | §7 | `test_a_failed_audit_append_rolls_the_transition_back` |
+| Every lifecycle mutation has exactly one audit event | §10.9 | `tests/test_lifecycle_audit_coverage.py` |
+| The event vocabulary agrees across Python and SQLite | §10.9 | `tests/test_audit_vocabulary_drift.py` |
+| Migration 039 preserves every type added through 036 | §10.9 | `test_the_types_added_after_032_survive_the_rebuild` |
+| Every legacy Project is inventoried, provenance not guessed | §5.6 | `tests/test_legacy_project_inventory.py` |
 
 Each was verified by mutation: the guarded behavior was broken deliberately
 and the named test observed to fail. A test that has never failed has not
@@ -1011,6 +1258,27 @@ types (`run_completed` covers succeeded/failed/cancelled/timed_out). The
 timeline reader must read `status` from metadata, not infer it from the event
 name.
 
+**The mapping, as shipped.** Every lifecycle mutation that changes authoritative
+historical state has a canonical audit position:
+
+| Mutation | Event | Outcome carried in |
+|---|---|---|
+| Project created | `project_created` | — |
+| Project updated | `project_updated` | `metadata.changed_fields` (names only) |
+| Project archived | `project_archived` | `metadata.old_status` / `new_status` |
+| Session started | `session_started` | — |
+| Session completed / failed / cancelled / expired | `session_completed` | `metadata.status` |
+| Run started | `run_started` | — |
+| Run terminal (any of four) | `run_completed` | `metadata.status` |
+
+`project_updated` carries changed field **names**, never their values: the row
+already holds the new state, and audit is ordering evidence rather than a second
+Project store.
+
+This obligation is now discharged — `tests/test_lifecycle_audit_coverage.py`
+proves each mutation emits exactly one event and that a replay emits none, which
+is the prerequisite §11.1 named.
+
 ---
 
 ## 11. Remaining work
@@ -1025,7 +1293,7 @@ unblocked.
 | Item | Why it cannot slip |
 |---|---|
 | **Session reaper writing `expired`** | Without it Sessions live forever, and stale-session detection, duration metrics, terminal outcomes, restart recovery, and reconstruction are all unreliable. `active` is not a liveness signal until this exists (§10.3). Phase 2 must not be declared complete without it |
-| **Lifecycle event coverage test** | §10.9 — the timeline is only as trustworthy as its weakest transition; required *before* the timeline endpoint |
+| ~~**Lifecycle event coverage test**~~ — **DONE** | §10.9. `tests/test_lifecycle_audit_coverage.py` maps every lifecycle mutation to exactly one event and proves replays add none; `tests/test_audit_vocabulary_drift.py` keeps the vocabulary consistent across Python and SQLite. The timeline endpoint is unblocked |
 
 ### 11.2 Deferred beyond Phase 2
 
@@ -1058,6 +1326,10 @@ from this table is out of scope, not implicitly guaranteed.**
 | SDK decision call omitting Session/Run | Preserved — the request body carries `action` alone | `tests/sdk/test_workflow_decisions.py::test_request_decision_builds_post_decisions_and_parses` |
 | A serialized Action with no `initiated_by` | Preserved — optional, never required | `tests/test_action_origin.py::test_an_action_dict_without_the_key_still_deserializes` |
 | Bare `schema_version` in approvals/executions responses | Preserved | `tests/test_schema_version_axes.py::test_domain_to_dict_still_emits_the_bare_field` |
+| Re-asserting a terminal status under a **new** idempotency key | **Tightened** to `409` (§7) — announced, not compatible. An exact replay on the original key is unchanged | `test_the_same_terminal_status_under_a_new_key_is_refused`, `tests/test_run_completion_replay.py` |
+| `POST /sessions` replay after the agent's grant is revoked | **Tightened** to `404` (§5.1) — authorization is now resolved before the replay lookup, matching the other three lifecycle methods | `test_a_replay_after_the_grant_is_revoked_is_refused` |
+| Completing a Session with a child Run still open | **Tightened** to `409` for `completed` only (§7) — announced, not compatible | `test_completing_a_session_is_refused_while_a_child_run_is_open` |
+| `failed` / `cancelled` Session completion with no summary | **Tightened** to `400` (§7) — announced, not compatible | `test_failed_and_cancelled_require_a_stated_reason` |
 
 Two kinds of evidence are required for the record types, because neither implies
 the other: **row survival** (ids, columns and the hash chain byte-preserved

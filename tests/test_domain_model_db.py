@@ -25,7 +25,7 @@ from voscus.domain_model.common import (
     RelationshipError,
     compute_request_fingerprint,
 )
-from voscus.domain_model.enums import ActorType, ExecutionStatus
+from voscus.domain_model.enums import ActorType, ExecutionStatus, RunStatus
 from voscus.domain_model.execution import Execution
 from voscus.domain_model.project import Project
 from voscus.domain_model.relationships import (
@@ -57,7 +57,11 @@ def svc(conn):
 def _make_hierarchy(conn):
     project = Project(name="voscus-core")
     session = Session(project_id=project.project_id, actor=ActorRef(actor_type=ActorType.AGENT, actor_id="agent-1"), source="cli")
-    run = Run(project_id=project.project_id, session_id=session.session_id, run_type="agent_task", initiated_by="agent-1")
+    # RUNNING with started_at, matching how SessionRunLifecycleService.start_run
+    # actually creates Runs (docs/phase2-scope.md 7). A default PENDING Run here
+    # described a state no Phase 2 writer produces, and an Action cannot be
+    # linked into one that has not started.
+    run = Run(project_id=project.project_id, session_id=session.session_id, run_type="agent_task", initiated_by="agent-1", status=RunStatus.RUNNING, started_at=datetime.now(UTC))
     with conn:
         ds.insert_project(conn, project)
         ds.insert_session(conn, session)

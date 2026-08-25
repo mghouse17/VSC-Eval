@@ -16,7 +16,7 @@ from voscus.agent_runtime.errors import (
     ExecutionTimedOutError,
 )
 from voscus.capabilities import ActorIdentity
-from voscus.db.errors import HierarchyError
+from voscus.db.errors import HierarchyError, TerminalLifecycleLinkError
 from voscus.db.lifecycle_service import (
     LifecycleNotFoundError,
     LifecycleTransitionError,
@@ -351,6 +351,17 @@ def execute_github_operation():  # pylint: disable=too-many-return-statements,to
         return request_id_error(409, exc.code, exc.message, request_id)
     except ExecutionTimedOutError as exc:
         return request_id_error(504, exc.code, exc.message, request_id)
+    # Raised from domain_store._link_hierarchy inside the gateway service's own
+    # transaction, which is a LATER transaction than the one the route's
+    # resolve_hierarchy check validated in. Neither type is a GitHubGatewayError,
+    # so without these two clauses they escape to app.py's catch-all and surface
+    # as 500 internal_error instead of the 409 they are.
+    except TerminalLifecycleLinkError as exc:
+        return request_id_error(
+            409, exc.code, "The linked lifecycle is not active", request_id,
+        )
+    except HierarchyError as exc:
+        return hierarchy_conflict_error(exc, request_id)
     except GitHubGatewayError as exc:
         return _gateway_error(exc, request_id)
     return jsonify({**result.to_dict(), "request_id": request_id}), 200

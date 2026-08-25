@@ -100,6 +100,10 @@ PROVIDER_GATEWAY_ROUTES: frozenset[tuple[str, str]] = HEALTH_ROUTES | frozenset(
     ("GET", "/projects"),
     ("GET", "/projects/<project_id>"),
     ("GET", "/projects/<project_id>/sessions"),
+    # Descriptive metadata only; lifecycle state moves through the archive
+    # route, which is one auditable operation rather than a settable field.
+    ("PATCH", "/projects/<project_id>"),
+    ("POST", "/projects/<project_id>/archive"),
     ("GET", "/recovery/operations"),
     ("GET", "/recovery/operations/<reference>"),
     ("GET", "/recovery/operations/<reference>/evidence"),

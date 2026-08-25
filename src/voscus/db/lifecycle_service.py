@@ -15,13 +15,16 @@ from voscus.db.serialization import dumps_json
 from voscus.db.store import append_audit_event
 from voscus.db.txn import immediate_transaction
 from voscus.domain_model.action import ActorRef
+from voscus.domain_model.common import LifecycleError
 from voscus.domain_model.enums import (
     ActorType,
+    ProjectStatus,
     RunStatus,
     SessionStatus,
     TERMINAL_RUN_STATUSES,
     TERMINAL_SESSION_STATUSES,
 )
+from voscus.domain_model.lifecycle_transitions import validate_session_transition
 from voscus.domain_model.run import Run
 from voscus.domain_model.session import Session
 
@@ -29,6 +32,8 @@ __all__ = [
     "LifecycleConflictError",
     "LifecycleNotFoundError",
     "LifecycleTransitionError",
+    "ProjectArchivedError",
+    "SessionHasRunningRunsError",
     "SessionRunLifecycleService",
 ]
 
@@ -45,6 +50,34 @@ class LifecycleTransitionError(RuntimeError):
     """A terminal lifecycle transition contradicts persisted state."""
 
 
+class ProjectArchivedError(LifecycleTransitionError):
+    """A new Session was requested under an archived Project.
+
+    A subclass so any handler already catching LifecycleTransitionError keeps
+    working, with its own code so the caller can tell "this Project is closed"
+    from "this transition is illegal" -- they need different fixes.
+
+    Deliberately NOT a 404. The caller reached this only by resolving a key it
+    holds a grant for, so the Project's existence is not a secret from it; the
+    non-disclosure boundary was already crossed, correctly, one step earlier.
+    """
+
+    code = "project_archived"
+
+
+class SessionHasRunningRunsError(LifecycleTransitionError):
+    """A Session was completed while a child Run had not finished.
+
+    Only COMPLETED is gated. Declaring a Session successfully complete while a
+    child is still executing would make the recorded history self-contradictory;
+    failing, cancelling or expiring it makes no such claim, and gating those
+    would leave the future reaper unable to close an abandoned Session whose
+    Runs were abandoned with it.
+    """
+
+    code = "session_has_running_runs"
+
+
 def _fingerprint(kind: str, payload: Mapping[str, Any]) -> str:
     canonical = dumps_json({"kind": kind, **dict(payload)})
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -52,6 +85,39 @@ def _fingerprint(kind: str, payload: Mapping[str, Any]) -> str:
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+# The complement of TERMINAL_RUN_STATUSES rather than a literal ('running',):
+# a Run reserved as PENDING is equally unfinished, and deriving the set here
+# means a future RunStatus member is covered without editing this guard.
+_OPEN_RUN_STATUSES: tuple[str, ...] = tuple(
+    sorted(status.value for status in RunStatus if status not in TERMINAL_RUN_STATUSES)
+)
+
+# Terminal outcomes whose meaning is lost without a stated reason. COMPLETED
+# needs none (a Session with no notable result is legitimate history) and
+# EXPIRED needs none because the future reaper, not a caller, supplies it.
+_SUMMARY_REQUIRED_STATUSES: frozenset[SessionStatus] = frozenset(
+    {SessionStatus.FAILED, SessionStatus.CANCELLED}
+)
+
+
+def _require_terminal_evidence(status: SessionStatus, summary: str | None) -> None:
+    """Enforce the reason a terminal outcome needs to stay meaningful.
+
+    FAILED and CANCELLED require a non-empty summary; ``.strip()`` so a single
+    space cannot satisfy the requirement. Only the emptiness CHECK strips -- the
+    caller's exact bytes are what gets stored and fingerprinted, because
+    normalizing before hashing would let two different requests replay as one.
+
+    Raises LifecycleError (a DomainModelError -> HTTP 400): a missing required
+    field is a malformed request, not a lifecycle conflict.
+    """
+    if status in _SUMMARY_REQUIRED_STATUSES and not (summary or "").strip():
+        raise LifecycleError(
+            f"session status {status.value!r} requires a non-empty summary "
+            "stating the reason"
+        )
 
 
 class SessionRunLifecycleService:
@@ -86,6 +152,12 @@ class SessionRunLifecycleService:
             "start_session", {"agent_name": agent_name, "metadata": dict(metadata)},
         )
         with immediate_transaction(self._conn):
+            # Authorization is resolved FIRST, so it covers replays too. The
+            # other three methods here already did; this one checked its replay
+            # row first, which meant an exact retry kept succeeding after the
+            # agent's grant was revoked. A replay returns already-committed
+            # state, but the caller must still be entitled to read it back.
+            project_id = self._resolve_project_id(agent_id, scope)
             # The key scopes the idempotency namespace (unchanged from Phase 1).
             existing = self._conn.execute(
                 """SELECT session_id, create_fingerprint FROM sessions
@@ -99,7 +171,11 @@ class SessionRunLifecycleService:
                 session = domain_store.load_session(self._conn, existing["session_id"])
                 assert session is not None
                 return session, False
-            project_id = self._resolve_project_id(agent_id, scope)
+            # Archiving refuses NEW Sessions only, so this sits after the replay
+            # branch: a Session created while the Project was active keeps
+            # replaying afterwards, because that returns history rather than
+            # extending it.
+            self._refuse_archived_project(project_id)
             session = Session(
                 project_id=project_id,
                 actor=ActorRef(
@@ -166,13 +242,37 @@ class SessionRunLifecycleService:
                 "sessions", "session_id", row, session_id, agent_id, scope,
                 operation_key, fingerprint,
             )
-            current = SessionStatus(row["status"])
-            if current is status:
+            # Replay is identified by the operation KEY, never by the resulting
+            # status. Returning success merely because the stored status already
+            # equals the requested one would mean a brand-new request could
+            # re-assert a settled outcome and be told it succeeded -- which is
+            # exactly what "terminal states have no outgoing transitions" denies.
+            #
+            # This runs before BOTH validations below, and that order is
+            # load-bearing: a Session completed before the evidence rule existed
+            # (a historical `failed` row with no summary) must still replay on
+            # its original key rather than be retro-validated against a rule it
+            # predates.
+            if self._is_exact_replay(row, operation_key, fingerprint):
                 session = domain_store.load_session(self._conn, session_id)
                 assert session is not None
                 return session, row["summary"]
-            if current is not SessionStatus.ACTIVE:
-                raise LifecycleTransitionError("session is already terminal")
+            current = SessionStatus(row["status"])
+            # Evidence first: a missing required field is a malformed request
+            # (400), not a lifecycle conflict (409), and the two carry different
+            # exception types precisely so the routes cannot collapse them.
+            _require_terminal_evidence(status, summary)
+            try:
+                validate_session_transition(current, status)
+            except LifecycleError as exc:
+                # The matrix speaks the domain's language (LifecycleError, which
+                # the routes map to 400). A refused transition is a 409, so it is
+                # translated here -- around this call ONLY. Widening this except
+                # to the method body would swallow the evidence error above and
+                # turn every 400 into a 409.
+                raise LifecycleTransitionError(str(exc)) from exc
+            if status is SessionStatus.COMPLETED:
+                self._refuse_open_child_runs(session_id)
             # The ownership predicate is repeated in the UPDATE itself, not
             # merely proven by _owned_session_row above. Relying on an earlier
             # statement in the transaction makes correctness POSITIONAL — a
@@ -332,11 +432,14 @@ class SessionRunLifecycleService:
                 "runs", "run_id", row, run_id, agent_id, scope,
                 operation_key, fingerprint,
             )
-            current = RunStatus(row["status"])
-            if current is status:
+            # Same replay-identity rule as complete_session: one concept, one
+            # rule. Without this a new key could re-assert a Run's settled
+            # outcome and be answered 200 while the Session surface answered 409.
+            if self._is_exact_replay(row, operation_key, fingerprint):
                 run = domain_store.load_run(self._conn, run_id)
                 assert run is not None
                 return run, row["objective"], row["summary"]
+            current = RunStatus(row["status"])
             if current in TERMINAL_RUN_STATUSES:
                 raise LifecycleTransitionError("run is already terminal")
             now = _now()
@@ -368,6 +471,52 @@ class SessionRunLifecycleService:
             run = domain_store.load_run(self._conn, run_id)
             assert run is not None
             return run, row["objective"], summary
+
+    @staticmethod
+    def _is_exact_replay(
+        row: sqlite3.Row, operation_key: str, fingerprint: str,
+    ) -> bool:
+        """Whether this request is a retry of the one that wrote ``row``.
+
+        Both halves are checked even though ``_check_completion_key`` has
+        already refused a key match carrying a different fingerprint: the
+        redundancy is deliberate, so this predicate stays correct on its own
+        terms and survives a reordering of the checks above it.
+        """
+        return (
+            row["completion_idempotency_key"] == operation_key
+            and row["completion_fingerprint"] == fingerprint
+        )
+
+    def _refuse_archived_project(self, project_id: str) -> None:
+        """Refuse new Sessions under an archived Project."""
+        row = self._conn.execute(
+            "SELECT status FROM projects WHERE project_id = ?", (project_id,),
+        ).fetchone()
+        if row is None:
+            # A grant resolved to a Project that is not there. Fail closed and
+            # non-disclosingly rather than proceed on a dangling reference.
+            raise LifecycleNotFoundError("project not found")
+        if row["status"] == ProjectStatus.ARCHIVED.value:
+            raise ProjectArchivedError(
+                f"project {project_id!r} is archived and accepts no new sessions"
+            )
+
+    def _refuse_open_child_runs(self, session_id: str) -> None:
+        """Refuse COMPLETED while any child Run is still unfinished."""
+        placeholders = ", ".join("?" * len(_OPEN_RUN_STATUSES))
+        open_run = self._conn.execute(
+            f"""SELECT run_id FROM runs
+                WHERE session_id = ? AND status IN ({placeholders})
+                LIMIT 1""",  # nosec B608 - placeholders counted from a fixed enum
+            (session_id, *_OPEN_RUN_STATUSES),
+        ).fetchone()
+        if open_run is not None:
+            raise SessionHasRunningRunsError(
+                f"session {session_id!r} cannot be completed while run "
+                f"{open_run['run_id']!r} is still open; complete its runs first, "
+                "or fail/cancel the session instead"
+            )
 
     def _resolve_project_id(self, agent_id: str, project_key: str) -> str:
         """Resolve a caller key to the durable project_id for authorization.

@@ -859,8 +859,16 @@ class ChildServer:
         # a crashed child's traceback must remain readable after it is gone.
         self._log_path = self.tmp_path / f"child-{time.time_ns()}.log"
         self._log = self._log_path.open("wb")
+        # stdin is redirected too, not just stdout/stderr. Under pytest's
+        # capture an inherited standard handle is not a real OS handle, so
+        # Popen fails duplicating whichever one was left alone -- here p2cread,
+        # raising OSError: [WinError 6]. Redirecting two of three is what made
+        # this look intermittent: it trips only when the surrounding capture
+        # state leaves stdin invalid. See tests/subprocess_support, which makes
+        # the same guarantee for the run() call sites.
         self._process = subprocess.Popen(  # nosec B603 - fixed interpreter+module
             command, cwd=str(ROOT), env=environment,
+            stdin=subprocess.DEVNULL,
             stdout=self._log, stderr=subprocess.STDOUT,
         )
         # The child imports the application, runs every migration, and binds a

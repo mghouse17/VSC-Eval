@@ -39,12 +39,15 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import Any, Mapping
 
 from voscus.db import domain_store
 from voscus.db.serialization import dumps_json
 from voscus.db.store import append_audit_event
 from voscus.db.txn import immediate_transaction
+from voscus.domain_model.enums import ProjectStatus
+from voscus.domain_model.lifecycle_transitions import validate_project_transition
 from voscus.domain_model.project import Project
 
 __all__ = [
@@ -77,6 +80,23 @@ def _fingerprint(kind: str, payload: Mapping[str, Any]) -> str:
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+# The only Project fields a mutation may touch, mapped to their columns. A fixed
+# mapping rather than a caller-supplied column name: nothing untrusted is ever
+# interpolated into the UPDATE, the same discipline
+# ``domain_store._UPDATABLE_EXECUTION_COLUMNS`` already applies.
+#
+# Everything absent here is immutable identity (project_id, schema_version,
+# created_at, created_by), lifecycle state reached only through
+# :meth:`ProjectService.archive_project`, or a column Phase 2 exposes no reader
+# for (settings, default_policy_id, default_policy_version) -- unexposed rather
+# than declared mutable, which is the narrower claim.
+_MUTABLE_PROJECT_COLUMNS: Mapping[str, str] = MappingProxyType({
+    "name": "name",
+    "description": "description",
+    "metadata": "metadata_json",
+})
 
 
 class ProjectService:
@@ -166,6 +186,139 @@ class ProjectService:
                     project_key=project_key, actor_id=owner,
                 )
             return project, True
+
+    # -- lifecycle mutation (operator-authorized) --------------------------
+
+    def update_project(
+        self, *, project_id: str, fields: Mapping[str, Any], actor_id: str,
+    ) -> tuple[Project, bool]:
+        """Update descriptive Project metadata. Returns ``(project, changed)``.
+
+        Only keys present in ``fields`` are considered, so omitting one leaves it
+        alone while passing ``description=None`` clears it. Anything outside
+        :data:`_MUTABLE_PROJECT_COLUMNS` -- identity, ``status``, or an unexposed
+        column -- raises :class:`ValueError` rather than being silently dropped.
+
+        **A no-op update emits no event.** When every supplied field already
+        holds the value requested this returns ``changed=False`` having written
+        nothing: neither the row nor the audit log. That is what makes a repeated
+        identical PATCH safe without an idempotency ledger behind it -- the
+        operation is state-convergent, so there is no duplicate to guard against
+        and a second ``project_updated`` event would record a mutation that never
+        happened.
+
+        Archived Projects still accept descriptive updates. Archiving is
+        retention, not a freeze: correcting a name on closed history is
+        legitimate, and the lifecycle state itself is protected separately by
+        :meth:`archive_project` and migration 039's forward-only trigger.
+        """
+        unknown = sorted(set(fields) - set(_MUTABLE_PROJECT_COLUMNS))
+        if unknown:
+            raise ValueError(f"Project field(s) are not mutable: {', '.join(unknown)}")
+        with immediate_transaction(self._conn):
+            project = domain_store.load_project(self._conn, project_id)
+            if project is None:
+                raise ProjectNotFoundError("project not found")
+
+            current: dict[str, Any] = {
+                "name": project.name,
+                "description": project.description,
+                "metadata": dict(project.metadata),
+            }
+            changed = sorted(
+                name for name, value in fields.items() if current[name] != value
+            )
+            if not changed:
+                return project, False
+
+            # Rebuilt through the domain model rather than written column-wise,
+            # so a PATCH cannot persist a value the Project dataclass would
+            # reject on the way back in.
+            updated = Project(
+                project_id=project.project_id,
+                name=fields.get("name", project.name),
+                description=fields.get("description", project.description),
+                status=project.status,
+                default_policy_id=project.default_policy_id,
+                default_policy_version=project.default_policy_version,
+                settings=dict(project.settings),
+                metadata=fields.get("metadata", dict(project.metadata)),
+                created_at=project.created_at,
+                updated_at=datetime.now(UTC),
+                created_by=project.created_by,
+            )
+            assignments = ", ".join(
+                f"{_MUTABLE_PROJECT_COLUMNS[name]} = ?" for name in changed
+            )
+            values: list[Any] = []
+            for name in changed:
+                value = getattr(updated, name)
+                values.append(dumps_json(dict(value)) if name == "metadata" else value)
+            self._conn.execute(
+                f"""UPDATE projects SET {assignments}, updated_at = ?
+                    WHERE project_id = ?""",  # nosec B608 - names from a fixed mapping
+                (*values, updated.updated_at.isoformat(), project_id),
+            )
+            append_audit_event(
+                self._conn, event_type="project_updated",
+                actor_type="admin", actor_id=actor_id,
+                # Field NAMES, never their values: audit is canonical ordering
+                # evidence and the row itself already holds the new state.
+                metadata={"project_id": project_id, "changed_fields": changed},
+            )
+            return updated, True
+
+    def archive_project(self, *, project_id: str, actor_id: str) -> tuple[Project, bool]:
+        """Archive a Project. Returns ``(project, changed)``.
+
+        **Archiving is not deletion.** No Session, Run, Action, Decision,
+        approval, execution or audit row is touched; every one stays readable
+        through its existing authorized path. The single effect is that
+        ``SessionRunLifecycleService.start_session`` refuses to create a NEW
+        Session under it. Sessions already open keep their own lifecycle -- this
+        deliberately does not cascade, which would be orchestration rather than a
+        lifecycle mutation.
+
+        Idempotent: archiving an already-archived Project returns
+        ``changed=False`` and emits no second event. That branch runs BEFORE
+        transition validation, because the matrix has no ``archived -> archived``
+        edge -- a strict matrix and an idempotent replay are different questions
+        and are answered in that order.
+        """
+        with immediate_transaction(self._conn):
+            project = domain_store.load_project(self._conn, project_id)
+            if project is None:
+                raise ProjectNotFoundError("project not found")
+            if project.status is ProjectStatus.ARCHIVED:
+                return project, False
+            validate_project_transition(project.status, ProjectStatus.ARCHIVED)
+
+            # The status predicate is repeated in the UPDATE itself rather than
+            # merely proven by the load above: relying on an earlier statement
+            # makes correctness positional, and a concurrent archive must lose
+            # here rather than append a second event.
+            updated = self._conn.execute(
+                """UPDATE projects SET status = ?, updated_at = ?
+                   WHERE project_id = ? AND status = ?""",
+                (
+                    ProjectStatus.ARCHIVED.value, _now_iso(), project_id,
+                    ProjectStatus.ACTIVE.value,
+                ),
+            )
+            if updated.rowcount != 1:
+                raise ProjectConflictError("project state changed")
+            append_audit_event(
+                self._conn, event_type="project_archived",
+                actor_type="admin", actor_id=actor_id,
+                metadata={
+                    "project_id": project_id,
+                    "old_status": ProjectStatus.ACTIVE.value,
+                    "new_status": ProjectStatus.ARCHIVED.value,
+                },
+            )
+            stored = domain_store.load_project(self._conn, project_id)
+            assert stored is not None
+            return stored, True
 
     def grant_agent(
         self, *, project_id: str, agent_id: str, project_key: str, actor_id: str,
