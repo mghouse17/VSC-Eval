@@ -86,6 +86,50 @@ later rule still replays.
 replay after the agent's grant is revoked returns `404`, matching the other three
 lifecycle methods.
 
+**Run responses carry a derived `duration_seconds`.** It is
+`(completed_at - started_at).total_seconds()`, or `null` when either endpoint is
+missing — a running Run has no end, a reserved PENDING Run has no start. Nothing
+is stored, so there is no second value that can drift from the timestamps.
+
+**Run responses carry explicit failure evidence.** Every Run body — from
+`POST /sessions/{id}/runs`, `GET /runs/{id}` and `PATCH /runs/{id}` alike —
+includes `failure_code` and `failure_summary`.
+
+`failure_code` is server-set and, when present, is always the constant
+`"reported_failed"`. It identifies the **source** of the failure report — an
+agent reported this Run as failed — and is **not a causal category**. It is not
+an error taxonomy and must not be branched on as one; a future taxonomy would
+arrive as a separate field rather than by widening this one.
+
+`failure_summary` is populated **only** for `failed`, where it repeats the
+required `summary`. Every other status leaves both fields `null`, including
+`cancelled` — a cancelled Run states its reason in `summary`, which is required
+for it. So the two fields are not interchangeable: `summary` is "the reason this
+Run ended" for both required-reason statuses, while `failure_summary` marks the
+narrower fact that the ending was a reported failure.
+
+**Run metadata reserves the `voscus.*` namespace** for three observational
+provenance keys: `voscus.sdk_version` (populated by the SDK), `voscus.framework`
+and `voscus.environment` (caller-supplied). Any other `voscus.*` key is refused
+with `400 invalid_request`. The values are self-reported and never used for
+authorization, policy, lifecycle state, idempotency identity, or hierarchy
+validation — and they are excluded from the Run creation fingerprint, so a retry
+issued after an SDK upgrade still replays rather than conflicting.
+
+Two distinct rules apply, and only the first is a vocabulary. The **set of keys**
+is closed: those three and nothing else. The **values** of `voscus.framework` and
+`voscus.environment` are open bounded *labels*, validated for shape only —
+`[a-z0-9._-]+` in full, plus a length cap. `production`, `staging` and `ci` are
+conventions, not an allowlist, so `qa`, `preprod` or a per-tenant name are all
+accepted. Matching is whole-string with no newline exemption, so a value carrying
+a line break — including a single trailing one — is refused with `400
+invalid_request` rather than stored.
+
+**Completing a Run** requires a non-empty `summary` for `failed` and `cancelled`
+(`400 invalid_request` otherwise); `succeeded` and `timed_out` do not.
+`failure_code` is server-set and appears only on `failed`. A **PENDING** Run
+cannot be completed (`409 invalid_lifecycle_transition`); it remains readable.
+
 Error codes added with the Project lifecycle: `project_archived` (409, a new
 Session under an archived Project), `session_has_running_runs` (409, completing a
 Session whose child Run is still open), `project_state_conflict` (409, a lost

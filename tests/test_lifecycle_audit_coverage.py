@@ -29,7 +29,11 @@ from tests.project_provisioning import provision_project
 from voscus.app import create_app
 from voscus.config import Config
 from voscus.db.audit_hash import verify_audit_chain
-from voscus.db.lifecycle_service import SessionRunLifecycleService
+from voscus.db.lifecycle_service import (
+    LifecycleTransitionError,
+    SessionRunLifecycleService,
+)
+from voscus.domain_model.common import LifecycleError
 from voscus.db.project_service import ProjectService
 from voscus.db.store import connect_db, initialize_db
 from voscus.domain_model.enums import RunStatus, SessionStatus
@@ -314,3 +318,91 @@ def test_no_authoritative_lifecycle_mutation_lacks_an_event(env):
             f"{event_type} should appear exactly once, saw {observed.get(event_type)}"
         )
     assert verify_audit_chain(conn).valid is True
+
+
+# --- Run terminal outcomes --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "terminal", ["succeeded", "failed", "cancelled", "timed_out"],
+)
+def test_every_run_outcome_records_one_event_carrying_its_status(env, terminal):
+    """One event type, four outcomes, the outcome in the metadata.
+
+    ``run_completed`` is canonical for all four, so a timeline reader must take
+    the result from ``metadata.status``. Inferring it from the event name would
+    report every terminal Run as succeeded -- the misreading this shape invites
+    and this test forbids.
+    """
+    provision_project(env, project_key="ro", agent_ids=("agent-1",))
+    service = SessionRunLifecycleService(env)
+    session, _ = service.start_session(
+        agent_id="agent-1", project_scope="ro", agent_name="codex",
+        metadata={}, operation_key=f"ro-session-{terminal}",
+    )
+    run, _ = service.start_run(
+        session.session_id, agent_id="agent-1", project_scope="ro",
+        objective="work", metadata={}, operation_key=f"ro-run-{terminal}",
+    )
+    service.complete_run(
+        run.run_id, agent_id="agent-1", project_scope="ro",
+        status=RunStatus(terminal),
+        summary="reason" if terminal in ("failed", "cancelled") else None,
+        operation_key=f"ro-end-{terminal}",
+    )
+    env.commit()
+
+    completed = _events(env, "run_completed")
+    assert len(completed) == 1
+    assert completed[0]["run_id"] == run.run_id
+    assert completed[0]["session_id"] == session.session_id
+    assert completed[0]["status"] == terminal, (
+        "the outcome must be readable from metadata, not guessed from the type"
+    )
+    assert verify_audit_chain(env).valid is True
+
+
+def test_a_refused_run_transition_records_nothing(env):
+    """A refusal is not a mutation, so it has no place in the ordering.
+
+    Both refusal shapes are covered: an illegal transition and a missing terminal
+    reason. Either emitting an event would put a state change in the timeline
+    that never happened.
+    """
+    provision_project(env, project_key="refused", agent_ids=("agent-1",))
+    service = SessionRunLifecycleService(env)
+    session, _ = service.start_session(
+        agent_id="agent-1", project_scope="refused", agent_name="codex",
+        metadata={}, operation_key="refused-session",
+    )
+    run, _ = service.start_run(
+        session.session_id, agent_id="agent-1", project_scope="refused",
+        objective="work", metadata={}, operation_key="refused-run",
+    )
+    service.complete_run(
+        run.run_id, agent_id="agent-1", project_scope="refused",
+        status=RunStatus.SUCCEEDED, summary="done", operation_key="refused-end",
+    )
+    env.commit()
+    events_before = _count(env, "run_completed")
+
+    # Illegal transition: terminal -> terminal under a NEW key.
+    with pytest.raises(LifecycleTransitionError):
+        service.complete_run(
+            run.run_id, agent_id="agent-1", project_scope="refused",
+            status=RunStatus.FAILED, summary="reason", operation_key="new-key",
+        )
+    # Missing evidence on a fresh Run.
+    other, _ = service.start_run(
+        session.session_id, agent_id="agent-1", project_scope="refused",
+        objective="other", metadata={}, operation_key="refused-run-2",
+    )
+    env.commit()
+    with pytest.raises(LifecycleError):
+        service.complete_run(
+            other.run_id, agent_id="agent-1", project_scope="refused",
+            status=RunStatus.CANCELLED, summary=None, operation_key="no-reason",
+        )
+
+    assert _count(env, "run_completed") == events_before
+    assert verify_audit_chain(env).valid is True

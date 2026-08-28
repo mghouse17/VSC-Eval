@@ -17,6 +17,10 @@ from voscus.db.lifecycle_service import (
 )
 from voscus.db.operation_ledger import ReservedScopeError, normalize_project_scope
 from voscus.domain_model.common import DomainModelError, LifecycleError
+from voscus.domain_model.provenance import (
+    ProvenanceValidationError,
+    validate_provenance_metadata,
+)
 from voscus.domain_model.enums import RunStatus, SessionStatus
 from voscus.payload_safety import assess_payload_safety
 from voscus.routes.support import (
@@ -123,13 +127,38 @@ def _session_body(session, summary: str | None, request_id: str) -> dict[str, An
     }
 
 
+def _run_duration_seconds(run) -> float | None:
+    """Elapsed wall-clock seconds, DERIVED rather than stored.
+
+    ``None`` whenever either endpoint is missing -- a running Run has no end, and
+    a historical PENDING row has no start.
+
+    ``total_seconds()``, deliberately, never ``timedelta.seconds``: the latter is
+    the seconds component *within* a day, so a 25-hour Run would report 3600.
+    No rounding either; the caller can round, but the server cannot un-round.
+    """
+    if run.started_at is None or run.completed_at is None:
+        return None
+    return (run.completed_at - run.started_at).total_seconds()
+
+
 def _run_body(run, objective: str, summary: str | None, request_id: str) -> dict[str, Any]:
     return {
         "run_id": run.run_id, "session_id": run.session_id,
         "objective": objective, "status": run.status.value,
         "started_at": run.started_at.isoformat() if run.started_at else None,
         "completed_at": run.completed_at.isoformat() if run.completed_at else None,
-        "summary": summary, "metadata": dict(run.metadata), "request_id": request_id,
+        "duration_seconds": _run_duration_seconds(run),
+        "summary": summary,
+        # Explicit failure evidence. Both are stored on the row and both were
+        # invisible over HTTP, so an operator reading a FAILED Run could see the
+        # reason only through `summary`. `failure_code` names the SOURCE of the
+        # report ("reported_failed" = an agent reported it), never a causal
+        # category; `Run.__post_init__` keeps both null for every non-FAILED
+        # status, which is why CANCELLED carries its reason in `summary` alone.
+        "failure_code": run.failure_code,
+        "failure_summary": run.failure_summary,
+        "metadata": dict(run.metadata), "request_id": request_id,
     }
 
 
@@ -158,7 +187,10 @@ def _error(exc: Exception, request_id: str):  # pylint: disable=too-many-return-
     # conflict, so it keeps the 400 the generic DomainModelError branch would
     # give it -- but with the specific message, because "supply a summary" is
     # actionable and names no resource the caller cannot already see.
-    if isinstance(exc, LifecycleError):
+    # Both carry an actionable message that names no resource the caller cannot
+    # already see -- "supply a summary", "that reserved key is not recognised" --
+    # so they keep it instead of the generic DomainModelError text below.
+    if isinstance(exc, (LifecycleError, ProvenanceValidationError)):
         return request_id_error(400, "invalid_request", str(exc), request_id)
     if isinstance(exc, (DomainModelError, ValueError)):
         return request_id_error(
@@ -267,9 +299,14 @@ def start_run(session_id: str):  # pylint: disable=too-many-locals
     assert data is not None and key is not None
     try:
         service = current_app.config["VOSCUS_LIFECYCLE_SERVICE"]
+        metadata = _metadata(data)
+        # Checked here for a fast, specific 400. The service checks it again --
+        # this is a convenience, not the enforcement point, because a direct
+        # service caller never passes through this route.
+        validate_provenance_metadata(metadata)
         run, created = service.start_run(
             session_id, agent_id=agent_id, project_scope=scope,
-            objective=_required_string(data, "objective"), metadata=_metadata(data),
+            objective=_required_string(data, "objective"), metadata=metadata,
             operation_key=key,
         )
         run, objective, summary = service.get_run_for_agent(

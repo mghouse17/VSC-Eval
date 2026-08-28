@@ -9,8 +9,15 @@ from voscus_sdk.identifiers import generate_idempotency_key
 from voscus_sdk.models.runs import TERMINAL_RUN_STATUSES, Run, RunStatus
 from voscus_sdk.models.sessions import Session
 from voscus_sdk.resources.base import Resource
+from voscus_sdk.version import __version__
 
 __all__ = ["RunsResource"]
+
+# The server's reserved provenance namespace. Spelled out here rather than
+# imported from the server package: the SDK is a standalone client and must not
+# depend on ``voscus.*`` server modules. Kept in sync by
+# tests/sdk/test_runs_provenance.py, which asserts the two agree.
+_SDK_VERSION_KEY = "voscus.sdk_version"
 
 
 class RunsResource(Resource):
@@ -28,11 +35,32 @@ class RunsResource(Resource):
             raise VoscusValidationError("objective must be a non-empty string")
         response = self._transport.request(
             "POST", f"/sessions/{session.session_id}/runs",
-            json={"objective": objective, "metadata": dict(metadata or {})},
+            json={"objective": objective, "metadata": self._with_sdk_version(metadata)},
             idempotency_key=idempotency_key or generate_idempotency_key(),
             project_key=self._project_key(project_key, project_id),
         )
         return self._parse_model(Run, response)
+
+    @staticmethod
+    def _with_sdk_version(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Caller metadata plus this SDK's own version.
+
+        The reserved key is written LAST, so a caller-supplied
+        ``voscus.sdk_version`` is overwritten rather than transmitted. That is
+        the whole of "the SDK owns this key": over HTTP the server cannot tell an
+        SDK-set value from a hand-typed one, so the guarantee that can actually
+        be made is that every request *this client* issues carries the real
+        version. The server treats the value as self-reported provenance and
+        never uses it for a decision, which is why that is enough.
+
+        Every other key the caller supplied is preserved untouched -- including
+        ``voscus.framework`` and ``voscus.environment``, which the SDK does not
+        populate: there is no framework adapter here to know the answer, and the
+        environment is a logical label only the caller can state.
+        """
+        merged = dict(metadata or {})
+        merged[_SDK_VERSION_KEY] = __version__
+        return merged
 
     def get(self, run_id: str, *, project_key: str | None = None,
             project_id: str | None = None) -> Run:

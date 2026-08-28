@@ -626,6 +626,199 @@ the linkage a row already has is a no-op, decided before any lifecycle check.
 
 ---
 
+### The Run transition matrix
+
+Enforced by `voscus.domain_model.lifecycle_transitions.ALLOWED_RUN_TRANSITIONS`,
+which is the **sole** authority: `complete_run` carries no membership guards of
+its own, so a change to the table is a change to enforced behaviour.
+
+| from \ to | pending | running | succeeded | failed | cancelled | timed_out |
+|---|---|---|---|---|---|---|
+| **pending** | — | — | — | — | — | — |
+| **running** | — | — | **yes** | **yes** | **yes** | **yes** |
+| **succeeded** | — | — | — | — | — | — |
+| **failed** | — | — | — | — | — | — |
+| **cancelled** | — | — | — | — | — | — |
+| **timed_out** | — | — | — | — | — | — |
+
+All thirty-six ordered pairs are enumerated by
+`test_every_ordered_run_status_pair_is_classified`, each under a fresh operation
+key. Refusals are `409 invalid_lifecycle_transition`.
+
+`WHERE status = 'running'` remains on the guarded UPDATE purely as the
+compare-and-swap guard against a concurrent writer — not as a transition rule.
+Because that predicate and the matrix would answer identically, the claim that
+the matrix decides is pinned by source-contract tests
+(`test_the_guarded_update_matches_running_only`,
+`test_complete_run_delegates_every_transition_rule_to_the_matrix`) rather than by
+a behavioural assertion that cannot distinguish them.
+
+**`PENDING` has no outgoing edge**, matching Sessions. PENDING remains a legal
+compatibility value: migration 027 did not convert migrated records to PENDING,
+and no managed Phase 2 lifecycle writer emits it. Readers must continue to accept
+it, but it has no modeled outgoing transition.
+
+> **Announced change.** The guarded UPDATE previously matched `status IN
+> ('pending', 'running')`, so a PENDING Run *could* be completed. It now returns
+> `409`. No managed writer creates such a Run, and a Run completed from PENDING
+> had no `started_at` — so it was already unreadable through the SDK and its
+> duration underivable. Nothing usable is stranded.
+
+Replay is a separate axis, identified by the completion idempotency key **and** a
+matching fingerprint, and answered before the matrix is consulted — so
+`succeeded → succeeded` is forbidden as a transition and legal as a replay,
+depending entirely on the key presented.
+
+### Run terminal evidence
+
+| Status | Reason required | `failure_code` | Summary stored |
+|---|---|---|---|
+| `succeeded` | no | forbidden | optional |
+| `failed` | **yes**, non-empty | `"reported_failed"` (server-set) | `summary` **and** `failure_summary` |
+| `cancelled` | **yes**, non-empty | forbidden | `summary` |
+| `timed_out` | no | forbidden | optional |
+
+Emptiness is checked after `.strip()`, so a single space does not satisfy it; the
+**unstripped** value is stored and fingerprinted, because normalizing before
+hashing would let two different requests replay as one. A missing required reason
+is `400 invalid_request`, not `409` — a malformed request is not a lifecycle
+conflict, and the two carry different exception types so the routes cannot
+collapse them. `TIMED_OUT` needs no reason for the same reason a Session's
+`EXPIRED` does not: it is machine-generated, with nothing a caller could honestly
+supply.
+
+> **Announced change.** Failing or cancelling a Run with no summary previously
+> returned `200`.
+
+**Both fields are readable over HTTP.** `failure_code` and `failure_summary` are
+returned on every Run body — `POST /sessions/{id}/runs`, `GET /runs/{id}` and
+`PATCH /runs/{id}` all share `_run_body`. They were stored on the row from the
+start but absent from every response, so the FAILED/CANCELLED asymmetry the
+domain model enforces was invisible to the operator who most needs it.
+
+**The same known limitation as Sessions applies, deliberately.** `failure_code`
+names the *source* of the failure report ("the agent reported this Run failed"),
+not its cause. It is the constant `"reported_failed"` whenever it is set, so it
+is **not an error taxonomy** and must not be branched on as one — Phase 2 has no
+machine-readable causal reason for a failed Run, and the narrative `summary`
+carries both reason and result. A later bounded enum would arrive as a separate
+field and would also have to join the replay fingerprint.
+
+Consequently the two summary fields are not interchangeable. `summary` is "the
+reason this Run ended" for both required-reason statuses; `failure_summary` marks
+the narrower fact that the ending was a *reported failure*, and stays null for
+`cancelled` even though a cancellation reason is required.
+
+### Run duration is derived, never stored
+
+Every Run body — `POST /sessions/{id}/runs`, `GET /runs/{id}` and
+`PATCH /runs/{id}` all share one serializer — returns:
+
+```
+duration_seconds: number | null = (completed_at - started_at).total_seconds()
+```
+
+`null` whenever either endpoint is missing — a running Run has no end, a
+historical PENDING row has no start. **No rounding**, and explicitly not
+`timedelta.seconds`, which is the seconds component *within* a day and would
+report a 25-hour Run as 3600. The SDK exposes the same value under the same name
+as a computed property, so there is no second stored copy to drift.
+
+### Run provenance: the reserved `voscus.*` metadata namespace
+
+Three keys, inside the existing `metadata` object, recording where a Run came
+from:
+
+| Key | Owner | Constraint |
+|---|---|---|
+| `voscus.sdk_version` | **SDK** | non-empty string, ≤ 64 chars |
+| `voscus.framework` | **caller (self-reported)** | non-empty string, ≤ 64 chars, `[a-z0-9._-]+` |
+| `voscus.environment` | **caller** | non-empty string, ≤ 32 chars, `[a-z0-9._-]+` |
+
+The namespace is **closed**: any other `voscus.*` key is refused with `400
+invalid_request`, so caller metadata cannot homestead the reserved prefix and
+later be depended on. Validation lives in
+`voscus.domain_model.provenance` and is called from **the service**, not only the
+route, so a direct `SessionRunLifecycleService` caller cannot bypass it.
+
+`voscus.environment` is an **open bounded label, not a closed enum**. Only shape
+is validated. `development`, `staging`, `production` and `ci` are conventional
+examples, not an enforced vocabulary — real deployments also use `qa`, `sandbox`,
+`preprod` and per-tenant names, and since the field is observational an
+unrecognised label costs nothing. Narrowing it later is a validation-and-docs
+change, not a migration.
+
+`voscus.framework` is **caller-self-reported and has no SDK parameter.** There is
+no framework integration adapter in this repository, so a generic
+`framework=` argument described as automatically detected would document a
+capability that does not exist. The SDK populates only `voscus.sdk_version`, and
+performs **no host inspection** — no environment variables, machine
+configuration, paths, or cloud metadata.
+
+**These are observational provenance only.** They are never inputs to
+authorization, policy evaluation, lifecycle state, idempotency identity, or
+hierarchy validation. Absent means "not recorded", never an error.
+
+**Ownership is defined at two levels, because "unforgeable" is unachievable over
+HTTP.** The server receives one JSON body and cannot distinguish a key the SDK
+set from one a caller typed; moving the signal to a header only relocates the
+problem. So: the **SDK** owns `voscus.sdk_version` and overwrites any caller value
+for that key, meaning every request the SDK issues carries the real version; the
+**server** validates shape and records the result as **self-reported provenance,
+never verified fact**. That is acceptable precisely because nothing decides
+anything on it.
+
+**Provenance is excluded from the creation fingerprint**, by an allowlist of the
+three known keys rather than by prefix. Without this, an SDK upgrade would change
+the fingerprint of an otherwise identical retry and turn it into a `409`. An
+allowlist rather than a prefix strip keeps the two rules independent: an
+unrecognised reserved key is *refused*, never silently dropped out of identity.
+
+Because the algorithm changed, `start_run` compares stored intent in two tiers: a
+direct fingerprint match, or — for a Run stored *before* the exclusion existed —
+a normalized fingerprint recomputed from the stored row's own `session_id`,
+`objective` and metadata. The stored Run and its provenance are never rewritten
+during a replay: provenance is **first-write-wins**.
+
+### Three identity fields on a Run, three meanings
+
+| Field | Meaning |
+|---|---|
+| `owner_agent_id` | **authorization ownership** — every ownership predicate filters on it |
+| `initiated_by` | **Run initiator**, domain evidence on the canonical record |
+| `voscus.*` metadata | **observational provenance**, never authority |
+
+Managed Runs currently set the first two to the same value; they are distinct
+concepts that happen to coincide, and a future non-agent initiator would separate
+them. Note the pre-existing collision with `Action.initiated_by`, which holds an
+`ActionOrigin` rather than an actor id (§10.4).
+
+### Reserved Run fields stay reserved
+
+`sequence_number`, `parent_run_id` and `retry_of_run_id` remain schema-reserved
+and unpopulated (§4), and migration **040** now enforces that structurally rather
+than by convention. Three triggers, all scoped to **managed** Runs — those
+carrying `owner_agent_id`, the same discriminator migration 038 already uses:
+
+- a managed Run may not be inserted already carrying reserved values;
+- a Run carrying reserved values may not *become* managed;
+- a managed Run's reserved fields are immutable.
+
+A fail-closed preflight refuses to migrate while any managed row already
+violates the invariant, so a violation is reported rather than silently frozen.
+
+Historical **ownerless** Phase 1 rows keep whatever values they carry and stay
+readable through `domain_store.load_run`. They are not reachable through the
+agent HTTP surface and never were — `_owned_run_row` filters on
+`owner_agent_id` — which is the non-disclosure ownership contract, not something
+these triggers change.
+
+Reopening remains straightforward: a future migration drops or replaces the
+triggers by name, exactly as migration 033 drops and recreates migration 030's
+execution triggers.
+
+---
+
 ## 8. Non-goals
 
 Phase 2 does **not** build:
@@ -724,6 +917,23 @@ this document is pinned by a named test.
 | The event vocabulary agrees across Python and SQLite | §10.9 | `tests/test_audit_vocabulary_drift.py` |
 | Migration 039 preserves every type added through 036 | §10.9 | `test_the_types_added_after_032_survive_the_rebuild` |
 | Every legacy Project is inventoried, provenance not guessed | §5.6 | `tests/test_legacy_project_inventory.py` |
+| All 36 Run status pairs are classified | §7 | `test_every_ordered_run_status_pair_is_classified`, `test_the_matrix_is_exactly_running_to_terminal` |
+| The matrix is the sole Run enforcement path | §7 | `test_complete_run_delegates_every_transition_rule_to_the_matrix`, `test_the_guarded_update_matches_running_only` |
+| A PENDING Run is readable but not completable | §7 | `test_a_pending_run_stays_readable_and_is_not_completable` |
+| Run terminal evidence: required for failed/cancelled, 400 not 409 | §7 | `test_failed_and_cancelled_runs_require_a_stated_reason`, `test_succeeded_and_timed_out_need_no_reason` |
+| Run duration is derived and spans whole days | §7 | `test_duration_is_null_while_running_and_derived_once_complete`, `test_a_run_longer_than_a_day_reports_its_whole_duration` |
+| Concurrent same-key Run creation yields one Run and one event | §4 | `tests/test_run_creation_concurrency.py` |
+| Reserved Run fields stay null on every managed writer | §7 | `tests/test_run_reserved_fields.py` |
+| Migration 040 guards reserved fields and fails closed | §7 | `tests/test_migration_040_run_reserved_fields.py` |
+| The `voscus.*` namespace is closed and service-validated | §7 | `tests/test_run_provenance_metadata.py` |
+| Label values are whole-string matched, so no newline can be stored | §7 | `test_a_label_carrying_a_newline_is_refused_by_the_validator`, `test_a_label_carrying_a_newline_is_refused_over_http` |
+| Failure evidence is readable on every Run body, and only FAILED carries it | §7 | `test_a_failed_run_reports_both_pieces_of_failure_evidence`, `test_no_other_terminal_status_carries_failure_evidence`, `tests/sdk/test_runs_provenance.py` |
+| Provenance is outside idempotency identity, including for pre-change rows | §7 | `test_changing_only_provenance_replays_and_never_rewrites_the_stored_value`, `test_a_run_stored_with_a_pre_change_fingerprint_still_replays` |
+| The SDK owns its version key and invents nothing else | §7 | `tests/sdk/test_runs_provenance.py` |
+| Every terminal Run state refuses a new linked Action, **at all six writers** | §7 | Primitive: `test_no_terminal_run_state_accepts_a_new_link`, `test_the_link_primitive_refuses_a_closed_run_inside_a_transaction`. `/decisions`: `test_the_decisions_route_refuses_every_terminal_run`. Guarded filesystem/shell/git: `test_every_guarded_route_refuses_a_terminal_run_before_dispatch`. AgentRuntime: `test_the_agent_runtime_refuses_to_link_into_a_closed_run` (a real runtime through `execute`, not the link primitive). GitHub gateway: `test_the_github_gateway_refuses_to_link_into_a_run_that_closes_mid_request` (a real `GitHubGateway` over a fake provider client) |
+| A failed/cancelled Run retains its partial history | §7 | `test_a_failed_or_cancelled_run_retains_every_record_made_before_it_ended` |
+| Every Run outcome records one event carrying its status | §10.9 | `test_every_run_outcome_records_one_event_carrying_its_status` |
+| A Run transition and its audit event share one commit | §7 | `test_a_failed_audit_append_rolls_the_run_transition_back` |
 
 Each was verified by mutation: the guarded behavior was broken deliberately
 and the named test observed to fail. A test that has never failed has not
@@ -1330,6 +1540,15 @@ from this table is out of scope, not implicitly guaranteed.**
 | `POST /sessions` replay after the agent's grant is revoked | **Tightened** to `404` (§5.1) — authorization is now resolved before the replay lookup, matching the other three lifecycle methods | `test_a_replay_after_the_grant_is_revoked_is_refused` |
 | Completing a Session with a child Run still open | **Tightened** to `409` for `completed` only (§7) — announced, not compatible | `test_completing_a_session_is_refused_while_a_child_run_is_open` |
 | `failed` / `cancelled` Session completion with no summary | **Tightened** to `400` (§7) — announced, not compatible | `test_failed_and_cancelled_require_a_stated_reason` |
+| Completing a **PENDING** Run | **Tightened** to `409` (§7) — announced, not compatible. The guarded UPDATE previously matched `status IN ('pending','running')` | `test_a_pending_run_stays_readable_and_is_not_completable` |
+| `failed` / `cancelled` Run completion with no summary | **Tightened** to `400` (§7) — announced, not compatible | `test_failed_and_cancelled_runs_require_a_stated_reason` |
+| Unknown `voscus.*` Run metadata key | **Tightened** to `400` (§7) — the namespace is closed; previously stored silently | `test_an_unrecognised_reserved_key_is_refused` |
+| A `voscus.framework` / `voscus.environment` label containing a newline | **Tightened** to `400` — a defect fix. The rule was spelled `^[a-z0-9._-]+$` with `.match()`, and `$` also matches before a *trailing* newline, so `"ci
+"` was stored in a field documented as safe to render unescaped. Embedded and leading newlines were already refused; only the trailing case was open | `test_a_label_carrying_a_newline_is_refused_over_http` |
+| Run response body — **all three** of `POST /sessions/{id}/runs`, `GET /runs/{id}` and `PATCH /runs/{id}` | **Extended** — every one returns `_run_body`, so all three gain `duration_seconds` (derived) plus `failure_code` and `failure_summary` (stored). Additive; no field changes meaning | `test_duration_is_null_while_running_and_derived_once_complete`, `test_a_failed_run_reports_both_pieces_of_failure_evidence`, `test_the_run_creation_response_carries_the_failure_fields_as_null` |
+| SDK `runs.start()` request metadata | **Extended** — also sends `voscus.sdk_version`, excluded from the creation fingerprint so retries across an SDK upgrade still replay | `tests/sdk/test_runs_provenance.py`, `test_changing_only_provenance_replays_and_never_rewrites_the_stored_value` |
+| A Run created before provenance exclusion | Preserved — its exact retry still replays via the normalized stored-intent comparison | `test_a_run_stored_with_a_pre_change_fingerprint_still_replays` |
+| Reserved Run fields on historical **ownerless** rows | Preserved — values kept, readable via `domain_store.load_run`; migration 040 scopes its guards to managed Runs | `test_an_ownerless_historical_run_keeps_its_values_and_stays_loadable` |
 
 Two kinds of evidence are required for the record types, because neither implies
 the other: **row survival** (ids, columns and the hash chain byte-preserved

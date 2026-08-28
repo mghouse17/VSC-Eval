@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from datetime import UTC, datetime
 from typing import Any, Mapping
@@ -24,7 +25,14 @@ from voscus.domain_model.enums import (
     TERMINAL_RUN_STATUSES,
     TERMINAL_SESSION_STATUSES,
 )
-from voscus.domain_model.lifecycle_transitions import validate_session_transition
+from voscus.domain_model.lifecycle_transitions import (
+    validate_run_transition,
+    validate_session_transition,
+)
+from voscus.domain_model.provenance import (
+    validate_provenance_metadata,
+    without_provenance,
+)
 from voscus.domain_model.run import Run
 from voscus.domain_model.session import Session
 
@@ -100,6 +108,37 @@ _OPEN_RUN_STATUSES: tuple[str, ...] = tuple(
 _SUMMARY_REQUIRED_STATUSES: frozenset[SessionStatus] = frozenset(
     {SessionStatus.FAILED, SessionStatus.CANCELLED}
 )
+
+
+# The Run half of the same rule. Kept as its own constant rather than a shared
+# one: the two vocabularies are different enums, and a Session's EXPIRED and a
+# Run's TIMED_OUT are the machine-generated outcomes that legitimately arrive
+# with nothing to say.
+_RUN_SUMMARY_REQUIRED_STATUSES: frozenset[RunStatus] = frozenset(
+    {RunStatus.FAILED, RunStatus.CANCELLED}
+)
+
+
+def _require_run_terminal_evidence(status: RunStatus, summary: str | None) -> None:
+    """Enforce the reason a terminal Run outcome needs to stay meaningful.
+
+    FAILED and CANCELLED require a non-empty summary; SUCCEEDED and TIMED_OUT do
+    not -- a Run that simply finished, or that a timeout ended, has no narrative
+    a caller could honestly supply.
+
+    ``.strip()`` so a single space cannot satisfy the requirement, but ONLY the
+    emptiness check strips: the caller's exact bytes are stored and fingerprinted,
+    because normalizing before hashing would let two different requests replay as
+    one.
+
+    Raises LifecycleError (a DomainModelError -> HTTP 400): a missing required
+    field is a malformed request, not a lifecycle conflict.
+    """
+    if status in _RUN_SUMMARY_REQUIRED_STATUSES and not (summary or "").strip():
+        raise LifecycleError(
+            f"run status {status.value!r} requires a non-empty summary "
+            "stating the reason"
+        )
 
 
 def _require_terminal_evidence(status: SessionStatus, summary: str | None) -> None:
@@ -310,23 +349,24 @@ class SessionRunLifecycleService:
         objective: str, metadata: Mapping[str, Any], operation_key: str,
     ) -> tuple[Run, bool]:
         scope = normalize_project_scope(project_scope)
-        fingerprint = _fingerprint(
-            "start_run", {
-                "session_id": session_id, "objective": objective,
-                "metadata": dict(metadata),
-            },
-        )
+        # Validated HERE, in the service, not only in the route: a direct
+        # SessionRunLifecycleService caller must not be able to write a reserved
+        # key the HTTP surface would have refused.
+        validate_provenance_metadata(metadata)
+        fingerprint = self._run_create_fingerprint(session_id, objective, metadata)
         with immediate_transaction(self._conn):
             project_id = self._resolve_project_id(agent_id, scope)
             session_row = self._owned_session_row(session_id, agent_id, project_id)
             existing = self._conn.execute(
-                """SELECT run_id, create_fingerprint FROM runs
+                """SELECT run_id, session_id, objective, metadata_json,
+                          create_fingerprint
+                   FROM runs
                    WHERE owner_agent_id = ? AND project_scope = ?
                      AND create_idempotency_key = ?""",
                 (agent_id, scope, operation_key),
             ).fetchone()
             if existing is not None:
-                if existing["create_fingerprint"] != fingerprint:
+                if not self._is_same_run_intent(existing, fingerprint):
                     raise LifecycleConflictError("run operation key conflict")
                 run = domain_store.load_run(self._conn, existing["run_id"])
                 assert run is not None
@@ -338,6 +378,13 @@ class SessionRunLifecycleService:
                 project_id=session_row["project_id"], session_id=session_id,
                 run_type="agent_task", status=RunStatus.RUNNING,
                 initiated_by=agent_id, started_at=started, metadata=dict(metadata),
+                # Schema-reserved and deliberately unpopulated
+                # (docs/phase2-scope.md 4). Passed explicitly rather than left to
+                # the dataclass defaults so the intent is visible at the one
+                # managed creation site, and so a future reopening is an edit
+                # here rather than an omission nobody notices. Migration 040
+                # enforces the same invariant structurally.
+                parent_run_id=None, retry_of_run_id=None, sequence_number=None,
             )
             domain_store.insert_run(self._conn, run)
             self._conn.execute(
@@ -417,8 +464,12 @@ class SessionRunLifecycleService:
         self, run_id: str, *, agent_id: str, project_scope: str | None,
         status: RunStatus, summary: str | None, operation_key: str,
     ) -> tuple[Run, str, str | None]:
-        if status not in TERMINAL_RUN_STATUSES:
-            raise LifecycleTransitionError("run completion status is not terminal")
+        # No membership guard here, and none below on the current status. The
+        # transition matrix is the SOLE authority: a non-terminal target is
+        # refused because no state has an edge to one, and a terminal source is
+        # refused because every terminal state has an empty edge set. Keeping a
+        # second copy of those rules here would mean a change to the matrix could
+        # be silently overridden by a stale `if`.
         scope = normalize_project_scope(project_scope)
         fingerprint = _fingerprint(
             "complete_run", {
@@ -440,8 +491,17 @@ class SessionRunLifecycleService:
                 assert run is not None
                 return run, row["objective"], row["summary"]
             current = RunStatus(row["status"])
-            if current in TERMINAL_RUN_STATUSES:
-                raise LifecycleTransitionError("run is already terminal")
+            # Evidence first: a missing required field is a malformed request
+            # (400), not a lifecycle conflict (409), and the two carry different
+            # exception types precisely so the routes cannot collapse them.
+            _require_run_terminal_evidence(status, summary)
+            try:
+                validate_run_transition(current, status)
+            except LifecycleError as exc:
+                # Scoped to THIS call only. Widening the except to the method
+                # body would swallow the evidence error above and turn every 400
+                # into a 409.
+                raise LifecycleTransitionError(str(exc)) from exc
             now = _now()
             failure_code = "reported_failed" if status is RunStatus.FAILED else None
             failure_summary = summary if status is RunStatus.FAILED else None
@@ -450,7 +510,7 @@ class SessionRunLifecycleService:
                        failure_code = ?, failure_summary = ?, summary = ?,
                        completion_idempotency_key = ?, completion_fingerprint = ?
                    WHERE run_id = ? AND owner_agent_id = ? AND project_id = ?
-                     AND status IN ('pending', 'running')""",
+                     AND status = 'running'""",
                 (
                     status.value, now.isoformat(), now.isoformat(), failure_code,
                     failure_summary, summary, operation_key, fingerprint, run_id,
@@ -471,6 +531,46 @@ class SessionRunLifecycleService:
             run = domain_store.load_run(self._conn, run_id)
             assert run is not None
             return run, row["objective"], summary
+
+    @staticmethod
+    def _run_create_fingerprint(
+        session_id: str, objective: str | None, metadata: Mapping[str, Any],
+    ) -> str:
+        """The creation fingerprint, with reserved provenance excluded.
+
+        Provenance does not participate in idempotency identity, so a retry
+        issued after an SDK upgrade must replay rather than conflict. Excluding
+        by explicit key (``without_provenance``) rather than by prefix keeps
+        that rule independent of the one that refuses unknown reserved keys.
+        """
+        return _fingerprint(
+            "start_run", {
+                "session_id": session_id, "objective": objective,
+                "metadata": without_provenance(metadata),
+            },
+        )
+
+    def _is_same_run_intent(self, existing: sqlite3.Row, fingerprint: str) -> bool:
+        """Whether a stored Run represents the same creation intent.
+
+        Two tiers, because the fingerprint ALGORITHM changed when provenance was
+        excluded from it. A Run created before that change stored a fingerprint
+        computed over its full metadata; if it happened to carry a recognised
+        ``voscus.*`` key, the same retry now normalizes that key away and
+        produces a different hash. Comparing only the stored value would answer
+        409 to a request that is byte-for-byte the one that created the row --
+        breaking replay for records that already exist.
+
+        So: accept a direct match, otherwise recompute the NORMALIZED
+        fingerprint from the stored row's own intent and compare that. The row
+        is never rewritten either way; provenance is first-write-wins.
+        """
+        if existing["create_fingerprint"] == fingerprint:
+            return True
+        stored_metadata = json.loads(existing["metadata_json"] or "{}")
+        return self._run_create_fingerprint(
+            existing["session_id"], existing["objective"], stored_metadata,
+        ) == fingerprint
 
     @staticmethod
     def _is_exact_replay(

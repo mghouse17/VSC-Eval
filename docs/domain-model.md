@@ -1000,6 +1000,29 @@ reachability: `domain_store.insert_run` accepts `pending`, and
 `test_no_phase2_path_produces_pending_but_the_value_stays_reserved` constructs
 exactly such a Run to prove the value stays readable.
 
+The matrix is now explicit and enforced by
+`voscus.domain_model.lifecycle_transitions.ALLOWED_RUN_TRANSITIONS`, which is the
+sole authority — `complete_run` keeps no membership guards of its own:
+
+```
+running ──▶ succeeded | failed | cancelled | timed_out
+pending ──▶ (nothing)
+terminal ─▶ (nothing, including itself)
+```
+
+`pending` therefore has no modeled outgoing transition **and none is enforced**:
+completing a PENDING Run returns `409`, where the guarded UPDATE previously
+matched `status IN ('pending','running')` and allowed it. Terminal states are
+never reopened; re-asserting a settled outcome under a new idempotency key is a
+new request and is refused, while an exact replay on the original key is a
+separate question answered before the matrix is consulted.
+
+`failed` and `cancelled` additionally require a non-empty summary; `succeeded`
+and `timed_out` do not. Duration is derived from `started_at`/`completed_at` and
+never stored. `sequence_number`, `parent_run_id` and `retry_of_run_id` stay
+reserved, enforced on managed Runs by migration 040. See
+`docs/phase2-scope.md` §7.
+
 `completed_at` is required iff status ∈ {succeeded, failed, cancelled,
 timed_out} (`TERMINAL_RUN_STATUSES`) and forbidden otherwise.
 `failure_code`/`failure_summary` are required iff status is `failed`, and

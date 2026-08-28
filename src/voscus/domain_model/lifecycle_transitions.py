@@ -1,7 +1,7 @@
-"""Canonical Project and Session status transition matrices.
+"""Canonical Project, Session and Run status transition matrices.
 
-The single static authority for which Project and Session status changes are
-permitted, mirroring what
+The single static authority for which Project, Session and Run status changes
+are permitted, mirroring what
 :mod:`voscus.domain_model.execution_transitions` already does for Executions.
 This module is pure (no I/O, no wall-clock reads); the service layer
 (:class:`voscus.db.lifecycle_service.SessionRunLifecycleService`,
@@ -27,18 +27,22 @@ from __future__ import annotations
 from types import MappingProxyType
 
 from voscus.domain_model.common import LifecycleError
-from voscus.domain_model.enums import ProjectStatus, SessionStatus
+from voscus.domain_model.enums import ProjectStatus, RunStatus, SessionStatus
 
 __all__ = [
     "ALLOWED_PROJECT_TRANSITIONS",
+    "ALLOWED_RUN_TRANSITIONS",
     "ALLOWED_SESSION_TRANSITIONS",
     "is_allowed_project_transition",
+    "is_allowed_run_transition",
     "is_allowed_session_transition",
     "validate_project_transition",
+    "validate_run_transition",
     "validate_session_transition",
 ]
 
 _P = ProjectStatus
+_R = RunStatus
 _S = SessionStatus
 
 # Archiving is retention, not deletion (docs/domain-model.md 15.1). There is no
@@ -88,6 +92,43 @@ ALLOWED_SESSION_TRANSITIONS: MappingProxyType[SessionStatus, frozenset[SessionSt
 )
 
 
+# Every edge in the Run state machine, and the SOLE authority on them: unlike
+# the earlier shape, ``complete_run`` carries no membership guards of its own,
+# so a mutation to this table is a mutation to the enforced behaviour.
+#
+#   - Runs are created directly RUNNING by
+#     ``SessionRunLifecycleService.start_run`` (docs/phase2-scope.md 7), so
+#     RUNNING is the only state with outgoing edges.
+#   - PENDING has NO outgoing edge, matching Sessions. PENDING remains a legal
+#     compatibility value: migration 027 did not convert migrated records to
+#     PENDING, and no managed Phase 2 lifecycle writer emits it. Readers must
+#     continue to accept it, but it has no modeled outgoing transition.
+#
+#     This CHANGES shipped behaviour -- the old guarded UPDATE matched
+#     ``status IN ('pending', 'running')``, so a PENDING Run could be completed.
+#     It is announced in docs/phase2-scope.md 12. The record such a completion
+#     produced was already unreadable through the SDK (no ``started_at``), so
+#     nothing usable is stranded.
+#   - Terminal states have no outgoing edges, including to themselves. A Run is
+#     never reopened; re-asserting a settled outcome under a NEW key is a new
+#     request and is refused. An exact replay is a different question, answered
+#     before this table is consulted.
+ALLOWED_RUN_TRANSITIONS: MappingProxyType[RunStatus, frozenset[RunStatus]] = (
+    MappingProxyType(
+        {
+            _R.PENDING: frozenset(),
+            _R.RUNNING: frozenset(
+                {_R.SUCCEEDED, _R.FAILED, _R.CANCELLED, _R.TIMED_OUT}
+            ),
+            _R.SUCCEEDED: frozenset(),
+            _R.FAILED: frozenset(),
+            _R.CANCELLED: frozenset(),
+            _R.TIMED_OUT: frozenset(),
+        }
+    )
+)
+
+
 def is_allowed_project_transition(current: ProjectStatus, target: ProjectStatus) -> bool:
     """Return True if current -> target is a permitted Project transition."""
     return target in ALLOWED_PROJECT_TRANSITIONS[current]
@@ -121,4 +162,22 @@ def validate_session_transition(current: SessionStatus, target: SessionStatus) -
     if not is_allowed_session_transition(current, target):
         raise LifecycleError(
             f"session transition {current.value!r} -> {target.value!r} is not permitted"
+        )
+
+
+def is_allowed_run_transition(current: RunStatus, target: RunStatus) -> bool:
+    """Return True if current -> target is a permitted Run transition."""
+    return target in ALLOWED_RUN_TRANSITIONS[current]
+
+
+def validate_run_transition(current: RunStatus, target: RunStatus) -> None:
+    """Raise LifecycleError unless current -> target is permitted."""
+    if not isinstance(current, RunStatus) or not isinstance(target, RunStatus):
+        raise LifecycleError(
+            "transition endpoints must be RunStatus values, got "
+            f"{type(current).__name__!r} -> {type(target).__name__!r}"
+        )
+    if not is_allowed_run_transition(current, target):
+        raise LifecycleError(
+            f"run transition {current.value!r} -> {target.value!r} is not permitted"
         )

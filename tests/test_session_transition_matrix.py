@@ -549,7 +549,11 @@ def test_abnormal_termination_is_permitted_with_an_open_child_run(terminal):
         "SELECT status FROM runs WHERE run_id = ?", (run.get_json()["run_id"],),
     ).fetchone()["status"] == "running"
     closed = client.patch(
-        f"/runs/{run.get_json()['run_id']}", json={"status": "cancelled"},
+        # Cancelling a Run now requires a stated reason (phase2-scope.md 7).
+        # Supplied so this stays a test about Session cascade rather than about
+        # Run evidence, which has its own coverage.
+        f"/runs/{run.get_json()['run_id']}",
+        json={"status": "cancelled", "summary": "session ended first"},
         headers=_headers(f"abnormal-close-{terminal}"),
     )
     assert closed.status_code == 200, closed.get_json()
