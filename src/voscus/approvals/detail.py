@@ -19,6 +19,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
+from voscus.domain_model.common import format_utc
 from voscus.approvals.expiration import expiration_fields
 from voscus.approvals.summary import ApprovalSummaryContext, ApprovalSummaryFormatter
 from voscus.db.domain_store import load_approval, load_decision
@@ -111,7 +112,10 @@ def _history(conn: sqlite3.Connection, escalation_id: str) -> list[dict[str, Any
             "event": row["event_type"],
             "actor": row["actor_id"],
             "actor_type": row["actor_type"],
-            "timestamp": row["created_at"],
+            # audit_log.created_at is a DEFAULT CURRENT_TIMESTAMP column, so the
+            # stored value is space-separated and offset-less; the timeline this
+            # feeds must speak the one canonical form like every other response.
+            "timestamp": format_utc(row["created_at"], name="created_at"),
             "note": note,
         })
     return events
@@ -218,8 +222,8 @@ def compose_approval_detail(  # pylint: disable=too-many-locals
             "connector": target_system,
             "action_type": engine_action.get("action_type"),
             "target": target_resource,
-            "created_at": approval.requested_at.isoformat(),
-            "expires_at": approval.expires_at.isoformat() if approval.expires_at else None,
+            "created_at": format_utc(approval.requested_at),
+            "expires_at": format_utc(approval.expires_at),
         },
         "requesting_agent": {
             "agent_name": engine_action.get("agent_id"),

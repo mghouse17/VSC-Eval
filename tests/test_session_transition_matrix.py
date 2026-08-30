@@ -504,9 +504,16 @@ def test_completing_a_session_is_refused_while_a_child_run_is_open(open_status, 
 
         # Closing the Run unblocks the Session.
         with conn:
+            # Stamped "now" in canonical form rather than a fixed past
+            # constant. Migration 041 refuses a completed_at that precedes
+            # started_at, and equally refuses a terminal status carrying no
+            # completed_at -- which a PENDING child (started_at IS NULL) would
+            # hit if the value were copied from its own start.
             conn.execute(
-                "UPDATE runs SET status = 'succeeded', completed_at = ? WHERE run_id = ?",
-                ("2026-01-01T00:00:00+00:00", run_id),
+                "UPDATE runs SET status = 'succeeded', "
+                "completed_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') "
+                "WHERE run_id = ?",
+                (run_id,),
             )
         completed, _ = service.complete_session(
             session.session_id, agent_id="agent-1", project_scope="child",

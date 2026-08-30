@@ -18,6 +18,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from voscus.domain_model.common import (
+    format_utc,
     CURRENT_SCHEMA_VERSION,
     MAX_METADATA_BYTES,
     DomainModelError,
@@ -328,7 +329,11 @@ class Execution(JsonSerializable):
 
     def to_dict(self) -> dict[str, Any]:
         def _iso(value: datetime | None) -> str | None:
-            return value.isoformat() if value else None
+            # format_utc, not isoformat: an aware non-UTC value would otherwise
+            # be serialized on its own offset, and this dict feeds both the API
+            # response and the persisted row. Identical output for the UTC values
+            # every server writer produces; correct for anything else.
+            return format_utc(value)
 
         return {
             "execution_id": self.execution_id,
@@ -363,7 +368,7 @@ class Execution(JsonSerializable):
                 dict(self.observed_effects) if self.observed_effects is not None else None
             ),
             "metadata": dict(self.metadata),
-            "created_at": self.created_at.isoformat(),
+            "created_at": format_utc(self.created_at),
         }
 
     @classmethod

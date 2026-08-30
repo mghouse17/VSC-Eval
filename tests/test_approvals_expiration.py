@@ -12,18 +12,20 @@ from voscus.approvals.expiration import expiration_fields, is_expired
 from voscus.db.errors import ApprovalExpiredError
 from voscus.db.service import DatabaseService
 from voscus.db.store import expire_escalation_if_due
+from uuid import uuid4
+
 from tests.agent_runtime_support import new_conn
-from tests.approvals_support import headers, make_app, seed
+from tests.factories import make_action, make_policy_set
+from voscus.engine.orchestrator import evaluate_action
+from tests.approvals_support import headers, make_app, seed, seed_at
 
 
-def _backdate(conn, escalation_id: str) -> None:
-    """Move the escalation fully into the past so it is due (created_at <= expires_at)."""
-    conn.execute(
-        "UPDATE escalations SET created_at='2000-01-01 00:00:00', "
-        "expires_at='2000-01-01 00:05:00' WHERE escalation_id=?",
-        (escalation_id,),
+def _seed_past_due(svc, workspace: Path) -> str:
+    """A pending approval raised in 2000 with a deadline that has long passed."""
+    return seed_at(
+        svc, workspace,
+        created_at="2000-01-01 00:00:00", expires_at="2000-01-01 00:05:00",
     )
-    conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -70,8 +72,7 @@ def test_ttl_configured_stamps_and_surfaces(tmp_path: Path):
 def test_past_due_expires_lazily_and_blocks_approve(tmp_path: Path):
     app = make_app(ttl=300)
     svc = app.config["VOSCUS_DB_SERVICE"]
-    eid = seed(svc, tmp_path)
-    _backdate(svc.connection, eid)
+    eid = _seed_past_due(svc, tmp_path)
 
     # GET triggers the lazy sweep -> the row is now expired.
     detail = app.test_client().get(f"/approvals/{eid}", headers=headers()).get_json()
@@ -91,8 +92,7 @@ def test_past_due_expires_lazily_and_blocks_approve(tmp_path: Path):
 def test_expiry_records_single_audit_event_and_keeps_chain_valid(tmp_path: Path):
     app = make_app(ttl=300)
     svc = app.config["VOSCUS_DB_SERVICE"]
-    eid = seed(svc, tmp_path)
-    _backdate(svc.connection, eid)
+    eid = _seed_past_due(svc, tmp_path)
     # Two GETs; the sweep must record exactly one approval_expired event (idempotent CAS).
     app.test_client().get(f"/approvals/{eid}", headers=headers())
     app.test_client().get(f"/approvals/{eid}", headers=headers())
@@ -107,8 +107,7 @@ def test_expiry_records_single_audit_event_and_keeps_chain_valid(tmp_path: Path)
 def test_service_approve_of_past_due_raises_expired(tmp_path: Path):
     conn = new_conn(tmp_path)
     svc = DatabaseService(conn, approval_ttl_seconds=300)
-    eid = seed(svc, tmp_path)
-    _backdate(conn, eid)
+    eid = _seed_past_due(svc, tmp_path)
     with pytest.raises(ApprovalExpiredError):
         svc.resolve_approval(approval_id=eid, outcome="approved", reason="x")
 
@@ -144,8 +143,7 @@ def test_remaining_seconds_floors_at_zero():
 def test_waiter_expires_and_raises(tmp_path: Path):
     conn = new_conn(tmp_path)
     svc = DatabaseService(conn, approval_ttl_seconds=300)
-    eid = seed(svc, tmp_path)
-    _backdate(conn, eid)
+    eid = _seed_past_due(svc, tmp_path)
     # The waiter's own lazy sweep must flip the row to EXPIRED and raise (no operator).
     with pytest.raises(ExecutionExpiredError):
         ApprovalWaiter(conn).wait(eid, timeout=5, poll_interval=1)

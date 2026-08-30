@@ -1243,15 +1243,21 @@ def test_resolve_approval_fails_when_persisted_status_is_inconsistent(conn, svc,
 def test_resolve_approval_fails_when_resolved_at_is_missing(conn, svc, monkeypatch, approval_escalation):
     escalation_id, _, _ = approval_escalation
     audit_ids_before = _audit_ids(conn)
-    real_resolve_escalation = store_module.resolve_escalation
 
     def _fake_resolve(conn_arg, escalation_id_arg, status, human_review=None):
-        audit_id = real_resolve_escalation(conn_arg, escalation_id_arg, status, human_review=human_review)
+        # The corrupt row is produced by a writer that resolved the escalation
+        # and never stamped it -- reached in one step straight from 'pending'.
+        # The previous shape (resolve properly, then blank resolved_at) is now
+        # refused by migration 041's write-once guard, and rightly so: that is
+        # rewriting a recorded resolution, not failing to record one. The
+        # service's defensive check still matters, because a pre-041 database
+        # can hold exactly this row, so it keeps being exercised here.
         conn_arg.execute(
-            "UPDATE escalations SET resolved_at = NULL WHERE escalation_id = ?",
-            (escalation_id_arg,),
+            "UPDATE escalations SET status = ?, resolved_at = NULL "
+            "WHERE escalation_id = ? AND status = 'pending'",
+            (status, escalation_id_arg),
         )
-        return audit_id
+        return "audit-id-placeholder"
 
     monkeypatch.setattr(service_module, "resolve_escalation", _fake_resolve)
     with pytest.raises(DatabaseError, match="timestamp is missing"):
@@ -1391,8 +1397,15 @@ _COLUMN_INDEX_DEPENDENCIES = {
 # Likewise for triggers whose body names the column. Migration 030 freezes a
 # consumed approval authorization by comparing EVERY escalations column, so it
 # references the whole row by design.
+# A column may be referenced by more than one trigger, so the value is a
+# sequence: migration 041 added escalations_resolved_at_is_write_once alongside
+# the pre-existing authorization guard, and SQLite refuses to drop a column any
+# live trigger still names.
 _COLUMN_TRIGGER_DEPENDENCIES = {
-    ("escalations", "resolved_at"): "escalations_consumed_authorization_is_immutable",
+    ("escalations", "resolved_at"): (
+        "escalations_consumed_authorization_is_immutable",
+        "escalations_resolved_at_is_write_once",
+    ),
 }
 
 
@@ -1408,8 +1421,7 @@ def test_is_schema_current_false_when_required_column_is_missing(table, column):
     dependent_index = _COLUMN_INDEX_DEPENDENCIES.get((table, column))
     if dependent_index:
         c.execute(f"DROP INDEX {dependent_index}")
-    dependent_trigger = _COLUMN_TRIGGER_DEPENDENCIES.get((table, column))
-    if dependent_trigger:
+    for dependent_trigger in _COLUMN_TRIGGER_DEPENDENCIES.get((table, column), ()):
         c.execute(f"DROP TRIGGER {dependent_trigger}")
     c.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
     assert is_schema_current(c) is False

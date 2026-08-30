@@ -12,6 +12,8 @@ import math
 from datetime import datetime, timezone
 from typing import Any
 
+from voscus.domain_model.common import format_utc
+
 __all__ = ["expiration_fields", "is_expired"]
 
 
@@ -49,8 +51,10 @@ def expiration_fields(
         delta = (_as_utc(expires_at) - now).total_seconds()
         remaining = max(0, math.floor(delta))
     return {
-        "created_at": _as_utc(created_at).isoformat() if created_at is not None else None,
-        "expires_at": _as_utc(expires_at).isoformat() if expires_at is not None else None,
+        # format_utc, not a second private converter: _as_utc stays for the
+        # arithmetic above, but serialization has exactly one owner.
+        "created_at": format_utc(created_at),
+        "expires_at": format_utc(expires_at),
         "remaining_seconds": remaining,
         "expired": is_expired(status, expires_at, now=now),
     }

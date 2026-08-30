@@ -1076,6 +1076,54 @@ No lifecycle. Decision is immutable from construction (§11 "Reevaluation").
 
 ---
 
+### Identity and time — the invariants a read model depends on
+
+Cross-references `docs/phase2-scope.md` §7b, which carries the full contract.
+Recorded here because these are properties of the domain model itself, not of one
+API surface.
+
+**Identity.** Every entity — Project, Session, Run, Action, action relationship,
+Decision, Approval, Execution — has exactly one canonical identifier, minted by
+the server and immutable for the life of the record. Identifiers are **opaque
+strings**: the current generators (uuid7, and uuid4 for `decision_id` and
+`escalation_id`) are a historical fact about when each writer was built, never a
+format anything may parse or validate against. Phase 1 identifiers are preserved
+as they are; conforming them to a newer shape would break references callers
+already hold.
+
+`approval_id` is the API and domain name for the persisted `escalation_id` —
+one durable identifier, two names by layer, and no `approvals` table.
+
+**Time.** Every timestamp is a UTC instant. New ones are written by server or
+database code; a caller-supplied lifecycle timestamp is refused rather than
+recorded. `Action.timestamp` is the one timestamp a caller *does* supply, and it
+is never treated as evidence of when anything happened — `actions.created_at`,
+written by the database, is.
+
+The wire form is ISO 8601 with an explicit `+00:00`; `Z` is accepted on input
+and never emitted. Comparisons between stored timestamps normalize first, because
+the schema holds two shapes: values written explicitly by a service carry an
+offset, while columns filled by SQLite's `DEFAULT CURRENT_TIMESTAMP` do not.
+Once two such values share a date prefix, text order inverts them — `' '` sorts
+before `'T'` — so any comparison done as strings silently ranks a later instant
+lower.
+
+**What cannot move** (migration 041): an identifier; a `created_at`, on every
+entity; a `started_at`, in any direction including to null; a terminal timestamp
+once written. A terminal status and its terminal timestamp must agree in both
+directions, so a "completed" Session always has an end and an "active" one never
+does. Ordering is enforced when a row is inserted as well as when it is updated,
+and a value the database cannot read as a time is refused rather than stored.
+
+Sessions and Runs express cancellation and expiry as `status` plus that single
+terminal timestamp rather than as `cancelled_at` / `expired_at` columns, which
+would be a second value free to contradict the first. `executions` keeps
+per-outcome columns because its terminal vocabulary is genuinely richer.
+
+**`last_activity_at`** is derived from committed records, never stored and never
+supplied. Its full source list, exclusions and monotonicity guarantee are in
+`docs/phase2-scope.md` §7b.
+
 ## 16. Compatibility policy
 
 - **Phase 0 payloads remain fully compatible.** No Phase 0 request/response

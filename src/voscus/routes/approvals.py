@@ -31,7 +31,7 @@ from voscus.db.errors import (
     ApprovalValidationError,
 )
 from voscus.db.store import DatabaseError
-from voscus.domain_model.common import DomainModelError, parse_timestamp
+from voscus.domain_model.common import DomainModelError, format_utc, parse_timestamp
 from voscus.routes.support import (
     authorize_admin,
     inject_request_id,
@@ -119,9 +119,15 @@ def _list_item(row: dict[str, Any], *, now) -> dict[str, Any]:
         "reviewer": row["reviewer"],
         "review_outcome": row["review_outcome"],
         "reason": row["reason"],
-        "requested_at": row["created_at"],
-        "responded_at": row["resolved_at"],
-        "expires_at": row["expires_at"],
+        # format_utc, not the raw column: escalations.created_at is written by
+        # SQLite's DEFAULT CURRENT_TIMESTAMP, which stores 'YYYY-MM-DD HH:MM:SS'
+        # -- space-separated and carrying NO offset. Emitting that verbatim gave
+        # clients a naive timestamp they had to guess the zone for, on the same
+        # response whose `expiration` block was already computed from the parsed
+        # UTC instant. One canonical form now, from one helper.
+        "requested_at": format_utc(row["created_at"], name="created_at"),
+        "responded_at": format_utc(row["resolved_at"], name="resolved_at"),
+        "expires_at": format_utc(row["expires_at"], name="expires_at"),
         "action_type": row["action_type"],
         "decision": row["decision"],
         "agent_id": row["agent_id"],

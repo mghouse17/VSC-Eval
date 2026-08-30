@@ -17,6 +17,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from voscus.domain_model.common import (
+    format_utc,
     CURRENT_SCHEMA_VERSION,
     MAX_METADATA_BYTES,
     DomainModelError,
@@ -202,9 +203,9 @@ class Approval(JsonSerializable):
             "review_outcome": self.review_outcome,
             "reason": self.reason,
             "conditions": dict(self.conditions) if self.conditions is not None else None,
-            "requested_at": self.requested_at.isoformat(),
-            "responded_at": self.responded_at.isoformat() if self.responded_at else None,
-            "expires_at": self.expires_at.isoformat() if self.expires_at else None,
+            "requested_at": format_utc(self.requested_at),
+            "responded_at": format_utc(self.responded_at),
+            "expires_at": format_utc(self.expires_at),
             "metadata": dict(self.metadata),
         }
 

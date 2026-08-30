@@ -463,13 +463,15 @@ def test_a_run_longer_than_a_day_reports_its_whole_duration(tmp_path):
         )
         conn.commit()
 
-        started = datetime(2026, 1, 1, tzinfo=UTC)
+        # The span is built by moving the END forward, never the start back:
+        # migration 041 makes started_at immutable, and a test that rewrote it
+        # would be asserting against a row production can no longer produce.
+        started = domain_store.load_run(conn, run.run_id).started_at
         finished = started + timedelta(hours=25, seconds=30)
         with conn:
             conn.execute(
-                "UPDATE runs SET started_at = ?, completed_at = ?, status = 'succeeded' "
-                "WHERE run_id = ?",
-                (started.isoformat(), finished.isoformat(), run.run_id),
+                "UPDATE runs SET completed_at = ?, status = 'succeeded' WHERE run_id = ?",
+                (finished.isoformat(), run.run_id),
             )
 
         from voscus.routes.lifecycle import _run_duration_seconds

@@ -41,6 +41,10 @@ class Run:  # pylint: disable=too-many-instance-attributes
     # historical Run was unreadable through the SDK entirely.
     started_at: datetime | None = None
     completed_at: datetime | None = None
+        # Derived server-side from committed Voscus records -- never sent by
+        # the caller and never computed here. Optional with a None default so a
+        # response from a server predating the field still parses.
+    last_activity_at: datetime | None = None
     summary: str | None = None
     # Explicit failure evidence, populated by the server only for FAILED. Both
     # default to None so a response from an older server -- which omits them
@@ -80,6 +84,9 @@ class Run:  # pylint: disable=too-many-instance-attributes
             status=parse_enum(RunStatus, data.get("status"), field="status"),
             started_at=parse_datetime(data.get("started_at"), field="started_at"),
             completed_at=parse_datetime(data.get("completed_at"), field="completed_at"),
+            last_activity_at=parse_datetime(
+                data.get("last_activity_at"), field="last_activity_at",
+            ),
             summary=summary, failure_code=failure["failure_code"],
             failure_summary=failure["failure_summary"],
             metadata=dict(metadata), meta=meta,

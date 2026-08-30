@@ -11,6 +11,7 @@ from typing import Any, Mapping
 from voscus.db import domain_store
 from voscus.db.operation_ledger import normalize_project_scope
 from voscus.db.errors import HierarchyIncompleteError, HierarchyMismatchError
+from voscus.db.last_activity import run_last_activity_at, session_last_activity_at
 from voscus.db.project_service import ProjectNotFoundError, ProjectService
 from voscus.db.serialization import dumps_json
 from voscus.db.store import append_audit_event
@@ -413,6 +414,25 @@ class SessionRunLifecycleService:
         run = domain_store.load_run(self._conn, run_id)
         assert run is not None
         return run, row["objective"], row["summary"]
+
+    # ---------------------------------------------------------------- activity
+    #
+    # Thin wrappers, deliberately. The derivation itself lives in
+    # voscus.db.last_activity so its trust rules -- which records count, which
+    # are merely operational, why the comparison is by parsed instant -- are
+    # stated in one reviewable place instead of being spread across the service.
+    #
+    # Neither method authorizes. They are called from inside the
+    # ownership-filtered reads below, after the caller has already been proven
+    # entitled to the row, so they can never widen what a caller can see.
+
+    def last_activity_for_session(self, session_id: str) -> datetime | None:
+        """Latest trusted activity for a Session and all of its Runs."""
+        return session_last_activity_at(self._conn, session_id)
+
+    def last_activity_for_run(self, run_id: str) -> datetime | None:
+        """Latest trusted activity for one Run."""
+        return run_last_activity_at(self._conn, run_id)
 
     def resolve_hierarchy(  # pylint: disable=too-many-arguments
         self, *, agent_id: str, project_scope: str | None,

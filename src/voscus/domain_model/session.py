@@ -16,6 +16,7 @@ from typing import Any, Mapping
 
 from voscus.domain_model.action import ActorRef
 from voscus.domain_model.common import (
+    format_utc,
     CURRENT_SCHEMA_VERSION,
     MAX_METADATA_BYTES,
     DomainModelError,
@@ -146,12 +147,12 @@ class Session(JsonSerializable):
             "actor": self.actor.to_dict(),
             "source": self.source,
             "status": self.status.value,
-            "started_at": self.started_at.isoformat(),
-            "ended_at": self.ended_at.isoformat() if self.ended_at else None,
+            "started_at": format_utc(self.started_at),
+            "ended_at": format_utc(self.ended_at),
             "failure_code": self.failure_code,
             "failure_summary": self.failure_summary,
             "metadata": dict(self.metadata),
-            "created_at": self.created_at.isoformat(),
+            "created_at": format_utc(self.created_at),
         }
 
     @classmethod

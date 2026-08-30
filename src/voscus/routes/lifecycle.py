@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime
 from typing import Any
 
 from flask import Blueprint, current_app, jsonify, request
@@ -16,7 +17,7 @@ from voscus.db.lifecycle_service import (
     SessionRunLifecycleService,
 )
 from voscus.db.operation_ledger import ReservedScopeError, normalize_project_scope
-from voscus.domain_model.common import DomainModelError, LifecycleError
+from voscus.domain_model.common import DomainModelError, LifecycleError, format_utc
 from voscus.domain_model.provenance import (
     ProvenanceValidationError,
     validate_provenance_metadata,
@@ -112,13 +113,20 @@ def _metadata(data: dict[str, Any]) -> dict[str, Any]:
     return dict(value)
 
 
-def _session_body(session, summary: str | None, request_id: str) -> dict[str, Any]:
+def _session_body(
+    session, summary: str | None, request_id: str, *,
+    last_activity_at: datetime | None = None,
+) -> dict[str, Any]:
     return {
         "session_id": session.session_id,
         "agent_name": session.actor.agent_name or session.actor.actor_id,
         "status": session.status.value,
-        "started_at": session.started_at.isoformat(),
-        "completed_at": session.ended_at.isoformat() if session.ended_at else None,
+        "started_at": format_utc(session.started_at),
+        "completed_at": format_utc(session.ended_at),
+        # Derived from committed Voscus records, never reported by the caller:
+        # see voscus.db.last_activity for what counts and what deliberately
+        # does not. Null only when the entity has no activity at all.
+        "last_activity_at": format_utc(last_activity_at),
         "failure_code": session.failure_code,
         "failure_summary": session.failure_summary,
         "summary": summary,
@@ -142,12 +150,16 @@ def _run_duration_seconds(run) -> float | None:
     return (run.completed_at - run.started_at).total_seconds()
 
 
-def _run_body(run, objective: str, summary: str | None, request_id: str) -> dict[str, Any]:
+def _run_body(
+    run, objective: str, summary: str | None, request_id: str, *,
+    last_activity_at: datetime | None = None,
+) -> dict[str, Any]:
     return {
         "run_id": run.run_id, "session_id": run.session_id,
         "objective": objective, "status": run.status.value,
-        "started_at": run.started_at.isoformat() if run.started_at else None,
-        "completed_at": run.completed_at.isoformat() if run.completed_at else None,
+        "started_at": format_utc(run.started_at),
+        "completed_at": format_utc(run.completed_at),
+        "last_activity_at": format_utc(last_activity_at),
         "duration_seconds": _run_duration_seconds(run),
         "summary": summary,
         # Explicit failure evidence. Both are stored on the row and both were
@@ -227,7 +239,10 @@ def start_session():
     except (LifecycleConflictError, LifecycleNotFoundError, LifecycleTransitionError,
             DomainModelError, _BadRequest, ValueError, sqlite3.Error) as exc:
         return _error(exc, request_id)
-    response = jsonify(_session_body(session, None, request_id))
+    response = jsonify(_session_body(
+        session, None, request_id,
+        last_activity_at=service.last_activity_for_session(session.session_id),
+    ))
     response.status_code = 201 if created else 200
     response.headers["Location"] = f"/sessions/{session.session_id}"
     return response
@@ -239,13 +254,17 @@ def get_session(session_id: str):
     if context_error is not None:
         return context_error
     assert request_id is not None and agent_id is not None
+    service = current_app.config["VOSCUS_LIFECYCLE_SERVICE"]
     try:
-        session, summary = current_app.config["VOSCUS_LIFECYCLE_SERVICE"].get_session_for_agent(
+        session, summary = service.get_session_for_agent(
             session_id, agent_id=agent_id, project_scope=scope,
         )
     except (LifecycleNotFoundError, DomainModelError, sqlite3.Error) as exc:
         return _error(exc, request_id)
-    return jsonify(_session_body(session, summary, request_id)), 200
+    return jsonify(_session_body(
+        session, summary, request_id,
+        last_activity_at=service.last_activity_for_session(session.session_id),
+    )), 200
 
 
 @lifecycle_blueprint.patch("/sessions/<session_id>")
@@ -263,6 +282,7 @@ def complete_session(session_id: str):
     if data_error is not None:
         return data_error
     assert data is not None and key is not None
+    service = current_app.config["VOSCUS_LIFECYCLE_SERVICE"]
     try:
         status = SessionStatus(_required_string(data, "status"))
         summary = data.get("summary")
@@ -270,16 +290,17 @@ def complete_session(session_id: str):
             raise _BadRequest("summary must be a string or null")
         if isinstance(summary, str) and len(summary) > 4096:
             raise _BadRequest("summary must not exceed 4096 characters")
-        session, stored_summary = current_app.config[
-            "VOSCUS_LIFECYCLE_SERVICE"
-        ].complete_session(
+        session, stored_summary = service.complete_session(
             session_id, agent_id=agent_id, project_scope=scope,
             status=status, summary=summary, operation_key=key,
         )
     except (LifecycleConflictError, LifecycleNotFoundError, LifecycleTransitionError,
             DomainModelError, _BadRequest, ValueError, sqlite3.Error) as exc:
         return _error(exc, request_id)
-    return jsonify(_session_body(session, stored_summary, request_id)), 200
+    return jsonify(_session_body(
+        session, stored_summary, request_id,
+        last_activity_at=service.last_activity_for_session(session.session_id),
+    )), 200
 
 
 @lifecycle_blueprint.post("/sessions/<session_id>/runs")
@@ -315,7 +336,10 @@ def start_run(session_id: str):  # pylint: disable=too-many-locals
     except (LifecycleConflictError, LifecycleNotFoundError, LifecycleTransitionError,
             DomainModelError, _BadRequest, ValueError, sqlite3.Error) as exc:
         return _error(exc, request_id)
-    response = jsonify(_run_body(run, objective, summary, request_id))
+    response = jsonify(_run_body(
+        run, objective, summary, request_id,
+        last_activity_at=service.last_activity_for_run(run.run_id),
+    ))
     response.status_code = 201 if created else 200
     response.headers["Location"] = f"/runs/{run.run_id}"
     return response
@@ -327,17 +351,21 @@ def get_run(run_id: str):
     if context_error is not None:
         return context_error
     assert request_id is not None and agent_id is not None
+    service = current_app.config["VOSCUS_LIFECYCLE_SERVICE"]
     try:
-        run, objective, summary = current_app.config[
-            "VOSCUS_LIFECYCLE_SERVICE"
-        ].get_run_for_agent(run_id, agent_id=agent_id, project_scope=scope)
+        run, objective, summary = service.get_run_for_agent(
+            run_id, agent_id=agent_id, project_scope=scope,
+        )
     except (LifecycleNotFoundError, DomainModelError, sqlite3.Error) as exc:
         return _error(exc, request_id)
-    return jsonify(_run_body(run, objective, summary, request_id)), 200
+    return jsonify(_run_body(
+        run, objective, summary, request_id,
+        last_activity_at=service.last_activity_for_run(run.run_id),
+    )), 200
 
 
 @lifecycle_blueprint.patch("/runs/<run_id>")
-def complete_run(run_id: str):
+def complete_run(run_id: str):  # pylint: disable=too-many-locals
     request_id, agent_id, scope, context_error = _context()
     if context_error is not None:
         return context_error
@@ -351,6 +379,7 @@ def complete_run(run_id: str):
     if data_error is not None:
         return data_error
     assert data is not None and key is not None
+    service = current_app.config["VOSCUS_LIFECYCLE_SERVICE"]
     try:
         status = RunStatus(_required_string(data, "status"))
         summary = data.get("summary")
@@ -358,13 +387,14 @@ def complete_run(run_id: str):
             raise _BadRequest("summary must be a string or null")
         if isinstance(summary, str) and len(summary) > 4096:
             raise _BadRequest("summary must not exceed 4096 characters")
-        run, objective, stored_summary = current_app.config[
-            "VOSCUS_LIFECYCLE_SERVICE"
-        ].complete_run(
+        run, objective, stored_summary = service.complete_run(
             run_id, agent_id=agent_id, project_scope=scope, status=status,
             summary=summary, operation_key=key,
         )
     except (LifecycleConflictError, LifecycleNotFoundError, LifecycleTransitionError,
             DomainModelError, _BadRequest, ValueError, sqlite3.Error) as exc:
         return _error(exc, request_id)
-    return jsonify(_run_body(run, objective, stored_summary, request_id)), 200
+    return jsonify(_run_body(
+        run, objective, stored_summary, request_id,
+        last_activity_at=service.last_activity_for_run(run.run_id),
+    )), 200

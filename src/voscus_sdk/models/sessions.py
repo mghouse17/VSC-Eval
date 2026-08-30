@@ -38,6 +38,10 @@ class Session:  # pylint: disable=too-many-instance-attributes
     status: SessionStatus
     started_at: datetime
     completed_at: datetime | None = None
+        # Derived server-side from committed Voscus records -- never sent by
+        # the caller and never computed here. Optional with a None default so a
+        # response from a server predating the field still parses.
+    last_activity_at: datetime | None = None
     failure_code: str | None = None
     failure_summary: str | None = None
     summary: str | None = None
@@ -63,6 +67,9 @@ class Session:  # pylint: disable=too-many-instance-attributes
             status=parse_enum(SessionStatus, data.get("status"), field="status"),
             started_at=started,
             completed_at=parse_datetime(data.get("completed_at"), field="completed_at"),
+            last_activity_at=parse_datetime(
+                data.get("last_activity_at"), field="last_activity_at",
+            ),
             failure_code=data.get("failure_code"),
             failure_summary=data.get("failure_summary"),
             summary=data.get("summary"),

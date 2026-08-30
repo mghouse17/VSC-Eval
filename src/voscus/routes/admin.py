@@ -6,6 +6,7 @@ import logging
 
 from flask import Blueprint, current_app, jsonify
 
+from voscus.domain_model.common import format_utc
 from voscus.engine.policy_engine import PolicyValidationError
 from voscus.policy_provider import PolicyProvider
 from voscus.routes.support import authorize_admin, error_response, require_admin_principal
@@ -63,7 +64,7 @@ def reload_policy():
                 "name": policy_set.name,
                 "version": policy_set.policy_version,
                 "provider_version": snapshot.version,
-                "loaded_at": snapshot.last_loaded_at.isoformat(),
+                "loaded_at": format_utc(snapshot.last_loaded_at),
                 "reload_scope": "process",
                 "reload_duration_ms": snapshot.last_load_duration_ms,
             },

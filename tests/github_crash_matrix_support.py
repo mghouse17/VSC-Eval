@@ -883,11 +883,21 @@ class ChildServer:
         deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
         try:
             while time.monotonic() < deadline:
-                if port_file.exists():
+                # exists() then read_text() is two syscalls, and on Windows the
+                # child can still hold the file open between them -- Windows
+                # refuses the concurrent open with PermissionError rather than
+                # letting the read through. Treat that exactly like "not written
+                # yet" and poll again: an unreadable port file is a handshake
+                # still in progress, never a crash-window result. Leaving it
+                # uncaught made this surface as a rare, parametrization-roulette
+                # failure in full-suite runs while passing standalone.
+                try:
                     text = port_file.read_text(encoding="utf-8").strip()
-                    if text:
-                        self._port = int(text)
-                        return self
+                except (FileNotFoundError, PermissionError, OSError):
+                    text = ""
+                if text:
+                    self._port = int(text)
+                    return self
                 if self._process.poll() is not None:
                     raise RuntimeError(
                         "crash-matrix child exited during startup: "

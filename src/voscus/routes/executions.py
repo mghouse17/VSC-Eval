@@ -33,6 +33,7 @@ from uuid import uuid4
 from flask import Blueprint, current_app, jsonify, request
 from werkzeug.exceptions import RequestEntityTooLarge
 
+from voscus.domain_model.common import format_utc
 from voscus.approvals.authorization import (
     ApprovalAlreadyConsumedError,
     ApprovalAuthorizationError,
@@ -390,8 +391,8 @@ def _serialize_lease(lease: ExecutionLease, request_id: str) -> dict[str, Any]:
         "execution_id": lease.execution_id,
         "lease_owner": lease.lease_owner,
         "fencing_token": lease.fencing_token,
-        "lease_expires_at": lease.lease_expires_at.isoformat(),
-        "execution_deadline_at": lease.execution_deadline_at.isoformat(),
+        "lease_expires_at": format_utc(lease.lease_expires_at),
+        "execution_deadline_at": format_utc(lease.execution_deadline_at),
         "request_id": request_id,
     }
 

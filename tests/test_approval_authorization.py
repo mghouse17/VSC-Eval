@@ -231,7 +231,12 @@ def test_consumption_rejects_a_stale_policy_version(escalated: _Escalated):
 
 def test_consumption_rejects_an_expired_approval(escalated: _Escalated):
     approve(escalated.conn, escalated.approval_id)
-    escalated.set(expires_at="2020-01-01 00:00:00")
+    # The deadline is set to the approval's own creation instant: already
+    # elapsed, and still >= created_at. A fixed 2020 constant would put the
+    # deadline before the approval existed, which migration 041 now refuses --
+    # and rightly, since production can never produce that row: expires_at is
+    # always created_at + ttl.
+    escalated.set(expires_at=escalated.row()["created_at"])
     with pytest.raises(ApprovalExpiredForAuthorizationError):
         escalated.resume(escalated.approval_id)
 

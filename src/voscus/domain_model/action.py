@@ -29,6 +29,7 @@ from typing import Any, Mapping
 from uuid import UUID
 
 from voscus.domain_model.common import (
+    format_utc,
     CURRENT_SCHEMA_VERSION,
     MAX_METADATA_BYTES,
     MAX_PARAMETERS_BYTES,
@@ -424,7 +425,7 @@ class Action(JsonSerializable):
                 "time_estimate": self.reversibility.time_estimate,
             },
             "parameters": dict(self.parameters),
-            "requested_at": self.requested_at.isoformat(),
+            "requested_at": format_utc(self.requested_at),
             "source": self.source,
             "metadata": dict(self.metadata),
         }

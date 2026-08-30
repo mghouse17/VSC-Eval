@@ -187,6 +187,45 @@ def parse_timestamp(
     raise error_type(f"{name} must be a datetime, ISO 8601 string, or None")
 
 
+def format_utc(
+    value: datetime | str | None,
+    *,
+    name: str = "timestamp",
+    error_type: type[DomainModelError] = DomainModelError,
+) -> str | None:
+    """Serialize an instant in the one canonical wire form: ISO 8601 with ``+00:00``.
+
+    THE single output form for every API response. The repository already emitted
+    ``+00:00`` everywhere and never ``Z``, so this ratifies existing behaviour --
+    but as a convention followed by ~57 independent call sites, which is exactly
+    the kind of agreement that erodes one careless edit at a time. Routing them
+    through one function makes it structural.
+
+    **Accepts ``str`` as well as ``datetime``, deliberately.** Operator list
+    serializers hand back values straight off the row rather than parsed
+    datetimes (``list_project_sessions`` returns ``row["started_at"]``), and a
+    ``datetime``-only helper would either raise there or simply be skipped --
+    leaving the one surface that can still emit a legacy space-separated value
+    the only surface that disagrees with the contract. Parsing first closes that.
+
+    **Converted to UTC, not merely labelled.** ``parse_timestamp`` stamps a naive
+    value as UTC but leaves an aware one on whatever offset it arrived with, so
+    ``2026-01-01T07:00:00-05:00`` would otherwise be echoed back unchanged --
+    the same instant, but not the canonical form, and a caller comparing two
+    responses as text would order them wrongly. ``astimezone(UTC)`` is what makes
+    the ``+00:00`` in this function's name true. The instant never moves; only
+    its spelling does.
+
+    This normalizes **output only**. Nothing stored is rewritten: a legacy row
+    keeps its bytes and merely renders canonically.
+    """
+    if value is None:
+        return None
+    parsed = parse_timestamp(value, name=name, error_type=error_type)
+    assert parsed is not None  # value was not None, so neither is the result
+    return parsed.astimezone(UTC).isoformat()
+
+
 def validate_timestamp_order(
     *,
     earlier_name: str,

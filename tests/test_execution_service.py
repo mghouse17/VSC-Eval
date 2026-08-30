@@ -91,6 +91,44 @@ class Env:
             capability_id=f"api_authorization_{uuid.uuid4()}", now=now,
         ).execution
 
+
+    def seed_escalate_raised_at(self, raised_at, *, approve=False):
+        """An ESCALATE decision whose approval was *raised* at ``raised_at``.
+
+        Assembled from the store primitives rather than through
+        ``persist_evaluation`` for one reason: that path creates the escalation
+        itself, stamped now, and migration 041 makes an approval's created_at
+        immutable. A test that needs an approval old enough for its deadline to
+        have passed has to record it that way -- it cannot be aged after the
+        fact. ``set_expiry`` then only has to move the deadline, which stays
+        writable.
+        """
+        from tests.approvals_support import record_escalation_at  # noqa: PLC0415
+        from voscus.db.store import record_action, record_decision  # noqa: PLC0415
+
+        rule = PolicyRule(
+            id="esc", conditions={"action_type": _PERM}, reason="x", description=None,
+        )
+        action = make_action(id=uuid.uuid4(), action_type=_PERM)
+        result = evaluate_action(
+            action=action, policy_set=make_policy_set(require_approval=(rule,))
+        )
+        with self.conn:
+            aid = record_action(self.conn, action)
+            did = record_decision(self.conn, aid, result.decision_result)
+            esc = record_escalation_at(
+                self.conn, did,
+                created_at=raised_at.strftime(_TS_FORMAT),
+                role="admin", urgency="medium",
+                policy_version=result.decision_result.policy_version,
+            )
+        if approve:
+            self.db.resolve_approval(
+                approval_id=esc, outcome="approved", reason="ok",
+                reviewed_by="alice", identity_source="api_authenticated",
+            )
+        return aid, did, esc
+
     def set_expiry(self, escalation_id, when):
         # Only valid BEFORE the approval is consumed: migration 030 freezes a
         # consumed authorization outright, so rewriting expires_at afterwards
@@ -98,10 +136,10 @@ class Env:
         # approval — tests that need a post-authorization expiry set the deadline
         # up front and advance `now` instead.
         #
-        # Also pin created_at (the Approval's requested_at) to before `when` so the
-        # reconstructed Approval stays valid regardless of the DB wall clock — the
-        # escalation's CURRENT_TIMESTAMP created_at would otherwise sometimes be
-        # after a past `when`, tripping the requested_at <= expires_at invariant.
+        # Only the DEADLINE moves. The approval's created_at is immutable
+        # (migration 041), so callers that need a `when` in the past seed the
+        # approval with `seed_escalate_raised_at`, which records it as raised
+        # early enough that expires_at >= created_at still holds.
         #
         # Written in the CANONICAL stored format, not isoformat(): store.py
         # writes expires_at as "%Y-%m-%d %H:%M:%S" and the authorization checks
@@ -109,12 +147,8 @@ class Env:
         # sort as "not yet expired" and silently make the test vacuous.
         with self.conn:
             self.conn.execute(
-                "UPDATE escalations SET expires_at = ?, created_at = ? WHERE escalation_id = ?",
-                (
-                    when.strftime(_TS_FORMAT),
-                    (when - timedelta(hours=1)).strftime(_TS_FORMAT),
-                    escalation_id,
-                ),
+                "UPDATE escalations SET expires_at = ? WHERE escalation_id = ?",
+                (when.strftime(_TS_FORMAT), escalation_id),
             )
 
     def audit_count(self, event_type):
@@ -276,7 +310,7 @@ def test_rejected_approval_denies(env):
 
 
 def test_expired_approval_denies(env):
-    aid, did, esc = env.seed_escalate(approve=True)
+    aid, did, esc = env.seed_escalate_raised_at(NOW - timedelta(hours=2), approve=True)
     env.set_expiry(esc, NOW - timedelta(minutes=1))
     e = env.ex.create_execution(
         action_id=aid, decision_id=did, approval_id=esc, executor_type="connector",
@@ -352,7 +386,11 @@ def test_cross_project_reference_denied(env):
 
 
 def test_approval_expiring_between_authorize_and_start_cancels(env):
-    aid, did, esc = env.seed_escalate(approve=True)
+    # Raised relative to NOW, the fixed clock this file reasons in. Seeding
+    # through the default path stamps created_at from the real wall clock,
+    # which is weeks AFTER NOW -- so even NOW + 1min would be a deadline
+    # before the approval existed.
+    aid, did, esc = env.seed_escalate_raised_at(NOW - timedelta(hours=2), approve=True)
     e = env.ex.create_execution(
         action_id=aid, decision_id=did, approval_id=esc, executor_type="connector",
         executor_id="gh1", request_id="r-e", idempotency_key="idem-expiry-race",
@@ -569,7 +607,7 @@ def test_retry_of_escalated_with_expired_approval_requires_reauthorization(env):
     The parent is cancelled while still PENDING, so its Approval was never
     spent — the only thing standing between it and a retry is that it expired.
     """
-    aid, did, esc = env.seed_escalate(approve=True)
+    aid, did, esc = env.seed_escalate_raised_at(NOW - timedelta(hours=2), approve=True)
     e = env.ex.create_execution(
         action_id=aid, decision_id=did, approval_id=esc, executor_type="connector",
         executor_id="gh1", request_id="r-e", idempotency_key="idem-expired-retry-root",

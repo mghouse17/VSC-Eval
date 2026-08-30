@@ -86,6 +86,53 @@ later rule still replays.
 replay after the agent's grant is revoked returns `404`, matching the other three
 lifecycle methods.
 
+**Timestamps are UTC instants in one wire form.** Every timestamp on every
+response is ISO 8601 with an explicit `+00:00` offset — `2026-01-01T12:00:00+00:00`.
+`Z` is accepted on input and never emitted. A value with no offset is never
+returned, so a client never has to guess a timezone.
+
+Values are **converted** to UTC, not relabelled: send `2026-01-01T07:00:00-05:00`
+and reads come back as `2026-01-01T12:00:00+00:00`. The instant is unchanged, so
+two responses describing the same moment are always byte-identical and safe to
+compare or sort as strings.
+
+> **Announced change.** `GET /approvals` (`requested_at`, `responded_at`,
+> `expires_at`), `GET /approvals/{id}` (timeline `timestamp`) and
+> `GET /projects/{id}/sessions` (`started_at`, `ended_at`) previously returned
+> the stored value verbatim. Those particular columns are written by SQLite's
+> `DEFAULT CURRENT_TIMESTAMP` and are stored as `2026-01-01 12:00:00` — space
+> separated, with **no offset at all**. They now emit the canonical form. Stored
+> data is unchanged; only serialization moved.
+
+Timestamps are **server-generated**. A caller-supplied `started_at` on a
+lifecycle request is refused as an unknown field rather than recorded as truth.
+
+**Identifiers are server-generated and opaque.** `project_id`, `session_id`,
+`run_id`, `action_id`, `decision_id`, `approval_id` and `execution_id` are minted
+by Voscus and are stable for the life of the record — none can be rewritten.
+Treat them as strings: do not parse a UUID version out of them, and do not assume
+two entities use the same generator. `approval_id` is the API name for the
+persisted `escalation_id`. `project_id` is not `project_key`: the key is what an
+agent presents, the id is the durable subject, and several keys may resolve to
+one Project.
+
+**Session and Run responses carry `last_activity_at`.** It answers "when did
+governed work last happen here?" and is **derived from committed Voscus records**
+— Session and Run transitions, linked Actions and Decisions, approval requests
+and resolutions, and Execution transitions. It is not stored and cannot be set:
+nothing a caller sends contributes to it, including metadata, the reserved
+`voscus.*` provenance keys, and the `timestamp` field inside a submitted Action.
+
+Work that leaves no durable record does not move it — a refused request, a
+rolled-back write, or an exact idempotent replay all leave it exactly where it
+was. Neither do purely operational events: reconciliation retries against an
+`unknown` Execution and lease heartbeats are excluded on purpose, so a stalled
+operation cannot look perpetually active. Archiving a Project does not change it.
+
+`last_activity_at` is `null` only for a record with no activity at all, and its
+resolution is bounded by the coarsest contributing column (some are stored to
+whole seconds), so two events in the same second may report the same value.
+
 **Run responses carry a derived `duration_seconds`.** It is
 `(completed_at - started_at).total_seconds()`, or `null` when either endpoint is
 missing — a running Run has no end, a reserved PENDING Run has no start. Nothing

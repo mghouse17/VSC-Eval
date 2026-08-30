@@ -260,6 +260,68 @@ def test_a_phase_1_database_survives_the_phase_2_migration_chain(tmp_path):
         conn.close()
 
 
+# Every column in the schema that holds a durable identifier a Phase 1 caller
+# could still be using to correlate its own records. The migration chain must
+# carry each of them across byte-for-byte: an id that changes is a reference
+# some client already wrote down that no longer resolves.
+_IDENTIFIER_COLUMNS = {
+    "request ids": [("executions", "request_id")],
+    "decision ids": [("decisions", "decision_id"), ("escalations", "decision_id"),
+                     ("executions", "decision_id")],
+    "execution ids": [("executions", "execution_id")],
+    # project_keys is deliberately absent: migration 031 creates that table, so
+    # it holds no Phase 1 identifier and cannot be captured before the chain runs.
+    "idempotency keys": [("executions", "idempotency_key"),
+                         ("sessions", "create_idempotency_key"),
+                         ("runs", "create_idempotency_key")],
+}
+
+
+def test_every_class_of_phase_1_identifier_survives_the_migration_chain(tmp_path):
+    """The four identifier classes, named rather than merely covered.
+
+    ``test_a_phase_1_database_survives_the_phase_2_migration_chain`` already
+    compares whole rows, which subsumes this -- but it would pass just as
+    happily against a fixture that happened to contain none of these columns
+    populated. Naming them, and refusing to run against nulls, turns "ids are
+    preserved" from a property of the fixture into a property of the migration.
+    """
+    conn, rest, _ids, _before = _seed_phase1(tmp_path)
+    try:
+        captured: dict[tuple[str, str], list] = {}
+        for _label, columns in _IDENTIFIER_COLUMNS.items():
+            for table, column in columns:
+                rows = conn.execute(
+                    f"SELECT {column} FROM {table} ORDER BY rowid"  # noqa: S608
+                ).fetchall()
+                captured[(table, column)] = [row[0] for row in rows]
+
+        for label, columns in _IDENTIFIER_COLUMNS.items():
+            populated = [
+                (table, column) for table, column in columns
+                if any(value is not None for value in captured[(table, column)])
+            ]
+            assert populated, (
+                f"the Phase 1 fixture carries no {label}; this test would pass "
+                f"vacuously. Seed at least one before asserting preservation."
+            )
+
+        apply_migrations(conn, rest)
+
+        for (table, column), values in captured.items():
+            after = [
+                row[0] for row in conn.execute(
+                    f"SELECT {column} FROM {table} ORDER BY rowid"  # noqa: S608
+                ).fetchall()
+            ]
+            assert after == values, (
+                f"{table}.{column} was rewritten by the migration chain: "
+                f"{values} -> {after}"
+            )
+    finally:
+        conn.close()
+
+
 def test_phase_1_records_are_still_readable_through_their_production_readers(tmp_path):
     """Row survival is not application compatibility; this asserts the latter.
 

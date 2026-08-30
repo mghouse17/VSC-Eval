@@ -34,7 +34,7 @@ from voscus.db.operation_ledger import (
     ReservedScopeError,
     normalize_project_scope,
 )
-from voscus.domain_model.common import DomainModelError
+from voscus.domain_model.common import DomainModelError, format_utc
 from voscus.payload_safety import assess_payload_safety
 from voscus.routes.support import (
     authorize_admin,
@@ -204,8 +204,8 @@ def _project_body(project, keys: list[str], request_id: str) -> dict[str, Any]:
         "description": project.description,
         "status": project.status.value,
         "created_by": project.created_by,
-        "created_at": project.created_at.isoformat(),
-        "updated_at": project.updated_at.isoformat(),
+        "created_at": format_utc(project.created_at),
+        "updated_at": format_utc(project.updated_at),
         "metadata": dict(project.metadata),
         "request_id": request_id,
     }
@@ -482,8 +482,12 @@ def list_project_sessions(project_id: str):
                 "session_id": row["session_id"],
                 "owner_agent_id": row["owner_agent_id"],
                 "status": row["status"],
-                "started_at": row["started_at"],
-                "ended_at": row["ended_at"],
+                # Raw row strings, so they pass through format_utc: a legacy
+                # Session may carry a space-separated, offset-less value, and
+                # this operator list is the one Session surface that never went
+                # through a domain object on the way out.
+                "started_at": format_utc(row["started_at"], name="started_at"),
+                "ended_at": format_utc(row["ended_at"], name="ended_at"),
                 "summary": row["summary"],
             }
             for row in rows
