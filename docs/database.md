@@ -371,6 +371,71 @@ are retained untouched.
 | `idx_executions_one_root_per_decision` | executions | decision_id where retry parent is NULL (partial UNIQUE) |
 | `idx_executions_one_child_per_retry` | executions | retry_of_execution_id where non-NULL (partial UNIQUE) |
 
+### Read-model indexes (migration 042)
+
+Added for the Chunk C scoped list queries. `NORM(c)` below abbreviates
+`strftime('%Y-%m-%d %H:%M:%f', c)` — the shared constant
+`voscus.db.listing.NORMALIZED_INSTANT`.
+
+**Column order is not "filters first".** Keyset pagination scales only because
+the index supplies the `ORDER BY`; if it does not, SQLite sorts the whole scoped
+result to return one page and the cost grows with the data rather than the page.
+An **optional** equality column placed *between* the scope columns and the sort
+expression breaks exactly that — a query that omits it can no longer use the
+index for ordering. So the order is:
+
+> columns that are **always** present → normalized sort expression → tiebreak id
+> → **optional** equality columns (which still narrow the scan as covering-index
+> residuals, without a table lookup).
+
+Each entry was verified with `EXPLAIN QUERY PLAN`; the tests assert the **absence
+of a sort step**, not merely that the index is named — an index can be chosen for
+an equality filter while SQLite still sorts separately, which is precisely the
+defect this ordering avoids.
+
+| Index | Table | Column(s) | Serves |
+|---|---|---|---|
+| `idx_decisions_session_id` | decisions | session_id | `session_id` has been an unindexed linkage column since migration 033, so deriving a Session's activity full-scanned this table |
+| `idx_executions_session_id` | executions | session_id | same defect, same table role |
+| `idx_projects_created` | projects | `NORM(created_at)`, project_id, status | operator Project list, oldest first. Ordering-first because `GET /projects` applies no default state filter |
+| `idx_sessions_agent_scoped_started` | sessions | project_id, owner_agent_id, `NORM(started_at)`, session_id, status | agent-owned Session list; both ownership dimensions are always present |
+| `idx_sessions_project_scoped_started` | sessions | project_id, `NORM(started_at)`, session_id, status, owner_agent_id | operator Session list across agents. **Not** a redundant prefix of the row above — `owner_agent_id` sits second there, so an operator query that does not constrain it cannot use that index for ordering |
+| `idx_runs_agent_scoped_created` | runs | project_id, owner_agent_id, `NORM(created_at)` DESC, run_id DESC, session_id, status | "my runs" and "my runs in this session" share one index |
+| `idx_runs_project_scoped_created` | runs | project_id, `NORM(created_at)` DESC, run_id DESC, session_id, status | operator Run list, optionally narrowed to one Session |
+| `idx_actions_run_scoped_created` | actions | project_id, run_id, `NORM(created_at)` DESC, action_id DESC, session_id | Actions within one Run — the timeline-shaped read, where `run_id` is always present and so belongs before the sort |
+| `idx_actions_project_scoped_created` | actions | project_id, `NORM(created_at)` DESC, action_id DESC, agent_id, action_type | Actions across a Project, with agent and type residual |
+| `idx_decisions_action_outcome_risk` | decisions | action_id, decision, guarded risk band (expression) | the `EXISTS` subquery behind the `decision` / `risk_level` filters. No sort expression: the subquery tests existence and never orders |
+| `idx_executions_scoped_status` | executions | project_id, run_id, status | scoped Execution composition |
+| `idx_escalations_status_created` | escalations | status, `NORM(created_at)` DESC, escalation_id DESC | `GET /approvals`. **Status first, against the rule above, deliberately** — the route defaults to `status=pending`, so the filter is near-always present *and* highly selective. Ordering-first would walk every resolved approval to fill one page of pending ones. Documented cost: an explicit cross-status listing sorts, bounded by the page limit |
+| `idx_action_relationships_project_child` | action_relationships | project_id, relationship_type, to_action_id | Project-scoped parent lookup. Migration 035's indexes are single-column, so neither serves a scoped lookup without a second probe |
+| `idx_action_relationships_project_parent` | action_relationships | project_id, relationship_type, from_action_id | Project-scoped children lookup |
+
+**Sort keys are ordered by a normalized expression, never by the raw column.**
+Stored timestamps carry two shapes — ISO-8601 with an offset, and the
+space-separated `'YYYY-MM-DD HH:MM:SS'` written by `DEFAULT CURRENT_TIMESTAMP`.
+Indexing the raw column would order them by punctuation (`' '` is `0x20`, `'T'`
+is `0x54`), so a space-form 14:00 would sort before an ISO 13:00. **No claim is
+made that a plain text timestamp index gives chronological order across
+formats**; only the normalized expression does.
+
+**Expression indexes are matched structurally by SQLite.** A one-character
+difference between the DDL in `042_query_indexes.sql` and the SQL a repository
+emits means the index is silently never used and the query degrades to a full
+scan, with no error. `tests/test_migration_042_query_indexes.py` asserts the
+migration text contains `NORMALIZED_INSTANT` and `RISK_BAND_EXPR` verbatim; that
+test is the only thing standing between the two.
+
+**The risk-band expression is a nested `CASE`, not a conjunction.** A raw
+`json_extract` index **fails to build** on a table containing malformed JSON —
+`json_extract` raises rather than returning NULL — which would abort the
+migration on exactly the databases that most need care. A flat
+`json_valid(...) AND json_type(...)` guard is also unsafe, because SQLite does
+not guarantee `AND` evaluation order; `CASE` is documented as lazy.
+
+**Cost.** Roughly a dozen indexes over tables whose write paths are single-row
+governed mutations, so write amplification is small and bounded. The reads they
+serve are the ones a UI issues per page.
+
 ---
 
 ## JSON Serialization Convention

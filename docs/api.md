@@ -773,6 +773,81 @@ match; zero or multiple matches remain UNKNOWN without redispatch.
 
 ---
 
+## Query APIs (list and detail reads)
+
+Cursor-only unless stated. Every timestamp uses the canonical `+00:00` form; see
+`### Pagination` and `### Filters` below for the shared rules.
+
+### Agent endpoints
+
+Credential: agent API key (`Authorization: Bearer` or `X-Voscus-API-Key`).
+Scope: the authenticated `agent_id` **and** the `project_id` resolved from
+`X-Voscus-Project-Key`. Both predicates are always applied; there is no
+parameter that widens either. Failures are **non-disclosing**: an unknown
+Project key and one the agent holds no grant for both return the same `404`.
+
+| Endpoint | Order | Filters |
+|---|---|---|
+| `GET /sessions` | `started_at` ASC, `session_id` ASC | `status`, `started_from/to`, `ended_from/to` |
+| `GET /runs` | `created_at` DESC, `run_id` DESC | `session_id`, `status`, `created_from/to`, `started_from/to`, `completed_from/to` |
+| `GET /sessions/{id}/runs` | as `GET /runs` | as `GET /runs`; the path Session wins, and a conflicting `session_id` is `400` |
+| `GET /actions` | `created_at` DESC, `action_id` DESC | `session_id`, `run_id`, `action_type`, `decision`, `risk_level`, `created_from/to` |
+
+Default page size 50, maximum 200. Session and Run bodies carry the trusted
+derived `last_activity_at`.
+
+### Operator endpoints
+
+Credential: operator key (`X-Voscus-Admin-Key`). Scope: `project_id` from the
+path, which selects the **resource**, never the caller's permission — operator
+authority is deployment-wide (§10.6 D8). Consequently an absent Project is a
+**named** `404 project_not_found`, unlike the agent surface.
+
+| Endpoint | Mode | Order | Filters |
+|---|---|---|---|
+| `GET /projects` | dual (offset + cursor) | `created_at` ASC, `project_id` ASC | `status`, `created_from/to` |
+| `GET /projects/{id}/sessions` | dual | `started_at` ASC, `session_id` ASC | `agent_id`, `status`, `started_from/to`, `ended_from/to` |
+| `GET /projects/{id}/runs` | cursor only | `created_at` DESC, `run_id` DESC | `session_id`, `agent_id`, `status`, date ranges |
+| `GET /projects/{id}/actions` | cursor only | `created_at` DESC, `action_id` DESC | `session_id`, `run_id`, `agent_id`, `action_type`, `decision`, `risk_level`, `created_from/to` |
+| `GET /projects/{id}/sessions/{session_id}` | detail | — | — |
+| `GET /projects/{id}/runs/{run_id}` | detail | — | — |
+
+`agent_id` **narrows** an operator read; it is not the authorization. The
+operator reads live on a class that accepts no agent identifier at all, so an
+agent-scoped query cannot be widened by passing one.
+
+### The Action read model
+
+An Action carries **`decisions: [...]`**, not a single Decision: every
+re-evaluation appends one and there is no uniqueness constraint, so "the
+Decision" would mean an arbitrary choice. They are ordered by normalized
+`created_at` then `decision_id`.
+
+`decision` and `risk_level` filter with **EXISTS** semantics — the Action
+qualifies when at least one of its Decisions matches, and **all** of its
+Decisions are still returned, so a filtered and an unfiltered read of the same
+Action produce the same body. Both filters must be satisfied by the *same*
+Decision.
+
+`risk_level` is `low` / `medium` / `high`, derived from the engine's own
+thresholds. A Decision with no `overall_risk` reports `risk_level: null` and
+matches no band. A Decision whose stored risk is **malformed** is excluded from
+a filtered result and causes an unfiltered read to fail — an unreadable risk is
+not a low risk.
+
+`parent_action_id` comes from the `PARENT_OF` edge table, the sole authoritative
+representation. There is no `actions.parent_action_id` column.
+
+**Legacy-record visibility.** A Phase 1 standalone Action has no Project linkage,
+so the scope predicate excludes it from every listing by construction. It remains
+readable through its existing compatible path, unchanged.
+
+### Query cost
+
+Each listing costs a **fixed number of statements regardless of page size**:
+the keyset page query, plus batched enrichment (Decisions, `PARENT_OF` parents,
+and `last_activity_at`). No listing issues a query per returned row.
+
 ## Shared conventions (all authenticated routes)
 
 ### Authentication (agent API key)
@@ -810,6 +885,71 @@ If neither credential is supplied at all, the request is rejected with
 The presented key is then compared against every configured agent key using a
 constant-time comparison; no match yields `403 invalid_api_key`. The key value
 is never logged, echoed in an error message, or otherwise disclosed.
+
+### Pagination
+
+Two modes. `limit`/`offset` is the original contract, **frozen and deprecated**;
+`pagination=cursor` selects keyset pagination. Both walk the **same order**, so
+switching modes never reorders results.
+
+Which mode a request selects is explicit, because neither obvious signal works:
+`offset` defaults to `0`, so its absence cannot mean "cursor", and the *first*
+cursor page carries no token either.
+
+| Request | Mode |
+|---|---|
+| `pagination=cursor` | cursor; without a `cursor` token this is the first page |
+| a `cursor` token | cursor, implicitly |
+| neither | legacy offset, unchanged |
+| `offset` alongside either of the above | `400 conflicting_pagination` |
+
+**Cursor tokens** are `v1.<payload>.<signature>`: opaque, versioned, size-capped
+(512 bytes) and HMAC-signed. A token is bound to the query kind, the scope it was
+issued for, and a fingerprint of the *normalized* filters — replaying one against
+a different query is `400 invalid_cursor`, not a page resumed at a meaningless
+position. `limit` is deliberately **not** bound, so page size may change
+mid-traversal.
+
+A cursor **carries no authorization**. Ownership predicates are re-applied from
+the authenticated principal on every page; the binding is about coherence, not
+access. It is signed because a cursor may carry a pinned evaluation instant that
+changes what a response reports (see `docs/approvals.md`).
+
+`VOSCUS_CURSOR_SIGNING_KEY` (≥32 bytes, stable across restarts and workers) is
+required **for cursor-mode requests only**; unset, they return
+`503 cursor_signing_unavailable` and legacy offset requests are unaffected.
+`GET /approvals` is the exception — it is cursor-only, so the key is required
+there outright.
+
+**Ordering** is `(normalized timestamp, canonical id)`, both in the same
+direction. Timestamps are normalized to a real UTC instant before comparison,
+because stored values come in two shapes and text order puts a space-separated
+14:00 *before* an ISO 13:00. Resolution is **milliseconds**: millisecond
+chronological ordering is preserved, sub-millisecond ordering is not promised,
+and the canonical id breaks ties.
+
+**A traversal is not a snapshot.** Ordering is stable across pages because sort
+keys are immutable, but filter membership is evaluated live per request — that
+includes lifecycle `state` and completion-range filters, since `completed_at` and
+`ended_at` move once from null to a terminal value. A row may therefore enter or
+leave a filtered set mid-traversal. `GET /approvals` is the one endpoint that
+pins an instant, and only for the pending/expired boundary.
+
+### Filters
+
+Filters combine with **AND**. Unknown filters are refused (`400`) rather than
+ignored — a silently dropped filter returns more rows than the caller asked for.
+Malformed enums, timestamps and ranges are refused, `from` must not be after
+`to`, and page size is capped.
+
+`last_activity_at` is **returned but never orderable or filterable**. It is
+derived from child rows, so it is mutable, and keyset pagination over a mutable
+sort key serves rows twice or skips them; it is also unstored, so there is no
+column to predicate on. `activity_from` / `activity_to` return
+`400 unsupported_filter` — named explicitly so it reads as a capability gap
+rather than a typo, and so it can never become an accepted-then-ignored
+parameter. Date ranges over `created` / `started` / `completed` are fully
+supported.
 
 ### Error shape
 

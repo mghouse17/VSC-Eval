@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from voscus.domain_model.common import format_utc
-from voscus.approvals.expiration import expiration_fields
+from voscus.approvals.expiration import effective_status, expiration_fields
 from voscus.approvals.summary import ApprovalSummaryContext, ApprovalSummaryFormatter
 from voscus.db.domain_store import load_approval, load_decision
 
@@ -210,6 +210,17 @@ def compose_approval_detail(  # pylint: disable=too-many-locals
         "approval_schema_version": APPROVAL_DETAIL_SCHEMA_VERSION,
         # Canonical approval envelope (drives the SDK Approval model).
         **approval.to_dict(),
+        # ...with `status` PROJECTED over the stored value. The read paths no
+        # longer expire a due approval by writing to it, so the column can lag
+        # reality between the deadline passing and the next authorized mutation.
+        # Emitting the stored value would make this endpoint disagree with
+        # `GET /approvals`, which filters and renders the same projection -- one
+        # surface calling an approval pending while the other calls it expired.
+        # `expiration.expired` has always been computed this way; this makes the
+        # envelope agree with the block beside it.
+        "status": effective_status(
+            approval.status.value, approval.expires_at, now=now,
+        ),
         "human_summary": ApprovalSummaryFormatter.render(summary_ctx),
         "technical_details": {
             "request_id": action_meta.get("request_id"),

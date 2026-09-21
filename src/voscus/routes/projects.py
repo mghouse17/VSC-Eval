@@ -23,6 +23,22 @@ from uuid import uuid4
 from flask import Blueprint, current_app, g, jsonify, request
 from werkzeug.exceptions import RequestEntityTooLarge
 
+from voscus.db.cursor import (
+    Cursor,
+    CursorSigningUnavailableError,
+    InvalidCursorError,
+    decode_cursor,
+    encode_cursor,
+    fingerprint,
+    resolve_signing_key,
+)
+from voscus.db.listing import (
+    ActionQuery,
+    ProjectQuery,
+    QueryValidationError,
+    RunQuery,
+    SessionQuery,
+)
 from voscus.db.project_service import (
     ProjectConflictError,
     ProjectNotFoundError,
@@ -34,6 +50,7 @@ from voscus.db.operation_ledger import (
     ReservedScopeError,
     normalize_project_scope,
 )
+from voscus.db.last_activity import last_activity_for
 from voscus.domain_model.common import DomainModelError, format_utc
 from voscus.payload_safety import assess_payload_safety
 from voscus.routes.support import (
@@ -56,6 +73,13 @@ _CREATE_FIELDS = {"project_key", "name", "description", "metadata", "grant_agent
 # immutable, and migration 039 enforces that even against direct SQL.
 _UPDATE_FIELDS = {"name", "description", "metadata"}
 _MAX_LIMIT = 200
+
+# Operator authority is deployment-scoped (§10.6 D8): `project_id` selects the
+# RESOURCE, never the caller's permission, so there is no per-caller narrowing
+# for a cursor to bind to. The scope fingerprint is a constant naming the
+# surface -- deliberately not the operator's identity, which would make a cursor
+# caller-bound and turn it into something authorization-adjacent.
+_DEPLOYMENT_SCOPE = fingerprint({"surface": "projects_operator"})
 
 
 @projects_blueprint.errorhandler(RequestEntityTooLarge)
@@ -116,6 +140,7 @@ def _connection(request_id: str):
 
 
 def _pagination(request_id: str):
+    """Legacy offset pagination. Deprecated and frozen; see :func:`_cursor_mode`."""
     try:
         limit = int(request.args.get("limit", 50))
         offset = int(request.args.get("offset", 0))
@@ -129,6 +154,89 @@ def _pagination(request_id: str):
             f"limit must be 1..{_MAX_LIMIT} and offset must not be negative", request_id,
         )
     return limit, offset, None
+
+
+def _cursor_mode() -> bool:
+    """Whether this request selected cursor pagination.
+
+    The absence of ``offset`` cannot be the signal: it defaults to 0, so every
+    legacy request looks identical to a first cursor page. And the FIRST cursor
+    page carries no token either, so the token alone cannot be the signal.
+    Hence an explicit opt-in, plus the token as an implicit one:
+
+    ======================================  ==================================
+    ``pagination=cursor``                   cursor mode (first page if no token)
+    a ``cursor`` token                      cursor mode, implicitly
+    neither                                 legacy offset mode, unchanged
+    ``offset`` alongside either of the above  400 ``conflicting_pagination``
+    ======================================  ==================================
+    """
+    return (
+        request.args.get("pagination") == "cursor"
+        or request.args.get("cursor") is not None
+    )
+
+
+def _cursor_context(request_id: str, query_kind: str, scope, filters):
+    """Validate a cursor-mode request. Returns ``(key, position, error)``.
+
+    ``position`` is ``None`` on the first page. The signing key is required only
+    here, so a deployment that has not configured one keeps its legacy
+    offset-mode reads working rather than losing the endpoint.
+    """
+    if request.args.get("offset") is not None:
+        # Refused rather than silently ignored: a caller sending both has a
+        # belief about where their page starts, and exactly one of the two
+        # would be honoured.
+        return None, None, request_id_error(
+            400, "conflicting_pagination",
+            "offset cannot be combined with cursor pagination", request_id,
+        )
+    try:
+        key = resolve_signing_key(current_app.config.get("VOSCUS_CURSOR_SIGNING_KEY"))
+    except CursorSigningUnavailableError:
+        return None, None, request_id_error(
+            503, "cursor_signing_unavailable",
+            "Cursor pagination is not configured", request_id,
+        )
+    token = request.args.get("cursor")
+    if token is None:
+        return key, None, None
+    try:
+        decoded = decode_cursor(
+            token, key=key, query_kind=query_kind,
+            scope_fingerprint=scope, filter_fingerprint=filters,
+        )
+    except InvalidCursorError:
+        return None, None, request_id_error(
+            400, "invalid_cursor", "cursor is invalid", request_id,
+        )
+    return key, decoded, None
+
+
+def _next_token(position, *, key, query_kind, scope, filters) -> str | None:
+    if position is None:
+        return None
+    return encode_cursor(
+        Cursor(
+            query_kind=query_kind, scope_fingerprint=scope,
+            filter_fingerprint=filters,
+            sort_value=position[0], tiebreak_id=position[1],
+        ),
+        key=key,
+    )
+
+
+def _query(query_type, request_id: str):
+    """Build a typed query from the request args, minus the mode controls."""
+    params = {
+        name: value for name, value in request.args.items()
+        if name not in ("pagination", "offset")
+    }
+    try:
+        return query_type.from_params(params), None
+    except QueryValidationError as exc:
+        return None, request_id_error(400, "invalid_request", str(exc), request_id)
 
 
 def _operation_key(request_id: str):
@@ -208,6 +316,27 @@ def _project_body(project, keys: list[str], request_id: str) -> dict[str, Any]:
         "updated_at": format_utc(project.updated_at),
         "metadata": dict(project.metadata),
         "request_id": request_id,
+    }
+
+
+def _session_row_body(row) -> dict[str, Any]:
+    """Serialize one operator Session row.
+
+    Shared by both pagination modes deliberately: two copies would be two places
+    for the field set to drift, and a caller switching from ``offset`` to
+    ``cursor`` would silently get a different shape.
+
+    Raw row strings pass through ``format_utc``: a legacy Session may carry a
+    space-separated, offset-less value, and this operator list is the one Session
+    surface that never went through a domain object on the way out.
+    """
+    return {
+        "session_id": row["session_id"],
+        "owner_agent_id": row["owner_agent_id"],
+        "status": row["status"],
+        "started_at": format_utc(row["started_at"], name="started_at"),
+        "ended_at": format_utc(row["ended_at"], name="ended_at"),
+        "summary": row["summary"],
     }
 
 
@@ -409,26 +538,74 @@ def archive_project(project_id: str):
 
 @projects_blueprint.get("/projects")
 def list_projects():
+    """Every Project in the deployment, oldest first.
+
+    Dual-mode: ``limit``/``offset`` is the legacy contract, frozen and
+    deprecated; ``pagination=cursor`` selects keyset pagination. Both walk the
+    SAME order, so a caller switching modes sees no reordering.
+    """
     request_id, operator_id, context_error = _context()
     if context_error is not None:
         return context_error
     assert request_id is not None and operator_id is not None
-    limit, offset, page_error = _pagination(request_id)
-    if page_error is not None:
-        return page_error
     connection, conn_error = _connection(request_id)
     if conn_error is not None:
         return conn_error
+
+    if _cursor_mode():
+        return _list_projects_by_cursor(request_id, connection)
+
+    limit, offset, page_error = _pagination(request_id)
+    if page_error is not None:
+        return page_error
     try:
         reads = ProjectOperatorReads(connection)
         projects = reads.list_projects(limit=limit, offset=offset)
+        # One keys query for the whole page, not one per Project. With the
+        # batched list above this makes the endpoint two statements rather than
+        # roughly two per row.
+        keys = reads.project_keys_for(
+            project_ids=[project.project_id for project in projects],
+        )
         body = [
-            _project_body(p, reads.project_keys(project_id=p.project_id), request_id)
-            for p in projects
+            _project_body(project, keys[project.project_id], request_id)
+            for project in projects
         ]
     except (DomainModelError, sqlite3.Error) as exc:
         return _error(exc, request_id)
     return jsonify({"projects": body, "request_id": request_id}), 200
+
+
+def _list_projects_by_cursor(request_id: str, connection):
+    query, query_error = _query(ProjectQuery, request_id)
+    if query_error is not None:
+        return query_error
+    filters = query.filter_fingerprint()
+    key, position, cursor_error = _cursor_context(
+        request_id, ProjectQuery.KIND, _DEPLOYMENT_SCOPE, filters,
+    )
+    if cursor_error is not None:
+        return cursor_error
+    try:
+        reads = ProjectOperatorReads(connection)
+        projects, nxt = reads.list_projects_page(query=query, cursor=position)
+        keys = reads.project_keys_for(
+            project_ids=[project.project_id for project in projects],
+        )
+        body = [
+            _project_body(project, keys[project.project_id], request_id)
+            for project in projects
+        ]
+    except (DomainModelError, QueryValidationError, sqlite3.Error) as exc:
+        return _error(exc, request_id)
+    return jsonify({
+        "projects": body,
+        "next_cursor": _next_token(
+            nxt, key=key, query_kind=ProjectQuery.KIND,
+            scope=_DEPLOYMENT_SCOPE, filters=filters,
+        ),
+        "request_id": request_id,
+    }), 200
 
 
 @projects_blueprint.get("/projects/<project_id>")
@@ -461,12 +638,16 @@ def list_project_sessions(project_id: str):
     if context_error is not None:
         return context_error
     assert request_id is not None and operator_id is not None
-    limit, offset, page_error = _pagination(request_id)
-    if page_error is not None:
-        return page_error
     connection, conn_error = _connection(request_id)
     if conn_error is not None:
         return conn_error
+
+    if _cursor_mode():
+        return _list_sessions_by_cursor(request_id, connection, project_id)
+
+    limit, offset, page_error = _pagination(request_id)
+    if page_error is not None:
+        return page_error
     try:
         reads = ProjectOperatorReads(connection)
         reads.get_project(project_id=project_id)  # 404 before disclosing an empty list
@@ -477,20 +658,217 @@ def list_project_sessions(project_id: str):
         return _error(exc, request_id)
     return jsonify({
         "project_id": project_id,
-        "sessions": [
-            {
-                "session_id": row["session_id"],
-                "owner_agent_id": row["owner_agent_id"],
-                "status": row["status"],
-                # Raw row strings, so they pass through format_utc: a legacy
-                # Session may carry a space-separated, offset-less value, and
-                # this operator list is the one Session surface that never went
-                # through a domain object on the way out.
-                "started_at": format_utc(row["started_at"], name="started_at"),
-                "ended_at": format_utc(row["ended_at"], name="ended_at"),
-                "summary": row["summary"],
-            }
-            for row in rows
-        ],
+        "sessions": [_session_row_body(row) for row in rows],
+        "request_id": request_id,
+    }), 200
+
+
+def _list_sessions_by_cursor(request_id: str, connection, project_id: str):
+    """Keyset page of a Project's Sessions, across every agent.
+
+    The Project is resolved first, so an unknown one is a 404 rather than an
+    empty page -- the same ordering the offset path uses, for the same reason.
+    """
+    query, query_error = _query(SessionQuery, request_id)
+    if query_error is not None:
+        return query_error
+    # The Project is part of the query's identity, so a cursor minted for one
+    # Project cannot resume a listing of another.
+    scope = fingerprint({"surface": "project_sessions_operator", "project_id": project_id})
+    filters = query.filter_fingerprint()
+    key, position, cursor_error = _cursor_context(
+        request_id, SessionQuery.KIND, scope, filters,
+    )
+    if cursor_error is not None:
+        return cursor_error
+    try:
+        reads = ProjectOperatorReads(connection)
+        reads.get_project(project_id=project_id)
+        rows, nxt = reads.list_sessions_page(
+            project_id=project_id, query=query, cursor=position,
+        )
+    except (ProjectNotFoundError, DomainModelError, QueryValidationError,
+            sqlite3.Error) as exc:
+        return _error(exc, request_id)
+    return jsonify({
+        "project_id": project_id,
+        "sessions": [_session_row_body(row) for row in rows],
+        "next_cursor": _next_token(
+            nxt, key=key, query_kind=SessionQuery.KIND, scope=scope, filters=filters,
+        ),
+        "request_id": request_id,
+    }), 200
+
+
+# ---------------------------------------------------------------------------
+# Operator Run and detail reads.
+#
+# Every method these call lives on ProjectOperatorReads, which accepts NO agent
+# identifier -- so a Project-wide read cannot be obtained by relaxing an
+# agent-scoped one, and the agent path cannot be widened by passing None. The
+# split is enforced by signature, and a structural test asserts it.
+#
+# `project_id` selects the RESOURCE, never the caller's permission (§10.6 D8):
+# operator authority is deployment-wide, so an absent Project is reported as a
+# named `project_not_found` rather than the non-disclosing 404 the agent surface
+# uses. Existence is not a secret from an operator.
+# ---------------------------------------------------------------------------
+
+
+def _run_row_body(row) -> dict[str, Any]:
+    """One operator Run row.
+
+    Raw row strings through ``format_utc``: a legacy Run may carry a
+    space-separated, offset-less value, and these rows never pass through a
+    domain object on the way out.
+    """
+    return {
+        "run_id": row["run_id"],
+        "session_id": row["session_id"],
+        "owner_agent_id": row["owner_agent_id"],
+        "objective": row["objective"],
+        "status": row["status"],
+        "started_at": format_utc(row["started_at"], name="started_at"),
+        "completed_at": format_utc(row["completed_at"], name="completed_at"),
+        "failure_code": row["failure_code"],
+        "failure_summary": row["failure_summary"],
+        "summary": row["summary"],
+    }
+
+
+@projects_blueprint.get("/projects/<project_id>/runs")
+def list_project_runs(project_id: str):  # pylint: disable=too-many-locals
+    """Every Run in the Project, **across all agents**, newest first.
+
+    Cursor-only: this is a new surface, so there is no offset contract to
+    preserve. ``session_id`` optionally narrows to one Session.
+    """
+    request_id, operator_id, context_error = _context()
+    if context_error is not None:
+        return context_error
+    assert request_id is not None and operator_id is not None
+    connection, conn_error = _connection(request_id)
+    if conn_error is not None:
+        return conn_error
+
+    query, query_error = _query(RunQuery, request_id)
+    if query_error is not None:
+        return query_error
+    scope = fingerprint({"surface": "project_runs_operator", "project_id": project_id})
+    filters = query.filter_fingerprint()
+    key, position, cursor_error = _cursor_context(
+        request_id, RunQuery.KIND, scope, filters,
+    )
+    if cursor_error is not None:
+        return cursor_error
+    try:
+        reads = ProjectOperatorReads(connection)
+        reads.get_project(project_id=project_id)  # 404 before disclosing an empty list
+        rows, nxt = reads.list_runs_page(
+            project_id=project_id, query=query, cursor=position,
+        )
+    except (ProjectNotFoundError, DomainModelError, QueryValidationError,
+            sqlite3.Error) as exc:
+        return _error(exc, request_id)
+    return jsonify({
+        "project_id": project_id,
+        "runs": [_run_row_body(row) for row in rows],
+        "next_cursor": _next_token(
+            nxt, key=key, query_kind=RunQuery.KIND, scope=scope, filters=filters,
+        ),
+        "request_id": request_id,
+    }), 200
+
+
+@projects_blueprint.get("/projects/<project_id>/sessions/<session_id>")
+def get_project_session(project_id: str, session_id: str):
+    """One Session in this Project, whichever agent owns it."""
+    request_id, operator_id, context_error = _context()
+    if context_error is not None:
+        return context_error
+    assert request_id is not None and operator_id is not None
+    connection, conn_error = _connection(request_id)
+    if conn_error is not None:
+        return conn_error
+    try:
+        reads = ProjectOperatorReads(connection)
+        reads.get_project(project_id=project_id)
+        row = reads.get_session_row(project_id=project_id, session_id=session_id)
+        activity = last_activity_for(
+            connection, scope="session_id", scope_ids=[session_id],
+        )[session_id]
+    except (ProjectNotFoundError, DomainModelError, sqlite3.Error) as exc:
+        return _error(exc, request_id)
+    body = _session_row_body(row)
+    body["last_activity_at"] = format_utc(activity)
+    body["project_id"] = project_id
+    body["request_id"] = request_id
+    return jsonify(body), 200
+
+
+@projects_blueprint.get("/projects/<project_id>/runs/<run_id>")
+def get_project_run(project_id: str, run_id: str):
+    """One Run in this Project, whichever agent owns it."""
+    request_id, operator_id, context_error = _context()
+    if context_error is not None:
+        return context_error
+    assert request_id is not None and operator_id is not None
+    connection, conn_error = _connection(request_id)
+    if conn_error is not None:
+        return conn_error
+    try:
+        reads = ProjectOperatorReads(connection)
+        reads.get_project(project_id=project_id)
+        row = reads.get_run_row(project_id=project_id, run_id=run_id)
+        activity = last_activity_for(connection, scope="run_id", scope_ids=[run_id])[run_id]
+    except (ProjectNotFoundError, DomainModelError, sqlite3.Error) as exc:
+        return _error(exc, request_id)
+    body = _run_row_body(row)
+    body["last_activity_at"] = format_utc(activity)
+    body["project_id"] = project_id
+    body["request_id"] = request_id
+    return jsonify(body), 200
+
+
+@projects_blueprint.get("/projects/<project_id>/actions")
+def list_project_actions(project_id: str):  # pylint: disable=too-many-locals
+    """Every Action in the Project, **across all agents**, newest first.
+
+    Same read model as the agent surface, reached through the operator service.
+    ``agent_id`` optionally narrows to one agent.
+    """
+    request_id, operator_id, context_error = _context()
+    if context_error is not None:
+        return context_error
+    assert request_id is not None and operator_id is not None
+    connection, conn_error = _connection(request_id)
+    if conn_error is not None:
+        return conn_error
+
+    query, query_error = _query(ActionQuery, request_id)
+    if query_error is not None:
+        return query_error
+    scope = fingerprint({"surface": "project_actions_operator", "project_id": project_id})
+    filters = query.filter_fingerprint()
+    key, position, cursor_error = _cursor_context(
+        request_id, ActionQuery.KIND, scope, filters,
+    )
+    if cursor_error is not None:
+        return cursor_error
+    try:
+        reads = ProjectOperatorReads(connection)
+        reads.get_project(project_id=project_id)
+        models, nxt = reads.list_actions_page(
+            project_id=project_id, query=query, cursor=position,
+        )
+    except (ProjectNotFoundError, DomainModelError, QueryValidationError,
+            sqlite3.Error) as exc:
+        return _error(exc, request_id)
+    return jsonify({
+        "project_id": project_id,
+        "actions": models,
+        "next_cursor": _next_token(
+            nxt, key=key, query_kind=ActionQuery.KIND, scope=scope, filters=filters,
+        ),
         "request_id": request_id,
     }), 200

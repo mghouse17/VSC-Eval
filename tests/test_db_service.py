@@ -1388,10 +1388,16 @@ def test_is_schema_current_false_for_unknown_applied_migration():
     c.close()
 
 
-# A column dropped by the test below may have a dependent index that must
-# be removed first — SQLite refuses to drop a column an index still covers.
+# A column dropped by the test below may have dependent indexes that must be
+# removed first — SQLite refuses to drop a column an index still covers.
+# A column may be covered by more than one index, so the value is a sequence
+# (the same shape as _COLUMN_TRIGGER_DEPENDENCIES below): migration 042 added
+# idx_actions_project_scoped_created alongside migration 001's single-column index.
 _COLUMN_INDEX_DEPENDENCIES = {
-    ("actions", "agent_id"): "idx_actions_agent_id",
+    ("actions", "agent_id"): (
+        "idx_actions_agent_id",
+        "idx_actions_project_scoped_created",
+    ),
 }
 
 # Likewise for triggers whose body names the column. Migration 030 freezes a
@@ -1418,8 +1424,7 @@ _COLUMN_TRIGGER_DEPENDENCIES = {
 ])
 def test_is_schema_current_false_when_required_column_is_missing(table, column):
     c = _fully_migrated_conn()
-    dependent_index = _COLUMN_INDEX_DEPENDENCIES.get((table, column))
-    if dependent_index:
+    for dependent_index in _COLUMN_INDEX_DEPENDENCIES.get((table, column), ()):
         c.execute(f"DROP INDEX {dependent_index}")
     for dependent_trigger in _COLUMN_TRIGGER_DEPENDENCIES.get((table, column), ()):
         c.execute(f"DROP TRIGGER {dependent_trigger}")

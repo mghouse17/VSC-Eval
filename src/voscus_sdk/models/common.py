@@ -93,3 +93,33 @@ def parse_enum(
     raise VoscusValidationError(
         f"{field} must be one of: {allowed} (got {value!r})"
     )
+
+
+@dataclass(frozen=True, slots=True)
+class Page:
+    """One page of a keyset-paginated listing.
+
+    ``next_cursor`` is an **opaque server token**. Pass it back verbatim as the
+    next request's ``cursor``; never parse it, construct it, or reuse it against
+    a different query. The server binds each token to its query kind, scope and
+    normalized filters and refuses a mismatch, so a token from one listing is not
+    a shortcut into another.
+
+    ``next_cursor is None`` means the traversal is complete. That is a real
+    signal rather than an inference: the server over-fetches by one row to answer
+    it, so a page that exactly fills ``limit`` still reports no next page.
+    """
+
+    items: tuple[Any, ...]
+    next_cursor: str | None
+    meta: ResponseMeta | None = None
+
+    def __iter__(self):
+        return iter(self.items)
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    @property
+    def has_more(self) -> bool:
+        return self.next_cursor is not None

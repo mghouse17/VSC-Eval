@@ -10,8 +10,21 @@ from typing import Any, Mapping
 
 from voscus.db import domain_store
 from voscus.db.operation_ledger import normalize_project_scope
+from voscus.db.cursor import fingerprint as cursor_fingerprint
 from voscus.db.errors import HierarchyIncompleteError, HierarchyMismatchError
-from voscus.db.last_activity import run_last_activity_at, session_last_activity_at
+from voscus.db.last_activity import (
+    last_activity_for,
+    run_last_activity_at,
+    session_last_activity_at,
+)
+from voscus.db.listing import (
+    NORMALIZED_INSTANT,
+    ActionQuery,
+    OrderSpec,
+    RunQuery,
+    SessionQuery,
+    assert_sortable,
+)
 from voscus.db.project_service import ProjectNotFoundError, ProjectService
 from voscus.db.serialization import dumps_json
 from voscus.db.store import append_audit_event
@@ -35,6 +48,7 @@ from voscus.domain_model.provenance import (
     without_provenance,
 )
 from voscus.domain_model.run import Run
+from voscus.projection.actions import action_read_models
 from voscus.domain_model.session import Session
 
 __all__ = [
@@ -85,6 +99,21 @@ class SessionHasRunningRunsError(LifecycleTransitionError):
     """
 
     code = "session_has_running_runs"
+
+
+def _paginate(rows, limit: int, id_column: str):
+    """Trim the over-fetched row and derive the next page's position.
+
+    One extra row is fetched so "is there a next page?" is answered by evidence:
+    a page that ends exactly on the boundary must not advertise a next page that
+    turns out to be empty.
+    """
+    assert_sortable(rows, column="_sort_value")
+    if len(rows) <= limit:
+        return list(rows), None
+    page = list(rows[:limit])
+    last = page[-1]
+    return page, (last["_sort_value"], last[id_column])
 
 
 def _fingerprint(kind: str, payload: Mapping[str, Any]) -> str:
@@ -414,6 +443,236 @@ class SessionRunLifecycleService:
         run = domain_store.load_run(self._conn, run_id)
         assert run is not None
         return run, row["objective"], row["summary"]
+
+    # ------------------------------------------------------------------ lists
+    #
+    # THE SCOPE SPLIT (docs/domain-model.md, "Repository and service ownership").
+    #
+    # Each read comes in two halves. The public half takes the caller-facing
+    # ``project_scope`` -- a lookup KEY, not an authorization subject -- and
+    # resolves it. The query half takes canonical ``project_id`` AND ``agent_id``
+    # and does nothing but SQL.
+    #
+    # That split is the point. A query method that accepted a key would be one
+    # refactor away from resolving ownership itself, and a query method with a
+    # defaultable ``agent_id`` would be one keyword away from a Project-wide
+    # read. Neither is possible here: both scope arguments are required
+    # positional-keyword, and there is no flag that removes a predicate.
+    #
+    # Direction differs by entity, deliberately. Sessions ascend, matching the
+    # already-shipped ``GET /projects/{id}/sessions`` so one entity does not have
+    # two orders. Runs have no shipped order, so they take the newest-first
+    # convention the rest of the read model uses.
+
+    SESSION_ORDER = OrderSpec("started_at", "session_id", descending=False)
+    RUN_ORDER = OrderSpec("created_at", "run_id", descending=True)
+
+    def list_sessions_for_agent(
+        self, *, project_id: str, agent_id: str, query: SessionQuery, cursor=None,
+    ) -> tuple[list[sqlite3.Row], tuple[str, str] | None]:
+        """Sessions owned by ``agent_id`` in ``project_id``. BOTH are required.
+
+        ``project_id`` is the resolved durable identity, never the caller's key:
+        the key scopes idempotency, the id carries authority (§10.6).
+        """
+        order = self.SESSION_ORDER
+        clauses = ["project_id = ?", "owner_agent_id = ?"]
+        params: list[Any] = [project_id, agent_id]
+        if query.status is not None:
+            clauses.append("status = ?")
+            params.append(query.status)
+        for date_range, column in (
+            (query.started, "started_at"), (query.ended, "ended_at"),
+        ):
+            range_clauses, range_params = date_range.clauses(
+                NORMALIZED_INSTANT.format(column=column)
+            )
+            clauses.extend(range_clauses)
+            params.extend(range_params)
+        if cursor is not None:
+            keyset, keyset_params = order.keyset_clause(cursor)
+            clauses.append(keyset)
+            params.extend(keyset_params)
+        rows = self._conn.execute(
+            f"""SELECT *, {order.normalized_sort} AS _sort_value FROM sessions
+                 WHERE {' AND '.join(clauses)}
+                 {order.order_by()} LIMIT ?""",  # nosec B608 - fixed names
+            (*params, query.limit + 1),
+        ).fetchall()
+        return _paginate(rows, query.limit, "session_id")
+
+    def list_runs_for_agent(
+        self, *, project_id: str, agent_id: str, query: RunQuery, cursor=None,
+    ) -> tuple[list[sqlite3.Row], tuple[str, str] | None]:
+        """Runs owned by ``agent_id`` in ``project_id``, newest first.
+
+        ``created_at`` orders these, not ``started_at``: ``started_at`` is
+        NULLABLE for legacy PENDING Runs, and a NULL sort value normalizes to
+        NULL, which the keyset predicate excludes -- making those Runs
+        unreachable on every page after the first.
+
+        ``query.session_id`` narrows to one Session. It is a filter, never the
+        authorization: a Session belonging to another agent simply matches
+        nothing, because the ownership predicate is applied regardless.
+        """
+        order = self.RUN_ORDER
+        clauses = ["project_id = ?", "owner_agent_id = ?"]
+        params: list[Any] = [project_id, agent_id]
+        if query.session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(query.session_id)
+        if query.status is not None:
+            clauses.append("status = ?")
+            params.append(query.status)
+        for date_range, column in (
+            (query.created, "created_at"), (query.started, "started_at"),
+            (query.completed, "completed_at"),
+        ):
+            range_clauses, range_params = date_range.clauses(
+                NORMALIZED_INSTANT.format(column=column)
+            )
+            clauses.extend(range_clauses)
+            params.extend(range_params)
+        if cursor is not None:
+            keyset, keyset_params = order.keyset_clause(cursor)
+            clauses.append(keyset)
+            params.extend(keyset_params)
+        rows = self._conn.execute(
+            f"""SELECT *, {order.normalized_sort} AS _sort_value FROM runs
+                 WHERE {' AND '.join(clauses)}
+                 {order.order_by()} LIMIT ?""",  # nosec B608 - fixed names
+            (*params, query.limit + 1),
+        ).fetchall()
+        return _paginate(rows, query.limit, "run_id")
+
+    ACTION_ORDER = OrderSpec("created_at", "action_id", descending=True)
+
+    def _action_clauses(self, query, *, extra, params):
+        """Filter clauses shared by both Action listings.
+
+        The Decision filters are an EXISTS subquery, never a join: an Action has
+        one or more Decisions, so joining would duplicate the driving row and
+        destroy the tiebreak's uniqueness -- which is what makes the page order
+        total.
+        """
+        clauses = list(extra)
+        if query.session_id is not None:
+            clauses.append("a.session_id = ?")
+            params.append(query.session_id)
+        if query.run_id is not None:
+            clauses.append("a.run_id = ?")
+            params.append(query.run_id)
+        if query.action_type is not None:
+            clauses.append("a.action_type = ?")
+            params.append(query.action_type)
+        range_clauses, range_params = query.created.clauses(
+            NORMALIZED_INSTANT.format(column="a.created_at")
+        )
+        clauses.extend(range_clauses)
+        params.extend(range_params)
+        exists, exists_params = query.decision_exists_clause(
+            risk_column="d2.risk_scores_json"
+        )
+        if exists:
+            clauses.append(exists)
+            params.extend(exists_params)
+        return clauses
+
+    def list_actions_for_agent(
+        self, *, project_id: str, agent_id: str, query: ActionQuery, cursor=None,
+    ):
+        """Actions belonging to ``agent_id`` in ``project_id``, newest first.
+
+        Ownership comes from ``actions.agent_id`` -- the same link ``/decisions``
+        enforces -- AND from Project linkage. Both are required; neither is
+        defaultable.
+
+        Only FULLY LINKED Actions appear. A Phase 1 standalone Action has a null
+        ``project_id``, so the scope predicate excludes it by construction rather
+        than by a special case; it stays readable through its own compatible path
+        (``domain_store.load_canonical_action``), exactly as before.
+        """
+        order = self.ACTION_ORDER
+        params: list[Any] = [project_id, agent_id]
+        clauses = self._action_clauses(
+            query, extra=["a.project_id = ?", "a.agent_id = ?"], params=params,
+        )
+        if cursor is not None:
+            keyset, keyset_params = order.keyset_clause(cursor)
+            clauses.append(keyset)
+            params.extend(keyset_params)
+        rows = self._conn.execute(
+            f"""SELECT a.*, {order.normalized_sort} AS _sort_value
+                  FROM actions AS a
+                 WHERE {' AND '.join(clauses)}
+                 {order.order_by()} LIMIT ?""",  # nosec B608 - fixed names
+            (*params, query.limit + 1),
+        ).fetchall()
+        return _paginate(rows, query.limit, "action_id")
+
+    def actions_page(
+        self, *, agent_id: str, project_scope: str | None, query: ActionQuery, cursor=None,
+    ):
+        """Resolve the caller's key, then read. Returns (models, next)."""
+        project_id = self._resolve_project_id(
+            agent_id, normalize_project_scope(project_scope),
+        )
+        rows, nxt = self.list_actions_for_agent(
+            project_id=project_id, agent_id=agent_id, query=query, cursor=cursor,
+        )
+        return action_read_models(self._conn, rows, project_id=project_id), nxt
+
+    # -- public, key-resolving wrappers ------------------------------------
+
+    def sessions_page(
+        self, *, agent_id: str, project_scope: str | None, query: SessionQuery, cursor=None,
+    ):
+        """Resolve the caller's key, then read. Returns (rows, next, activity).
+
+        Authorization happens HERE, in resolution: an agent without a grant for
+        the key gets the same non-disclosing error as one asking for a Project
+        that does not exist.
+        """
+        project_id = self._resolve_project_id(
+            agent_id, normalize_project_scope(project_scope),
+        )
+        rows, nxt = self.list_sessions_for_agent(
+            project_id=project_id, agent_id=agent_id, query=query, cursor=cursor,
+        )
+        # Batched: deriving this per row would be ~6 queries each.
+        activity = last_activity_for(
+            self._conn, scope="session_id",
+            scope_ids=[row["session_id"] for row in rows],
+        )
+        return rows, nxt, activity
+
+    def runs_page(
+        self, *, agent_id: str, project_scope: str | None, query: RunQuery, cursor=None,
+    ):
+        """See :meth:`sessions_page`."""
+        project_id = self._resolve_project_id(
+            agent_id, normalize_project_scope(project_scope),
+        )
+        rows, nxt = self.list_runs_for_agent(
+            project_id=project_id, agent_id=agent_id, query=query, cursor=cursor,
+        )
+        activity = last_activity_for(
+            self._conn, scope="run_id", scope_ids=[row["run_id"] for row in rows],
+        )
+        return rows, nxt, activity
+
+    def scope_fingerprint_for(self, *, agent_id: str, project_scope: str | None) -> str:
+        """The cursor scope binding for this authenticated caller.
+
+        A fingerprint of the RESOLVED identity, so agent B cannot resume agent
+        A's traversal even before the ownership predicate runs. It is a digest,
+        never the ids themselves -- a cursor carries no authorization and should
+        not carry an identity either.
+        """
+        project_id = self._resolve_project_id(
+            agent_id, normalize_project_scope(project_scope),
+        )
+        return cursor_fingerprint({"project_id": project_id, "agent_id": agent_id})
 
     # ---------------------------------------------------------------- activity
     #

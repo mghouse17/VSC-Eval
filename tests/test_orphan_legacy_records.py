@@ -42,6 +42,7 @@ class OrphanConfig(Config):
     VOSCUS_POLICY_PATH = "policies/examples.yaml"
     VOSCUS_AGENT_KEYS = {"key-1": "agent-1", "key-2": "agent-2"}
     VOSCUS_ADMIN_KEY = ADMIN_KEY
+    VOSCUS_CURSOR_SIGNING_KEY = "test-cursor-signing-key-32-bytes!"
     VOSCUS_OPERATOR_KEYS = {ADMIN_KEY: "operator-alice"}
 
 
@@ -246,13 +247,20 @@ def test_a_legacy_unowned_session_is_hidden_from_agents_but_visible_to_the_opera
     )
 
 
-def test_a_legacy_unowned_run_has_no_operator_http_path_to_appear_on():
-    """Recorded as a fact about today's surface, not a wish.
+def test_a_legacy_unowned_run_is_hidden_from_agents_and_listed_by_operators():
+    """The decision Chunk B's guard demanded, now that the endpoint exists.
 
-    A legacy-unowned Run is hidden from agent reads, and unlike Sessions there is
-    no operator Run endpoint for it to show up on. If one is ever added, this
-    test fails -- which is the point: that endpoint needs a deliberate decision
-    about legacy-unowned rows rather than inheriting one by accident.
+    Chunk B recorded "no operator Run endpoint exists for it to appear on" and
+    left a tripwire so that adding one would force an explicit choice rather than
+    inheriting a behaviour. Chunk C added `GET /projects/{id}/runs`.
+
+    **The choice is: identical to Sessions.** Hidden from agent reads, which
+    filter on `owner_agent_id`; listed by the operator endpoint, which spans
+    every agent by design. Any other answer would make Sessions and Runs disagree
+    about the same class of row on two endpoints an operator reads side by side.
+
+    Nothing is fabricated to make the row presentable: it keeps its null
+    `owner_agent_id`, and the response says so.
     """
     app = _app()
     client = app.test_client()
@@ -262,13 +270,40 @@ def test_a_legacy_unowned_run_has_no_operator_http_path_to_appear_on():
 
     assert client.get(
         f"/runs/{run_id}", headers=_headers("g-run"),
-    ).status_code == 404
+    ).status_code == 404, "agent reads filter on owner_agent_id"
 
-    routes = {str(rule) for rule in app.url_map.iter_rules()}
-    assert "/projects/<project_id>/runs" not in routes, (
-        "an operator Run listing now exists; decide explicitly what it does with "
-        "legacy-unowned Runs before relaxing this test"
+    project_id = conn.execute(
+        "SELECT project_id FROM project_keys WHERE project_key = 'orph'"
+    ).fetchone()[0]
+    listed = client.get(
+        f"/projects/{project_id}/runs?limit=100", headers=_admin(),
     )
+
+    assert listed.status_code == 200
+    rows = listed.get_json()["runs"]
+    assert run_id in [row["run_id"] for row in rows], (
+        "the operator Project listing spans all agents, owned or not"
+    )
+    assert next(
+        row for row in rows if row["run_id"] == run_id
+    )["owner_agent_id"] is None, "the absent owner is reported, not invented"
+
+
+def test_a_legacy_unowned_run_is_also_reachable_as_an_operator_detail_read():
+    """The detail endpoint follows the listing; one row, one visibility rule."""
+    app = _app()
+    client = app.test_client()
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+    session_id = _insert_legacy_session(conn)
+    run_id = _insert_legacy_run(conn, session_id)
+    project_id = conn.execute(
+        "SELECT project_id FROM project_keys WHERE project_key = 'orph'"
+    ).fetchone()[0]
+
+    response = client.get(f"/projects/{project_id}/runs/{run_id}", headers=_admin())
+
+    assert response.status_code == 200
+    assert response.get_json()["owner_agent_id"] is None
 
 
 # --- what may not happen to them --------------------------------------------

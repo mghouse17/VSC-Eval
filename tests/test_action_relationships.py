@@ -18,7 +18,11 @@ import json
 import sqlite3
 from uuid import uuid4
 
+import inspect
+
 import pytest
+
+from tests.query_count_support import count_queries
 
 from tests.factories import make_action, make_policy_set
 from tests.project_provisioning import provision_project
@@ -122,8 +126,8 @@ def test_parentage_lives_only_in_the_edge_table(env):
         "SELECT * FROM actions WHERE action_id = ?", (child,)
     ).fetchone())
     assert after == before, "the Action row is not where parentage lives"
-    assert rel.parent_of(env, child) == parent
-    assert rel.children_of(env, parent) == [child]
+    assert rel.parent_of(env, child, project_id=session.project_id) == parent
+    assert rel.children_of(env, parent, project_id=session.project_id) == [child]
 
 
 def test_parent_lookup_survives_deleting_nothing_but_the_edge_table(env):
@@ -180,7 +184,7 @@ def test_self_parent_is_refused(env):
             env, parent_id=action_id, child_id=action_id,
             project_id=session.project_id, created_by="agent-1",
         )
-    assert rel.parent_of(env, action_id) is None
+    assert rel.parent_of(env, action_id, project_id=session.project_id) is None
 
 
 def test_cross_project_edge_is_refused(env):
@@ -194,7 +198,9 @@ def test_cross_project_edge_is_refused(env):
             env, parent_id=parent, child_id=child,
             project_id=session_a.project_id, created_by="agent-1",
         )
-    assert rel.parent_of(env, child) is None
+    # Scoped to the child's OWN Project: the edge was refused, so no parent
+    # exists in either Project.
+    assert rel.parent_of(env, child, project_id=session_b.project_id) is None
 
 
 def test_a_standalone_action_cannot_participate(env):
@@ -213,7 +219,7 @@ def test_a_standalone_action_cannot_participate(env):
                 env, parent_id=parent, child_id=child,
                 project_id=session.project_id, created_by="agent-1",
             )
-    assert rel.parent_of(env, linked) is None
+    assert rel.parent_of(env, linked, project_id=session.project_id) is None
 
 
 def test_a_child_may_not_gain_a_second_parent(env):
@@ -231,7 +237,7 @@ def test_a_child_may_not_gain_a_second_parent(env):
             env, parent_id=second, child_id=child,
             project_id=session.project_id, created_by="agent-1",
         )
-    assert rel.parent_of(env, child) == first, "the original parent must be intact"
+    assert rel.parent_of(env, child, project_id=session.project_id) == first, "the original parent must be intact"
 
 
 @pytest.mark.parametrize("depth", [2, 3])
@@ -247,13 +253,13 @@ def test_a_cycle_is_refused_at_any_depth(env, depth):
             env, parent_id=parent, child_id=child,
             project_id=session.project_id, created_by="agent-1",
         )
-    before = [rel.parent_of(env, node) for node in chain]
+    before = [rel.parent_of(env, node, project_id=session.project_id) for node in chain]
     with pytest.raises(RelationshipCycleError):
         rel.record_parent_of(
             env, parent_id=chain[-1], child_id=chain[0],
             project_id=session.project_id, created_by="agent-1",
         )
-    assert [rel.parent_of(env, node) for node in chain] == before
+    assert [rel.parent_of(env, node, project_id=session.project_id) for node in chain] == before
 
 
 def test_queryable_from_both_directions(env):
@@ -266,8 +272,8 @@ def test_queryable_from_both_directions(env):
             env, parent_id=parent, child_id=child,
             project_id=session.project_id, created_by="agent-1",
         )
-    assert sorted(rel.children_of(env, parent)) == sorted(kids)
-    assert {rel.parent_of(env, child) for child in kids} == {parent}
+    assert sorted(rel.children_of(env, parent, project_id=session.project_id)) == sorted(kids)
+    assert {rel.parent_of(env, child, project_id=session.project_id) for child in kids} == {parent}
 
 
 # --- duplicate semantics (D1d) ----------------------------------------------
@@ -378,7 +384,7 @@ def test_direct_sql_cannot_close_a_cycle(env):
                     relationship_type, created_by)
                 VALUES (?, ?, ?, ?, 'PARENT_OF', 'direct')""",
                 (str(uuid4()), session.project_id, b, a))
-    assert rel.parent_of(env, a) is None
+    assert rel.parent_of(env, a, project_id=session.project_id) is None
 
 
 def test_relationships_are_append_only(env):
@@ -396,7 +402,7 @@ def test_relationships_are_append_only(env):
     with pytest.raises(sqlite3.IntegrityError, match="append-only"):
         _direct(env, "DELETE FROM action_relationships WHERE relationship_id = ?",
                 (relationship_id,))
-    assert rel.parent_of(env, child) == parent
+    assert rel.parent_of(env, child, project_id=session.project_id) == parent
 
 
 def test_only_parent_of_is_admitted_for_now(env):
@@ -476,5 +482,149 @@ def test_a_failed_audit_append_takes_the_relationship_with_it(monkeypatch, env):
     assert env.execute(
         "SELECT COUNT(*) FROM audit_log WHERE event_type = 'action_relationship_recorded'"
     ).fetchone()[0] == 0
-    assert rel.parent_of(env, child) is None
+    assert rel.parent_of(env, child, project_id=session.project_id) is None
     assert verify_audit_chain(env).valid is True
+
+
+# ---------------------------------------------------------------------------
+# Project scope and batching (Chunk C).
+#
+# Migration 035's triggers already guarantee both endpoints of an edge belong to
+# the edge's Project, so an unscoped read returns the right answer TODAY. The
+# scope is required anyway: a guarantee that lives only in a trigger is one
+# schema relaxation away from a cross-Project leak, with nothing in the query's
+# signature to show the caller ever considered it.
+# ---------------------------------------------------------------------------
+
+
+def test_every_public_relationship_read_requires_a_project_scope():
+    """Structural, so a new unscoped public read cannot be added quietly."""
+    scoped = {"parent_of", "children_of", "parents_for", "record_parent_of"}
+    missing = []
+    for name in scoped:
+        parameters = set(inspect.signature(getattr(rel, name)).parameters)
+        if "project_id" not in parameters:
+            missing.append(name)
+
+    assert missing == [], f"unscoped relationship reads: {missing}"
+
+
+def test_no_new_public_relationship_read_escapes_the_scope_rule():
+    """``__all__`` is the public surface; every read in it must be scoped.
+
+    ``relationship_row`` is exempt: it fetches one immutable row by its own
+    primary key for inspection, and carries no traversal.
+    """
+    exempt = {"PARENT_OF", "relationship_row"}
+    unscoped = [
+        name for name in rel.__all__
+        if name not in exempt
+        and "project_id" not in inspect.signature(getattr(rel, name)).parameters
+    ]
+
+    assert unscoped == []
+
+
+def test_a_parent_lookup_scoped_to_another_project_finds_nothing(env):
+    """The scope is applied, not merely accepted."""
+    db = DatabaseService(env)
+    session, run = _tree(env, key="scoped-a")
+    other, _other_run = _tree(env, key="scoped-b")
+    parent = _linked_action(env, db, session, run, request_id="p")
+    child = _linked_action(env, db, session, run, request_id="c")
+    rel.record_parent_of(
+        env, parent_id=parent, child_id=child,
+        project_id=session.project_id, created_by="agent-1",
+    )
+
+    assert rel.parent_of(env, child, project_id=session.project_id) == parent
+    assert rel.parent_of(env, child, project_id=other.project_id) is None
+
+
+def test_a_children_lookup_scoped_to_another_project_finds_nothing(env):
+    db = DatabaseService(env)
+    session, run = _tree(env, key="scoped-c")
+    other, _other_run = _tree(env, key="scoped-d")
+    parent = _linked_action(env, db, session, run, request_id="p")
+    child = _linked_action(env, db, session, run, request_id="c")
+    rel.record_parent_of(
+        env, parent_id=parent, child_id=child,
+        project_id=session.project_id, created_by="agent-1",
+    )
+
+    assert rel.children_of(env, parent, project_id=session.project_id) == [child]
+    assert rel.children_of(env, parent, project_id=other.project_id) == []
+
+
+def test_the_batched_lookup_agrees_with_the_singular_one(env):
+    """One derivation, two entry points -- they must not drift apart."""
+    db = DatabaseService(env)
+    session, run = _tree(env, key="batch")
+    parent = _linked_action(env, db, session, run, request_id="p")
+    kids = [_linked_action(env, db, session, run, request_id=f"c{i}") for i in range(4)]
+    for child in kids:
+        rel.record_parent_of(
+            env, parent_id=parent, child_id=child,
+            project_id=session.project_id, created_by="agent-1",
+        )
+    ids = [parent, *kids]
+
+    batched = rel.parents_for(env, ids, project_id=session.project_id)
+
+    assert batched == {
+        action_id: rel.parent_of(env, action_id, project_id=session.project_id)
+        for action_id in ids
+    }
+
+
+def test_the_batched_lookup_is_one_query_however_many_actions(env):
+    """The N+1 this exists to prevent, asserted as invariance."""
+    db = DatabaseService(env)
+    session, run = _tree(env, key="batch-cost")
+    parent = _linked_action(env, db, session, run, request_id="p")
+    kids = [_linked_action(env, db, session, run, request_id=f"c{i}") for i in range(6)]
+    for child in kids:
+        rel.record_parent_of(
+            env, parent_id=parent, child_id=child,
+            project_id=session.project_id, created_by="agent-1",
+        )
+
+    _one, one_log = count_queries(
+        env, lambda: rel.parents_for(env, kids[:1], project_id=session.project_id),
+    )
+    _many, many_log = count_queries(
+        env, lambda: rel.parents_for(env, kids, project_id=session.project_id),
+    )
+
+    assert len(one_log) == len(many_log) == 1
+
+
+def test_a_root_action_maps_to_none_rather_than_being_absent(env):
+    """A root Action is the common case; the caller should not have to guess."""
+    db = DatabaseService(env)
+    session, run = _tree(env, key="root")
+    orphan = _linked_action(env, db, session, run, request_id="root")
+
+    assert rel.parents_for(env, [orphan], project_id=session.project_id) == {orphan: None}
+
+
+def test_the_batched_lookup_issues_no_query_for_no_actions(env):
+    _result, log = count_queries(env, lambda: rel.parents_for(env, [], project_id="p"))
+
+    assert log == []
+
+
+def test_the_batched_lookup_is_project_scoped(env):
+    db = DatabaseService(env)
+    session, run = _tree(env, key="batch-scope")
+    other, _other_run = _tree(env, key="batch-scope-other")
+    parent = _linked_action(env, db, session, run, request_id="p")
+    child = _linked_action(env, db, session, run, request_id="c")
+    rel.record_parent_of(
+        env, parent_id=parent, child_id=child,
+        project_id=session.project_id, created_by="agent-1",
+    )
+
+    assert rel.parents_for(
+        env, [child], project_id=other.project_id,
+    ) == {child: None}

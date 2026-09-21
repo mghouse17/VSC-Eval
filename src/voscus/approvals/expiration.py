@@ -14,7 +14,7 @@ from typing import Any
 
 from voscus.domain_model.common import format_utc
 
-__all__ = ["expiration_fields", "is_expired"]
+__all__ = ["effective_status", "expiration_fields", "is_expired"]
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -35,6 +35,28 @@ def is_expired(
     if expires_at is None:
         return False
     return _as_utc(now) >= _as_utc(expires_at)
+
+
+def effective_status(status: str, expires_at: datetime | None, *, now: datetime) -> str:
+    """The status a reader should SEE, which is not always the one stored.
+
+    An approval whose deadline has passed is expired whether or not a writer has
+    got round to recording it. Previously the read paths forced that agreement by
+    *writing* -- a lazy sweep on every list and detail request -- which made a GET
+    take a write transaction, append to the audit chain, and (because it re-ran per
+    page) insert rows mid-traversal at their immutable created_at position, where a
+    cursor had already passed them. The read caused its own omission.
+
+    Projecting instead of writing removes all three problems. Materialization still
+    happens, on the authorized mutation paths where it belongs:
+    ``DatabaseService.resolve_approval`` expires a due approval in its own
+    transaction before resolving, so the *write* path stays fail-closed
+    independently of anything here.
+
+    Used by the filter predicate AND the response body, so what a caller filters on
+    and what they are shown can never disagree.
+    """
+    return "expired" if is_expired(status, expires_at, now=now) else status
 
 
 def expiration_fields(

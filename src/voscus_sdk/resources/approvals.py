@@ -24,6 +24,7 @@ from voscus_sdk.exceptions import (
 )
 from voscus_sdk.identifiers import generate_idempotency_key
 from voscus_sdk.models.approvals import Approval, ApprovalStatus
+from voscus_sdk.models.common import Page
 from voscus_sdk.resources.base import Resource
 from voscus_sdk.transport.http import HttpTransport
 
@@ -97,6 +98,46 @@ class Approvals(Resource):
         path = "/approvals" + _query(params)
         response = self._transport.request("GET", path)
         return self._parse_list(Approval, response, envelope="approvals")
+
+    def list_page(  # pylint: disable=too-many-arguments
+        self,
+        *,
+        status: str | None = None,
+        agent: str | None = None,
+        action_type: str | None = None,
+        decision: str | None = None,
+        repository: str | None = None,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> Page:
+        """List approvals as a :class:`Page`, carrying ``next_cursor``.
+
+        The paginating form of :meth:`list`. ``list`` returns a bare list and
+        therefore drops the token, so a caller using it can never reach page two
+        even though it accepts a ``cursor``. That signature is kept unchanged
+        because it is shipped and asserted against; this is the sibling that
+        actually paginates.
+
+        Pass ``page.next_cursor`` back as ``cursor`` until it is ``None``. Do not
+        change the filters mid-traversal -- the server binds each token to its
+        normalized filter set and refuses a mismatch. Changing ``limit`` IS
+        allowed: page size is not part of the binding.
+        """
+        params: dict[str, str] = {}
+        for key, value in (
+            ("status", status), ("agent", agent), ("action_type", action_type),
+            ("decision", decision), ("repository", repository),
+            ("created_after", created_after), ("created_before", created_before),
+            ("cursor", cursor),
+        ):
+            if value is not None:
+                params[key] = value
+        if limit is not None:
+            params["limit"] = str(limit)
+        response = self._transport.request("GET", "/approvals" + _query(params))
+        return self._parse_page(Approval, response, envelope="approvals")
 
     def get(self, approval_id: str) -> Approval:
         """Fetch one approval — ``GET /approvals/{id}`` (future server route)."""

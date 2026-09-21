@@ -56,6 +56,8 @@ class StampConfig(Config):
     VOSCUS_POLICY_PATH = "policies/examples.yaml"
     VOSCUS_AGENT_KEYS = {"key-1": "agent-1"}
     VOSCUS_ADMIN_KEY = ADMIN_KEY
+    # GET /approvals is cursor-only, so the signing key is required.
+    VOSCUS_CURSOR_SIGNING_KEY = "test-cursor-signing-key-32-bytes!"
     VOSCUS_OPERATOR_KEYS = {ADMIN_KEY: "operator-alice"}
 
 

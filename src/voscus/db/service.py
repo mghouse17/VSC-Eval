@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -34,6 +33,12 @@ from voscus.db.store import (
     record_action,
     record_decision,
     resolve_escalation,
+)
+from voscus.db.listing import NORMALIZED_INSTANT
+from voscus.domain.risk import (
+    InvalidStoredRiskError,
+    overall_risk_from_decoded,
+    parse_overall_risk,
 )
 from voscus.db.txn import unit_of_work
 from voscus.engine.action_schema import Action
@@ -107,36 +112,32 @@ _AUDIT_LOG_SELECT = """
 
 
 def _overall_risk_from_decoded(decoded: dict[str, Any]) -> float | None:
-    """Validate+extract overall_risk from an ALREADY-DECODED risk-scores
-    dict. Split out from _overall_risk_from_json so callers that already
-    have a decoded dict (comparing audit-native vs joined risk snapshots)
-    don't need to re-parse JSON text.
+    """Validate+extract overall_risk from an ALREADY-DECODED risk-scores dict.
 
-    json.loads accepts NaN/Infinity/-Infinity by default (a non-standard
-    extension), so a corrupted stored value could otherwise parse to a
-    "valid" float undetected — math.isfinite() plus the canonical [0, 1]
-    range check close that gap.
+    The rule itself now lives in :mod:`voscus.domain.risk`, so the Chunk C read
+    model applies the SAME validation rather than a second copy of it -- a drift
+    between two copies would not raise, it would silently classify a corrupt
+    value into a risk band.
+
+    The name and the ``DatabaseError`` type are kept: several callers in this
+    module already catch that type, and translating here makes the extraction a
+    move rather than a change of contract.
     """
-    value = decoded.get("overall_risk")
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise DatabaseError("Stored overall risk is invalid")
-    numeric_value = float(value)
-    if not math.isfinite(numeric_value) or not 0.0 <= numeric_value <= 1.0:
-        raise DatabaseError("Stored overall risk is invalid")
-    return numeric_value
+    try:
+        return overall_risk_from_decoded(decoded)
+    except InvalidStoredRiskError as exc:
+        raise DatabaseError(str(exc)) from exc
 
 
 def _overall_risk_from_json(risk_scores_json: str) -> float | None:
-    """Fail-closed decode of the persisted overall_risk value."""
+    """Fail-closed decode of the persisted overall_risk value.
+
+    See :func:`_overall_risk_from_decoded` on why this delegates.
+    """
     try:
-        decoded = json.loads(risk_scores_json)
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise DatabaseError("Stored risk scores are invalid") from exc
-    if not isinstance(decoded, dict):
-        raise DatabaseError("Stored risk scores are invalid")
-    return _overall_risk_from_decoded(decoded)
+        return parse_overall_risk(risk_scores_json)
+    except InvalidStoredRiskError as exc:
+        raise DatabaseError(str(exc)) from exc
 
 
 def _decode_stored_json_object(value: str | None, *, error_message: str) -> dict[str, Any] | None:
@@ -928,13 +929,26 @@ class DatabaseService:
         created_before: str | None = None,
         limit: int = 50,
         cursor: tuple[str, str] | None = None,
+        as_of: datetime | None = None,
     ) -> tuple[list[dict[str, Any]], tuple[str, str] | None]:
         """Filtered, newest-first, keyset-paginated approval listing.
 
-        Applies the lazy expiry sweep to all currently-due pending approvals first,
-        so a due approval never appears as pending, then returns the joined rows plus
-        an optional next-page cursor ``(created_at, escalation_id)``. The route
-        composes the operator-facing items (canonical envelope + expiration). Row
+        **This is a read. It writes nothing.** It previously swept every due
+        approval to ``expired`` first -- a write transaction and an audit-chain
+        append on every GET, unbounded by ``limit``, and re-run at the top of each
+        page. Because ``created_at`` is immutable, a row the sweep moved into an
+        ``expired`` result set landed at a position the cursor had already passed
+        and was never returned: the read caused its own omission. Expiry is now
+        *projected* (see ``voscus.approvals.expiration.effective_status``) and
+        materialized only on the authorized mutation paths.
+
+        ``as_of`` pins the instant the pending/expired boundary is evaluated at.
+        A traversal passes the same value on every page, so one scan sees one
+        consistent boundary; omitted, it defaults to now.
+
+        Returns the joined rows plus an optional next-page cursor
+        ``(created_at, escalation_id)``. The route composes the operator-facing
+        items (canonical envelope + expiration). Row
         ``reviewer``/``review_outcome``/``reason`` are the live projection columns
         (NULL for resolutions recorded only in the audit log); the detail endpoint
         reconstructs those fully.
@@ -951,36 +965,60 @@ class DatabaseService:
             raise ApprovalValidationError(
                 f"status must be one of {sorted(_APPROVAL_LIST_STATUSES)!r} or omitted"
             )
-        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        with unit_of_work(self._conn):
-            due = self._conn.execute(
-                "SELECT escalation_id FROM escalations WHERE status = 'pending' "
-                "AND expires_at IS NOT NULL AND datetime(expires_at) <= datetime(?)",
-                (now_str,),
-            ).fetchall()
-            for due_row in due:
-                expire_escalation_if_due(self._conn, due_row["escalation_id"])
+        now_str = (as_of or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S")
 
         clauses: list[str] = []
         params: list[Any] = []
+        # The status predicate is PROJECTED, not compared to the stored column, so
+        # it agrees with what the response body shows. `pending` must exclude a row
+        # whose deadline has passed, and `expired` must include it -- otherwise a
+        # due approval is either listed as pending or reachable from neither
+        # filter. Every other status is stored-only and needs no projection.
+        if status == "pending":
+            clauses.append(
+                "e.status = 'pending' AND (e.expires_at IS NULL "
+                "OR datetime(e.expires_at) > datetime(?))"
+            )
+            params.append(now_str)
+        elif status == "expired":
+            clauses.append(
+                "(e.status = 'expired' OR (e.status = 'pending' "
+                "AND e.expires_at IS NOT NULL "
+                "AND datetime(e.expires_at) <= datetime(?)))"
+            )
+            params.append(now_str)
+        elif status is not None:
+            clauses.append("e.status = ?")
+            params.append(status)
         for column, value in (
-            ("e.status", status), ("a.agent_id", agent), ("a.action_type", action_type),
+            ("a.agent_id", agent), ("a.action_type", action_type),
             ("d.decision", decision), ("a.target_resource", repository),
         ):
             if value is not None:
                 clauses.append(f"{column} = ?")
                 params.append(value)
+        # The sort key goes through the SHARED normalization, not datetime().
+        #
+        # Both order correctly, so this is not a bug fix -- it is what makes
+        # migration 042's expression index usable. SQLite matches expression
+        # indexes structurally, so an index on strftime(...) is simply never
+        # chosen by a query spelled datetime(...), and the listing silently stays
+        # a full scan plus a sort. Bounds are normalized through the same
+        # expression so neither side of a comparison carries a precision the
+        # other cannot express.
+        sort_key = NORMALIZED_INSTANT.format(column="e.created_at")
+        bound = NORMALIZED_INSTANT.format(column="?")
         if created_after is not None:
-            clauses.append("datetime(e.created_at) >= datetime(?)")
+            clauses.append(f"{sort_key} >= {bound}")
             params.append(created_after)
         if created_before is not None:
-            clauses.append("datetime(e.created_at) <= datetime(?)")
+            clauses.append(f"{sort_key} <= {bound}")
             params.append(created_before)
         if cursor is not None:
             cur_created, cur_id = cursor
             clauses.append(
-                "(datetime(e.created_at) < datetime(?) "
-                "OR (datetime(e.created_at) = datetime(?) AND e.escalation_id < ?))"
+                f"({sort_key} < {bound} "
+                f"OR ({sort_key} = {bound} AND e.escalation_id < ?))"
             )
             params.extend([cur_created, cur_created, cur_id])
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
@@ -993,7 +1031,7 @@ class DatabaseService:
             "FROM escalations e "
             "JOIN decisions d ON e.decision_id = d.decision_id "
             "JOIN actions a ON d.action_id = a.action_id"
-            f"{where} ORDER BY datetime(e.created_at) DESC, e.escalation_id DESC LIMIT ?"
+            f"{where} ORDER BY {sort_key} DESC, e.escalation_id DESC LIMIT ?"
         )
         params.append(limit + 1)
         rows = [dict(r) for r in self._conn.execute(sql, params).fetchall()]

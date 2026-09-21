@@ -13,8 +13,6 @@ conflicting one is 409; an expired approval is 409; unknown is 404.
 
 from __future__ import annotations
 
-import base64
-import binascii
 import logging
 import sqlite3
 from datetime import datetime, timezone
@@ -23,13 +21,23 @@ from typing import Any
 from flask import Blueprint, current_app, jsonify, request
 
 from voscus.approvals.detail import compose_approval_detail
-from voscus.approvals.expiration import expiration_fields
+from voscus.approvals.expiration import effective_status, expiration_fields
 from voscus.db.errors import (
     ApprovalAlreadyResolvedError,
     ApprovalExpiredError,
     ApprovalNotFoundError,
     ApprovalValidationError,
 )
+from voscus.db.cursor import (
+    Cursor,
+    CursorSigningUnavailableError,
+    InvalidCursorError,
+    decode_cursor,
+    encode_cursor,
+    fingerprint,
+    resolve_signing_key,
+)
+from voscus.db.listing import normalize_instant
 from voscus.db.store import DatabaseError
 from voscus.domain_model.common import DomainModelError, format_utc, parse_timestamp
 from voscus.routes.support import (
@@ -88,20 +96,43 @@ def _service(request_id: str):
     return svc, None
 
 
-def _encode_cursor(created_at: str, escalation_id: str) -> str:
-    raw = f"{created_at}|{escalation_id}".encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii")
+# This endpoint is deployment-scoped: an authenticated operator may read every
+# approval in the deployment, so there is no per-caller narrowing for a cursor to
+# bind to. The scope fingerprint is therefore a constant naming the surface --
+# honest about the fact that the scope IS the deployment, and deliberately not
+# the operator's identity, which would make a cursor caller-bound and turn it
+# into something authorization-adjacent. Ownership is enforced by the operator
+# credential on every request, never by the cursor.
+_APPROVALS_QUERY_KIND = "approvals_for_operator"
+_APPROVALS_SCOPE = fingerprint({"surface": _APPROVALS_QUERY_KIND})
 
 
-def _decode_cursor(token: str) -> tuple[str, str] | None:
+def _signing_key(request_id: str):
+    """Resolve the cursor signing key, or a 503. Returns (key, error)."""
     try:
-        raw = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
-    except (binascii.Error, UnicodeDecodeError, ValueError):
-        return None
-    created_at, sep, escalation_id = raw.partition("|")
-    if not sep or not created_at or not escalation_id:
-        return None
-    return created_at, escalation_id
+        return resolve_signing_key(
+            current_app.config.get("VOSCUS_CURSOR_SIGNING_KEY")
+        ), None
+    except CursorSigningUnavailableError:
+        # 503, not 400: the request was fine and the deployment is not. Failing
+        # closed rather than falling back to an unsigned token, because an
+        # optional signature is a downgrade hole -- and this cursor carries the
+        # `as_of` that decides whether an approval reads as pending or expired.
+        _log.error("voscus.approvals.cursor_key_missing", extra={"request_id": request_id})
+        return None, request_id_error(
+            503, "cursor_signing_unavailable",
+            "Cursor pagination is not configured", request_id,
+        )
+
+
+def _filter_fingerprint(**filters) -> str:
+    """Digest of the normalized filters, excluding page size and the cursor.
+
+    `limit` is excluded because page size changes how much of an ordered
+    sequence is returned, never which records are in it; binding it would forbid
+    a client changing page size mid-traversal for no safety gain.
+    """
+    return fingerprint(filters)
 
 
 def _list_item(row: dict[str, Any], *, now) -> dict[str, Any]:
@@ -113,7 +144,9 @@ def _list_item(row: dict[str, Any], *, now) -> dict[str, Any]:
         "decision_id": row["decision_id"],
         "action_id": row["action_id"],
         "project_id": row["project_id"],
-        "status": row["status"],
+        # Projected, not the stored column: the filter predicate uses the same
+        # projection, so a row selected as `expired` can never render `pending`.
+        "status": effective_status(row["status"], expires, now=now),
         "role": row["role"],
         "urgency": row["urgency"],
         "reviewer": row["reviewer"],
@@ -168,27 +201,59 @@ def list_approvals_route():  # pylint: disable=too-many-return-statements,too-ma
             return request_id_error(
                 400, "invalid_request", f"limit must be between 1 and {_MAX_LIMIT}", request_id
             )
+    # status defaults to 'pending' (absent param); an explicit value overrides.
+    # The DEFAULTED value is what the fingerprint sees, so `?status=pending` and
+    # an absent `status` mint interchangeable cursors -- otherwise a first page
+    # and its own continuation would reject each other over a filter neither
+    # caller changed.
+    status = args.get("status", "pending")
+    filters = {
+        "status": status,
+        "agent": args.get("agent") or args.get("actor"),
+        "action_type": args.get("action_type"),
+        "decision": args.get("decision"),
+        "repository": args.get("repository"),
+        "created_after": args.get("created_after"),
+        "created_before": args.get("created_before"),
+    }
+    filter_fingerprint = _filter_fingerprint(**filters)
+
+    key, key_error = _signing_key(request_id)
+    if key_error is not None:
+        return key_error
+
     cursor: tuple[str, str] | None = None
+    as_of: datetime | None = None
     cursor_raw = args.get("cursor")
     if cursor_raw is not None:
-        cursor = _decode_cursor(cursor_raw)
-        if cursor is None:
+        try:
+            decoded = decode_cursor(
+                cursor_raw, key=key, query_kind=_APPROVALS_QUERY_KIND,
+                scope_fingerprint=_APPROVALS_SCOPE,
+                filter_fingerprint=filter_fingerprint,
+            )
+        except InvalidCursorError:
+            # One message for malformed, unsigned, wrong-version, wrong-filter
+            # and the pre-Chunk-C bare token alike: every one of them means
+            # "restart the traversal", and distinguishing them would describe the
+            # server's key state and other callers' queries to no useful end.
             return request_id_error(400, "invalid_request", "cursor is invalid", request_id)
+        cursor = (decoded.sort_value, decoded.tiebreak_id)
+        as_of = parse_timestamp(decoded.as_of, name="as_of", allow_none=True)
 
-    # status defaults to 'pending' (absent param); an explicit value overrides.
-    status = args.get("status", "pending")
-    now = datetime.now(timezone.utc)
+    # ONE instant governs the whole response. Pinned into the cursor on the first
+    # page and reused on every later one, so a traversal sees a single
+    # pending/expired boundary -- otherwise an approval expiring mid-scan could
+    # be skipped by one page and duplicated by the next. It is deliberately NOT
+    # part of the filter fingerprint: it is carried BY the cursor, so folding it
+    # into the fingerprint that validates the cursor would make every token
+    # single-use.
+    if as_of is None:
+        as_of = datetime.now(timezone.utc)
+
     try:
         rows, next_cursor = svc.list_approvals(
-            status=status,
-            agent=args.get("agent") or args.get("actor"),
-            action_type=args.get("action_type"),
-            decision=args.get("decision"),
-            repository=args.get("repository"),
-            created_after=args.get("created_after"),
-            created_before=args.get("created_before"),
-            limit=limit,
-            cursor=cursor,
+            **filters, limit=limit, cursor=cursor, as_of=as_of,
         )
     except ApprovalValidationError as exc:
         return request_id_error(400, "invalid_request", str(exc), request_id)
@@ -196,9 +261,25 @@ def list_approvals_route():  # pylint: disable=too-many-return-statements,too-ma
         _log.error("voscus.approvals.list_failed", extra={"request_id": request_id})
         return request_id_error(500, "internal_error", "An internal error occurred", request_id)
 
+    encoded_next = None
+    if next_cursor:
+        encoded_next = encode_cursor(
+            Cursor(
+                query_kind=_APPROVALS_QUERY_KIND,
+                scope_fingerprint=_APPROVALS_SCOPE,
+                filter_fingerprint=filter_fingerprint,
+                sort_value=next_cursor[0],
+                tiebreak_id=next_cursor[1],
+                as_of=normalize_instant(as_of),
+            ),
+            key=key,
+        )
+
     body: dict[str, Any] = {
-        "approvals": [_list_item(row, now=now) for row in rows],
-        "next_cursor": _encode_cursor(*next_cursor) if next_cursor else None,
+        # The same pinned instant the predicate used, so no field of one response
+        # can disagree with another about whether an approval has expired.
+        "approvals": [_list_item(row, now=as_of) for row in rows],
+        "next_cursor": encoded_next,
         "request_id": request_id,
     }
     return jsonify(body), 200
@@ -216,9 +297,12 @@ def get_approval_route(approval_id: str):  # pylint: disable=too-many-return-sta
     if svc_err is not None:
         return svc_err
 
+    # No expiry sweep: a GET writes nothing. `compose_approval_detail` already
+    # projects expiry through `is_expired`, and one instant is resolved here and
+    # threaded in, so every field of one response agrees with itself.
+    now = datetime.now(timezone.utc)
     try:
-        svc.sweep_approval_expiry(approval_id)  # lazy expiry before read
-        detail = compose_approval_detail(svc.connection, approval_id)
+        detail = compose_approval_detail(svc.connection, approval_id, now=now)
     except (DatabaseError, DomainModelError, sqlite3.Error):
         _log.error("voscus.approvals.get_failed", extra={"request_id": request_id})
         return request_id_error(500, "internal_error", "An internal error occurred", request_id)

@@ -59,16 +59,41 @@ backwards. This is a guarantee about shipped writers, not a structural one: the
 tables are not delete-protected, and a direct ``DELETE`` (which only a test does)
 could lower it. Absolute monotonicity would require deletion protection or
 deriving from the audit chain; that trade is recorded rather than assumed.
+
+**Derived per scope, but never per row.** :func:`last_activity_for` answers for
+many entities in a fixed two statements, because a list endpoint that derived
+this one row at a time would issue roughly six queries per item -- the N+1 this
+module would otherwise create at exactly the moment it became useful. The
+singular helpers are thin delegations to it, so there is one derivation rather
+than two implementations and a test asserting they agree.
+
+**Absent and unreadable are different, and are kept apart in SQL.** A nullable
+column that is simply NULL contributes no candidate. A non-null value SQLite
+cannot interpret raises :class:`MalformedActivityTimestampError`. Collapsing the
+two -- an ``ifnull(strftime(...), <floor>)``, say -- would silently downgrade a
+corrupt timestamp into "no activity", which is the failure this whole module is
+written to avoid. The singular path already raised here, and batching must not
+be quietly more permissive than the code it replaces.
 """
 
 from __future__ import annotations
 
 import sqlite3
 from datetime import datetime
+from typing import Sequence
 
-from voscus.domain_model.common import parse_timestamp
+from voscus.domain_model.common import DomainModelError, parse_timestamp
 
-__all__ = ["run_last_activity_at", "session_last_activity_at"]
+__all__ = [
+    "MalformedActivityTimestampError",
+    "last_activity_for",
+    "run_last_activity_at",
+    "session_last_activity_at",
+]
+
+
+class MalformedActivityTimestampError(DomainModelError):
+    """A stored non-null activity timestamp is not a readable instant."""
 
 
 # Each entry contributes candidate instants for one scope column. Executions
@@ -97,43 +122,114 @@ _SESSION_SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     )),
 )
 
-# Approvals reach their Run only through their Decision: `escalations` carries a
-# decision_id but no project_id/session_id/run_id of its own, so its activity is
-# resolved by ancestry rather than by a linkage column it does not have.
-_APPROVAL_SQL = """
-    SELECT e.created_at, e.resolved_at
-      FROM escalations AS e
-      JOIN decisions   AS d ON d.decision_id = e.decision_id
-     WHERE d.{scope} = ?
-"""
+_SCOPES: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
+    "run_id": _RUN_SOURCES,
+    "session_id": _SESSION_SOURCES,
+}
+
+# The one normalization. Shared with voscus.db.listing so cursor ordering and
+# activity comparison can never disagree about what a stored instant means.
+_NORMALIZED = "strftime('%Y-%m-%d %H:%M:%f', c.ts)"
 
 
-def _candidates(
-    conn: sqlite3.Connection, sources, *, scope: str, scope_id: str,
-) -> list[str]:
-    """Every stored timestamp string that counts as activity for this scope.
+def _candidate_sql(scope: str, sources) -> str:
+    """One UNION ALL relation of every NON-NULL candidate value, with its scope.
 
-    One predicate serves every table: `runs.run_id` and `sessions.session_id`
-    are those tables' own keys, and the same names are the linkage columns on
-    everything below them, so `{scope} = ?` is correct in both directions.
+    Scope ids are bound ONCE into an ``ids`` CTE and joined against, rather than
+    repeated as an ``IN`` list per branch. With five source tables and up to
+    seven columns each that would be ~19 copies of the id list in one statement,
+    which reaches SQLite's bound-parameter ceiling on a large page for no gain.
+
+    ``IS NOT NULL`` is applied per branch, so an absent nullable column
+    contributes no row at all. That is what lets a NULL normalization mean
+    "unreadable" rather than "absent" -- the two are separated here, in SQL.
     """
-    values: list[str] = []
-    for table, columns in sources:
-        # `scope`, the table and the column names are module constants; the only
-        # caller-supplied value is bound as a parameter.
-        selected = ", ".join(columns)
-        rows = conn.execute(
-            f"SELECT {selected} FROM {table} WHERE {scope} = ?",  # nosec B608 - fixed names
-            (scope_id,),
-        ).fetchall()
-        for row in rows:
-            values.extend(value for value in tuple(row) if value is not None)
-    approvals = conn.execute(
-        _APPROVAL_SQL.format(scope=scope), (scope_id,),
+    branches = [
+        f"SELECT t.{scope} AS scope_id, t.{column} AS ts "  # nosec B608 - fixed names
+        f"FROM {table} AS t JOIN ids ON t.{scope} = ids.scope_id "
+        f"WHERE t.{column} IS NOT NULL"
+        for table, columns in sources
+        for column in columns
+    ]
+    # Approvals reach their Run only through their Decision: `escalations` carries
+    # a decision_id but no project_id/session_id/run_id of its own, so its
+    # activity is resolved by ancestry rather than by a linkage column it lacks.
+    branches.extend(
+        f"SELECT d.{scope} AS scope_id, e.{column} AS ts "  # nosec B608 - fixed names
+        "FROM escalations AS e "
+        "JOIN decisions AS d ON d.decision_id = e.decision_id "
+        f"JOIN ids ON d.{scope} = ids.scope_id "
+        f"WHERE e.{column} IS NOT NULL"
+        for column in ("created_at", "resolved_at")
+    )
+    return " UNION ALL ".join(branches)
+
+
+def last_activity_for(
+    conn: sqlite3.Connection, *, scope: str, scope_ids: Sequence[str],
+) -> dict[str, datetime | None]:
+    """Latest trusted activity instant for MANY scopes, in a fixed query count.
+
+    ``scope`` is ``"run_id"`` or ``"session_id"``. Returns one entry per
+    requested id; an id with no activity maps to ``None``, so a caller never has
+    to distinguish "absent from the result" from "no activity".
+
+    **Two statements, whatever the page size.** Neither grows a branch as
+    ``scope_ids`` grows.
+
+    **Why the maximum is finished in Python.** ``strftime('%f')`` resolves to
+    milliseconds, while ``insert_run`` stamps ``started_at`` and ``updated_at``
+    microseconds apart. Returning the SQL maximum directly would truncate a value
+    the singular derivation reports exactly. So SQL narrows to the rows tied at
+    the maximum *millisecond* -- normally one -- and Python takes the exact
+    maximum of only those.
+
+    Callers are responsible for authorization: this is invoked from inside the
+    ownership-filtered service reads, so it never widens what a caller can see.
+    """
+    sources = _SCOPES.get(scope)
+    if sources is None:
+        raise ValueError(f"unsupported activity scope {scope!r}")
+    unique_ids = list(dict.fromkeys(scope_ids))
+    if not unique_ids:
+        return {}
+
+    ids_cte = "ids(scope_id) AS (VALUES " + ", ".join(["(?)"] * len(unique_ids)) + ")"
+    candidates = _candidate_sql(scope, sources)
+
+    # 1. Fail closed on any non-null value SQLite cannot read as an instant.
+    #    Checked across the whole scoped corpus rather than only the rows that
+    #    survive a later filter: a malformed value dropped silently here would
+    #    understate activity with no signal anywhere.
+    bad = conn.execute(
+        f"""WITH {ids_cte}, c(scope_id, ts) AS ({candidates})
+            SELECT c.scope_id AS scope_id, c.ts AS ts
+              FROM c WHERE {_NORMALIZED} IS NULL LIMIT 1""",  # nosec B608 - fixed names
+        unique_ids,
+    ).fetchone()
+    if bad is not None:
+        raise MalformedActivityTimestampError(
+            f"activity timestamp {bad['ts']!r} for {scope} {bad['scope_id']!r} "
+            "is not a readable instant"
+        )
+
+    # 2. Raw values tied at each scope's maximum normalized instant.
+    rows = conn.execute(
+        f"""WITH {ids_cte}, c(scope_id, ts) AS ({candidates}),
+            n(scope_id, ts, norm) AS (SELECT c.scope_id, c.ts, {_NORMALIZED} FROM c),
+            m(scope_id, top) AS (
+                SELECT n.scope_id, MAX(n.norm) FROM n GROUP BY n.scope_id
+            )
+            SELECT n.scope_id AS scope_id, n.ts AS ts
+              FROM n JOIN m ON n.scope_id = m.scope_id
+             WHERE n.norm = m.top""",  # nosec B608 - fixed names
+        unique_ids,
     ).fetchall()
-    for row in approvals:
-        values.extend(value for value in tuple(row) if value is not None)
-    return values
+
+    grouped: dict[str, list[str]] = {scope_id: [] for scope_id in unique_ids}
+    for row in rows:
+        grouped[row["scope_id"]].append(row["ts"])
+    return {scope_id: _latest(values) for scope_id, values in grouped.items()}
 
 
 def _latest(values: list[str]) -> datetime | None:
@@ -151,10 +247,10 @@ def _latest(values: list[str]) -> datetime | None:
 def run_last_activity_at(conn: sqlite3.Connection, run_id: str) -> datetime | None:
     """Latest trusted activity instant for one Run, or None if it has none.
 
-    Callers are responsible for authorization: this is invoked from inside the
-    ownership-filtered service reads, so it never widens what a caller can see.
+    A thin delegation, deliberately: one derivation exists structurally rather
+    than a singular and a batched implementation that can drift apart.
     """
-    return _latest(_candidates(conn, _RUN_SOURCES, scope="run_id", scope_id=run_id))
+    return last_activity_for(conn, scope="run_id", scope_ids=(run_id,))[run_id]
 
 
 def session_last_activity_at(
@@ -166,6 +262,6 @@ def session_last_activity_at(
     this needs no per-Run fan-out and stays a fixed number of queries however
     many sibling Runs the Session has.
     """
-    return _latest(
-        _candidates(conn, _SESSION_SOURCES, scope="session_id", scope_id=session_id)
-    )
+    return last_activity_for(
+        conn, scope="session_id", scope_ids=(session_id,),
+    )[session_id]

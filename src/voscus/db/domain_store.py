@@ -533,10 +533,14 @@ def link_decision_hierarchy(
 
 
 
-def load_project(conn: sqlite3.Connection, project_id: str) -> Project | None:
-    row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
-    if row is None:
-        return None
+def project_from_row(row: sqlite3.Row) -> Project:
+    """Map one ``projects`` row to a domain object.
+
+    Split out of :func:`load_project` so a batched reader can reuse the exact
+    same mapping. Two mappers would be two places for the JSON columns and the
+    field names to drift, and the drift would only show up as a wrong value in
+    a list body rather than as an error.
+    """
     d = dict(row)
     return Project.from_dict(
         {
@@ -550,6 +554,11 @@ def load_project(conn: sqlite3.Connection, project_id: str) -> Project | None:
             "created_by": d["created_by"],
         }
     )
+
+
+def load_project(conn: sqlite3.Connection, project_id: str) -> Project | None:
+    row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+    return None if row is None else project_from_row(row)
 
 
 def load_session(conn: sqlite3.Connection, session_id: str) -> Session | None:

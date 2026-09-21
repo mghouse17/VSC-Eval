@@ -322,3 +322,28 @@ voscus_sdk = ["py.typed"]
   the Phase-0 engine `Action` schema has no `project_id` field and rejects unknown
   fields, so injecting it would produce `invalid_action`.
 - This is v0.1: synchronous only. An async client is out of scope.
+
+
+## Pagination
+
+`approvals.list_page(...)` returns a `Page` — `items`, `next_cursor`, `has_more`
+— and is the form that can actually traverse. `approvals.list(...)` keeps its
+original bare-list signature and therefore stops at page one; it is retained
+unchanged for existing callers.
+
+```python
+cursor = None
+while True:
+    page = client.approvals.list_page(status="pending", limit=50, cursor=cursor)
+    for approval in page:
+        ...
+    cursor = page.next_cursor
+    if cursor is None:
+        break
+```
+
+The cursor is an **opaque server token**. Pass it back verbatim; do not parse,
+construct, or reuse one against a different query — the server binds each token
+to its query kind, scope and normalized filters and refuses a mismatch with
+`400 invalid_cursor`. Changing `limit` mid-traversal *is* allowed: page size is
+not part of the binding.

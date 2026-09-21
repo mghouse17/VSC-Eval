@@ -43,12 +43,22 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from voscus.db import domain_store
+from voscus.db.listing import (
+    NORMALIZED_INSTANT,
+    ActionQuery,
+    OrderSpec,
+    ProjectQuery,
+    RunQuery,
+    SessionQuery,
+    assert_sortable,
+)
 from voscus.db.serialization import dumps_json
 from voscus.db.store import append_audit_event
 from voscus.db.txn import immediate_transaction
 from voscus.domain_model.enums import ProjectStatus
 from voscus.domain_model.lifecycle_transitions import validate_project_transition
 from voscus.domain_model.project import Project
+from voscus.projection.actions import action_read_models
 
 __all__ = [
     "ProjectConflictError",
@@ -427,19 +437,51 @@ class ProjectOperatorReads:
 
         Ordering is ``(created_at, project_id)`` so equal timestamps still sort
         deterministically — a stable page boundary, not an incidental one.
+
+        The sort key goes through the shared normalization rather than comparing
+        the raw column. Stored timestamps are two shapes, and text order puts a
+        space-separated 14:00 *before* an ISO 13:00; it also made this offset
+        read disagree with the cursor read within a millisecond, so a caller
+        switching pagination modes could see two rows swap. One expression now
+        serves both.
+
+        **One statement, whatever the page size.** This selected ids and then
+        called ``load_project`` per id, so a 50-item page cost 51 queries before
+        the route had even started fetching keys. Selecting the full rows and
+        mapping them in Python is the same result at a fixed cost.
         """
         rows = self._conn.execute(
-            """SELECT project_id FROM projects
-               ORDER BY created_at ASC, project_id ASC
-               LIMIT ? OFFSET ?""",
+            f"""SELECT * FROM projects
+                {self.PROJECT_ORDER.order_by()} LIMIT ? OFFSET ?""",  # nosec B608
             (limit, offset),
         ).fetchall()
-        projects = []
-        for row in rows:
-            project = domain_store.load_project(self._conn, row["project_id"])
-            if project is not None:
-                projects.append(project)
-        return projects
+        return [domain_store.project_from_row(row) for row in rows]
+
+    def project_keys_for(self, *, project_ids) -> dict[str, list[str]]:
+        """Every key resolving to each of ``project_ids``, in ONE query.
+
+        The batched counterpart to :meth:`project_keys`. A caller listing a page
+        would otherwise ask per Project, which is the second half of the N+1 the
+        list read used to carry.
+
+        Every requested id appears in the result, mapping to an empty list when
+        it has no keys -- a Project with none is legal (it is simply unreachable
+        by any agent), and the caller should not have to distinguish "absent from
+        the mapping" from "has no keys".
+        """
+        ids = list(dict.fromkeys(project_ids))
+        if not ids:
+            return {}
+        placeholders = ", ".join("?" * len(ids))
+        keys: dict[str, list[str]] = {project_id: [] for project_id in ids}
+        for row in self._conn.execute(
+            f"""SELECT project_id, project_key FROM project_keys
+                WHERE project_id IN ({placeholders})
+                ORDER BY project_key ASC""",  # nosec B608 - placeholders only
+            ids,
+        ).fetchall():
+            keys[row["project_id"]].append(row["project_key"])
+        return keys
 
     def project_keys(self, *, project_id: str) -> list[str]:
         """Every key resolving to this Project.
@@ -455,6 +497,239 @@ class ProjectOperatorReads:
             ).fetchall()
         ]
 
+    # -- cursor-mode reads --------------------------------------------------
+    #
+    # Ordering matches the offset-mode reads above EXACTLY -- both ASC on
+    # (sort key, id). An endpoint must not silently change the order a caller
+    # sees when they switch from `offset` to `cursor`; the two modes are two ways
+    # of walking one sequence, not two sequences.
+
+    PROJECT_ORDER = OrderSpec("created_at", "project_id", descending=False)
+    SESSION_ORDER = OrderSpec("started_at", "session_id", descending=False)
+
+    def list_projects_page(
+        self, *, query: ProjectQuery, cursor=None,
+    ) -> tuple[list[Project], tuple[str, str] | None]:
+        """One keyset page of Projects, oldest first.
+
+        Returns ``(projects, next_position)`` where ``next_position`` is the
+        ``(sort_value, project_id)`` pair for the following page, or ``None`` at
+        the end. The caller signs it into a token; this layer never mints one,
+        because a cursor's binding depends on the *scope the caller was
+        authorized for*, which is not a repository concern.
+        """
+        order = self.PROJECT_ORDER
+        clauses: list[Any] = []
+        params: list[Any] = []
+        if query.status is not None:
+            clauses.append("status = ?")
+            params.append(query.status)
+        range_clauses, range_params = query.created.clauses(order.normalized_sort)
+        clauses.extend(range_clauses)
+        params.extend(range_params)
+        if cursor is not None:
+            keyset, keyset_params = order.keyset_clause(cursor)
+            clauses.append(keyset)
+            params.extend(keyset_params)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self._conn.execute(
+            f"""SELECT *, {order.normalized_sort} AS _sort_value FROM projects
+                {where} {order.order_by()} LIMIT ?""",  # nosec B608 - fixed names
+            (*params, query.limit + 1),
+        ).fetchall()
+        rows, nxt = self._paginate(rows, query.limit, "project_id")
+        return [domain_store.project_from_row(row) for row in rows], nxt
+
+    def list_sessions_page(
+        self, *, project_id: str, query: SessionQuery, cursor=None,
+    ) -> tuple[list[sqlite3.Row], tuple[str, str] | None]:
+        """One keyset page of Sessions in this Project, **across every agent**.
+
+        ``project_id`` is required and always applied. ``query.agent_id`` NARROWS
+        this operator read to one agent; it is not how an agent scopes its own
+        read, and passing ``None`` widens nothing that was not already
+        Project-wide by design.
+        """
+        order = self.SESSION_ORDER
+        clauses = ["project_id = ?"]
+        params: list[Any] = [project_id]
+        if query.agent_id is not None:
+            clauses.append("owner_agent_id = ?")
+            params.append(query.agent_id)
+        if query.status is not None:
+            clauses.append("status = ?")
+            params.append(query.status)
+        for date_range, column in (
+            (query.started, "started_at"), (query.ended, "ended_at"),
+        ):
+            range_clauses, range_params = date_range.clauses(
+                NORMALIZED_INSTANT.format(column=column)
+            )
+            clauses.extend(range_clauses)
+            params.extend(range_params)
+        if cursor is not None:
+            keyset, keyset_params = order.keyset_clause(cursor)
+            clauses.append(keyset)
+            params.extend(keyset_params)
+        rows = self._conn.execute(
+            f"""SELECT session_id, project_id, owner_agent_id, status,
+                       started_at, ended_at, summary,
+                       {order.normalized_sort} AS _sort_value
+                  FROM sessions
+                 WHERE {' AND '.join(clauses)}
+                 {order.order_by()} LIMIT ?""",  # nosec B608 - fixed names
+            (*params, query.limit + 1),
+        ).fetchall()
+        return self._paginate(rows, query.limit, "session_id")
+
+    RUN_ORDER = OrderSpec("created_at", "run_id", descending=True)
+
+    def list_runs_page(
+        self, *, project_id: str, query: RunQuery, cursor=None,
+    ) -> tuple[list[sqlite3.Row], tuple[str, str] | None]:
+        """One keyset page of Runs in this Project, **across every agent**.
+
+        ``query.session_id`` optionally narrows to one Session. Ordered by
+        ``created_at`` for the same reason the agent path is: ``started_at`` is
+        NULLABLE for legacy PENDING Runs, and a NULL sort value is excluded by
+        the keyset predicate, making those Runs unreachable after page one.
+        """
+        order = self.RUN_ORDER
+        clauses = ["project_id = ?"]
+        params: list[Any] = [project_id]
+        if query.session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(query.session_id)
+        if query.agent_id is not None:
+            clauses.append("owner_agent_id = ?")
+            params.append(query.agent_id)
+        if query.status is not None:
+            clauses.append("status = ?")
+            params.append(query.status)
+        for date_range, column in (
+            (query.created, "created_at"), (query.started, "started_at"),
+            (query.completed, "completed_at"),
+        ):
+            range_clauses, range_params = date_range.clauses(
+                NORMALIZED_INSTANT.format(column=column)
+            )
+            clauses.extend(range_clauses)
+            params.extend(range_params)
+        if cursor is not None:
+            keyset, keyset_params = order.keyset_clause(cursor)
+            clauses.append(keyset)
+            params.extend(keyset_params)
+        rows = self._conn.execute(
+            f"""SELECT *, {order.normalized_sort} AS _sort_value FROM runs
+                 WHERE {' AND '.join(clauses)}
+                 {order.order_by()} LIMIT ?""",  # nosec B608 - fixed names
+            (*params, query.limit + 1),
+        ).fetchall()
+        return self._paginate(rows, query.limit, "run_id")
+
+    ACTION_ORDER = OrderSpec("created_at", "action_id", descending=True)
+
+    def _action_clauses(self, query, *, extra, params):
+        """Filter clauses shared by both Action listings.
+
+        The Decision filters are an EXISTS subquery, never a join: an Action has
+        one or more Decisions, so joining would duplicate the driving row and
+        destroy the tiebreak's uniqueness -- which is what makes the page order
+        total.
+        """
+        clauses = list(extra)
+        if query.session_id is not None:
+            clauses.append("a.session_id = ?")
+            params.append(query.session_id)
+        if query.run_id is not None:
+            clauses.append("a.run_id = ?")
+            params.append(query.run_id)
+        if query.action_type is not None:
+            clauses.append("a.action_type = ?")
+            params.append(query.action_type)
+        range_clauses, range_params = query.created.clauses(
+            NORMALIZED_INSTANT.format(column="a.created_at")
+        )
+        clauses.extend(range_clauses)
+        params.extend(range_params)
+        exists, exists_params = query.decision_exists_clause(
+            risk_column="d2.risk_scores_json"
+        )
+        if exists:
+            clauses.append(exists)
+            params.extend(exists_params)
+        return clauses
+
+    def list_actions_page(
+        self, *, project_id: str, query: ActionQuery, cursor=None,
+    ):
+        """Actions in this Project **across every agent**, newest first.
+
+        ``query.agent_id`` NARROWS this read; it is not the authorization, and
+        omitting it widens nothing that was not already Project-wide by design.
+        """
+        order = self.ACTION_ORDER
+        params: list[Any] = [project_id]
+        extra = ["a.project_id = ?"]
+        if query.agent_id is not None:
+            extra.append("a.agent_id = ?")
+            params.append(query.agent_id)
+        clauses = self._action_clauses(query, extra=extra, params=params)
+        if cursor is not None:
+            keyset, keyset_params = order.keyset_clause(cursor)
+            clauses.append(keyset)
+            params.extend(keyset_params)
+        rows = self._conn.execute(
+            f"""SELECT a.*, {order.normalized_sort} AS _sort_value
+                  FROM actions AS a
+                 WHERE {' AND '.join(clauses)}
+                 {order.order_by()} LIMIT ?""",  # nosec B608 - fixed names
+            (*params, query.limit + 1),
+        ).fetchall()
+        rows, nxt = self._paginate(rows, query.limit, "action_id")
+        return action_read_models(self._conn, rows, project_id=project_id), nxt
+
+    def get_session_row(self, *, project_id: str, session_id: str) -> sqlite3.Row:
+        """One Session in this Project, whichever agent owns it.
+
+        ``project_id`` is required and applied, so this cannot read across
+        Projects. It takes **no agent argument at all** -- that is what makes the
+        operator/agent split structural rather than a convention (D4).
+        """
+        row = self._conn.execute(
+            "SELECT * FROM sessions WHERE session_id = ? AND project_id = ?",
+            (session_id, project_id),
+        ).fetchone()
+        if row is None:
+            raise ProjectNotFoundError("session not found")
+        return row
+
+    def get_run_row(self, *, project_id: str, run_id: str) -> sqlite3.Row:
+        """One Run in this Project, whichever agent owns it. See :meth:`get_session_row`."""
+        row = self._conn.execute(
+            "SELECT * FROM runs WHERE run_id = ? AND project_id = ?",
+            (run_id, project_id),
+        ).fetchone()
+        if row is None:
+            raise ProjectNotFoundError("run not found")
+        return row
+
+    @staticmethod
+    def _paginate(rows, limit: int, id_column: str):
+        """Trim the over-fetched row and derive the next page's position.
+
+        One extra row is fetched so "is there a next page?" is answered by
+        evidence rather than by guessing from a full page -- a page that happens
+        to end exactly on the boundary must not advertise a next page that turns
+        out to be empty.
+        """
+        assert_sortable(rows, column="_sort_value")
+        if len(rows) <= limit:
+            return list(rows), None
+        page = list(rows[:limit])
+        last = page[-1]
+        return page, (last["_sort_value"], last[id_column])
+
     def list_sessions_for_project(
         self, *, project_id: str, limit: int = 50, offset: int = 0,
     ) -> list[sqlite3.Row]:
@@ -462,13 +737,16 @@ class ProjectOperatorReads:
 
         This is the read an agent credential can never perform, and the reason
         this class exists rather than a boolean on the agent path.
+
+        Ordered by the shared normalization, identically to
+        :meth:`list_sessions_page` — see :meth:`list_projects` for why the raw
+        column is not compared.
         """
         return self._conn.execute(
-            """SELECT session_id, project_id, owner_agent_id, status,
-                      started_at, ended_at, summary
-               FROM sessions
-               WHERE project_id = ?
-               ORDER BY started_at ASC, session_id ASC
-               LIMIT ? OFFSET ?""",
+            f"""SELECT session_id, project_id, owner_agent_id, status,
+                       started_at, ended_at, summary
+                  FROM sessions
+                 WHERE project_id = ?
+                 {self.SESSION_ORDER.order_by()} LIMIT ? OFFSET ?""",  # nosec B608
             (project_id, limit, offset),
         ).fetchall()

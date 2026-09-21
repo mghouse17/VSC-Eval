@@ -100,6 +100,7 @@ not make human-memorable passwords safe.
 | `VOSCUS_GITHUB_TOKEN_SECRET_FILE` | scoped GitHub token, provider gateway only |
 | `VOSCUS_GIT_HTTPS_TOKEN_SECRET_FILE` | separate least-privilege HTTPS push token, Git transport only |
 | `VOSCUS_SHELL_HMAC_KEY_SECRET_FILE` | stable random value of at least 32 bytes, workspace executor only |
+| `VOSCUS_CURSOR_SIGNING_KEY_SECRET_FILE` | stable random value of at least 32 bytes, signs list pagination cursors; must be identical across all workers |
 
 The application accepts the corresponding `VOSCUS_*_FILE` variables and rejects
 ambiguous direct-value-plus-file configuration, relative paths, symlinks,

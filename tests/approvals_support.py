@@ -13,6 +13,9 @@ from tests.factories import make_action, make_policy_set
 from voscus.engine.orchestrator import evaluate_action
 
 ADMIN_KEY = "admin-secret"
+# Cursor pagination is signed, so the key is required wherever a list endpoint is
+# exercised. 32 bytes, matching voscus.db.cursor.MIN_SIGNING_KEY_BYTES.
+CURSOR_KEY = "test-cursor-signing-key-32-bytes!"
 
 
 def make_config(db_path: str = ":memory:", ttl: int | None = None):
@@ -26,6 +29,7 @@ def make_config(db_path: str = ":memory:", ttl: int | None = None):
         VOSCUS_POLICY_PATH = "policies/examples.yaml"
         VOSCUS_DB_PATH = db_path
         VOSCUS_APPROVAL_TTL_SECONDS = ttl
+        VOSCUS_CURSOR_SIGNING_KEY = CURSOR_KEY
 
     return _Cfg
 

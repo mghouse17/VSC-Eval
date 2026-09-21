@@ -79,6 +79,44 @@ item carries the canonical approval envelope plus triage fields (`action_type`,
 `decision`, `agent_id`, `target_system`, `target_resource`) and an `expiration` block.
 Pass `next_cursor` back as `cursor` for the next page.
 
+**Cursor format (changed).** Tokens are now `v1.<payload>.<signature>` — opaque,
+versioned, size-capped, and HMAC-signed. A token is bound to the query kind, the
+surface's scope, and a fingerprint of the *normalized* filters, so replaying one
+against a different filter set is a deterministic `400 invalid_request` rather
+than a page resumed at a position that means nothing in the new ordering. The
+previous format — `base64("{created_at}|{escalation_id}")`, unversioned and
+bound to nothing — is refused.
+
+`limit` is deliberately **not** bound: page size changes how much of an ordered
+sequence is returned, never which records are in it, so a client may change it
+mid-traversal.
+
+**`VOSCUS_CURSOR_SIGNING_KEY` is required.** This endpoint is cursor-only, so an
+unset key makes it `503 cursor_signing_unavailable`. Serving page one with a null
+`next_cursor` was the alternative and is worse — a client cannot distinguish that
+from "no more results", so pagination would silently truncate. The key must be at
+least 32 bytes and identical across every worker; rotating it invalidates
+outstanding cursors (a deterministic `400`), which is the intended behaviour
+since traversals are short-lived.
+
+**Expiry is projected, not swept (changed).** Reading an approval no longer
+*writes* to it. Previously both the list and detail paths ran a lazy sweep that
+expired every due approval — a write transaction and an audit-chain append on
+every `GET`, unbounded by `limit`. Because `created_at` is immutable, a row the
+sweep moved into an `expired` result set landed at a position the cursor had
+already passed and was never returned: the read caused its own omission.
+
+`status` is now computed for display and filtering alike, so a due approval reads
+as `expired` on both `GET /approvals` and `GET /approvals/{id}` even before any
+writer records it. Materialization still happens, on the authorized mutation
+paths — resolving a due approval expires it and emits exactly one
+`approval_expired` event, as before.
+
+**One instant per traversal.** The pending/expired boundary is pinned into the
+first page's cursor and reused on every later page, so one scan sees one
+boundary. Without it an approval crossing its deadline mid-scan could be skipped
+by one page and repeated by the next.
+
 ### `GET /approvals/{id}`
 
 Returns the full governance detail (see below) or `404 approval_not_found`. Carries

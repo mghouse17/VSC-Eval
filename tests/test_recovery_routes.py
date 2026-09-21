@@ -1185,3 +1185,72 @@ def test_resolve_rolls_back_execution_if_ledger_finalization_fails(monkeypatch):
     assert conn.execute(
         "SELECT status FROM operation_ledger WHERE execution_id = ?", (row.execution_id,)
     ).fetchone()[0] == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Query cost (Chunk C)
+# ---------------------------------------------------------------------------
+
+def test_the_recovery_listing_scans_each_ledger_once(tmp_path):
+    """The re-scan is gone: one ledger listing per ledger, not one per row.
+
+    The list path used to filter results through `_candidate`, which turns an
+    opaque reference back into a row by re-running
+    `list_recovery_candidates(limit=1000)` and scanning it linearly -- so every
+    returned row triggered a full ledger scan to rediscover itself. A 100-row
+    page cost ~100 full scans.
+
+    **The narrower claim is deliberate.** This asserts the ledger scan is
+    constant, not that the whole endpoint is. Per-row link validation (action,
+    execution, and the session/run agreement it cascades into) still costs a few
+    indexed point lookups per result. Batching those means restructuring four
+    validators on a Phase 1 surface, which is out of this chunk's scope and is
+    recorded as an outstanding item rather than claimed.
+    """
+    from tests.query_count_support import count_queries  # noqa: PLC0415
+
+    app = create_app(RecoveryConfig)
+    for index in range(6):
+        _seed_unknown(app, key=f"cost-key-{index}")
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+    client = app.test_client()
+
+    def _ledger_scans(limit):
+        _response, log = count_queries(
+            conn,
+            lambda: client.get(f"/recovery/operations?limit={limit}", headers=_headers()),
+        )
+        return len([sql for sql in log if "FROM operation_ledger" in sql])
+
+    one, many = _ledger_scans(1), _ledger_scans(6)
+
+    assert one == many, (
+        f"the ledger was scanned {one} time(s) for one row and {many} for six; "
+        "the per-row re-resolution is back"
+    )
+
+
+def test_the_recovery_listing_still_returns_the_same_rows(tmp_path):
+    """Cheaper must not mean different: the visibility predicate is unchanged."""
+    app = create_app(RecoveryConfig)
+    for index in range(3):
+        _seed_unknown(app, key=f"same-key-{index}")
+
+    payload = app.test_client().get(
+        "/recovery/operations?limit=100", headers=_headers(),
+    ).get_json()
+
+    assert len(payload["operations"]) == 3
+
+
+def test_the_recovery_listing_still_hides_another_agents_rows(tmp_path):
+    """The ownership predicate survived the split."""
+    app = create_app(RecoveryConfig)
+    _seed_unknown(app, agent_id="agent-1", key="mine-key")
+    _seed_unknown(app, agent_id="agent-2", key="theirs-key")
+
+    payload = app.test_client().get(
+        "/recovery/operations?limit=100", headers=_headers(agent_key="agent-one-key"),
+    ).get_json()
+
+    assert len(payload["operations"]) == 1

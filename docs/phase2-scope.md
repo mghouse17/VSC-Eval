@@ -1020,7 +1020,7 @@ paths" is false in both directions:
 | Orphan Execution | **`GET /executions/{id}` still returns it to its owning agent** — that route authorizes against the owning Action's `agent_id` and never consults Session/Run ownership |
 | Orphan Approval | Operator/admin `/approvals` paths only; there is **no agent Approval read path at all** |
 | Legacy-unowned Session | Hidden from agent reads (`_owned_session_row` filters on `owner_agent_id`); **visible on `GET /projects/{id}/sessions`**, which spans all agents by design |
-| Legacy-unowned Run | Hidden from agent reads; **no operator Run endpoint exists** for it to appear on |
+| Legacy-unowned Run | Hidden from agent reads; **visible on `GET /projects/{id}/runs`** and `GET /projects/{id}/runs/{run_id}` (Chunk C), which span all agents by design — the same rule as Sessions. Its null `owner_agent_id` is reported, never invented |
 
 Agent ownership and Project linkage are independent: neither absence implies the
 other. An Approval's orphan status is derived from its `project_id` and its
@@ -1047,6 +1047,138 @@ never reparent an already-linked record. None exists in this chunk.
 Project/Session/Run timelines" is recorded here as a rule for the future read
 model rather than asserted by a test. What is tested is the boundary that does
 exist: an orphan contributes nothing to any Run's `last_activity_at`.
+
+## 7c. The read model — ordering, cursors, and filters
+
+Everything in 7b exists to make this section safe. A projection that sorts by
+time and pages by identifier is only trustworthy if those values do not move
+underneath it, which is what migrations 039/041 fixed and what 042 completes.
+
+### Sort keys are per entity, NOT NULL, and immutable
+
+| Entity | Sort key | NOT NULL since | Immutable since |
+|---|---|---|---|
+| Project | `created_at` | 006 | 039 (`projects_identity_is_immutable`) |
+| Session | `started_at` | 006 | 041 |
+| Run | `created_at` | 006 | 041 |
+| Action | `created_at` | 001 | 041 |
+| Approval | `escalations.created_at` | 001 | 041 |
+
+**`runs.started_at` is deliberately not the Run sort key.** It is nullable —
+a legacy PENDING Run has no start — and a nullable sort key is silently
+unreachable (below). `runs.created_at` is NOT NULL and immutable, so it carries
+the order instead. `started_at`, `completed_at` and `ended_at` remain fully
+supported as *filters*; only the *sort* key carries these two requirements.
+
+**Why NULL is not merely untidy.** The normalization returns NULL for a value
+SQLite cannot read, and `WHERE normalized < ?` is then NULL — which SQLite
+treats as false — so the row is excluded from every page after the first. Under
+`DESC` ordering NULLs sort last, so such a row is reachable only if page one
+happens to run to the end. No error, no warning; the record simply stops
+appearing. Migration 042 closes this from both directions: a **preflight** for
+rows that already exist, and a **`BEFORE INSERT` guard** per sort key for new
+ones. `NOT NULL` alone is insufficient — it prevents absence, not
+`created_at = 'not-a-time'`.
+
+The INSERT-only guards are sufficient **because** those columns are already
+immutable. That is a dependency, not a coincidence: a future migration that
+relaxes one of the 039/041 immutability triggers must add the matching UPDATE
+guard in the same change.
+
+### Ordering is normalized, and resolves to milliseconds
+
+One expression, `voscus.db.listing.NORMALIZED_INSTANT`, is used by every
+`ORDER BY`, every cursor comparison, every date-filter bound, and — verbatim —
+by migration 042's expression indexes. It resolves both stored shapes to a real
+UTC instant, *converting* non-UTC offsets rather than relabelling them.
+
+Resolution is **milliseconds** (`%f` yields `SS.SSS`). Millisecond chronological
+ordering is preserved; **sub-millisecond ordering is not promised** — two values
+differing only in microseconds tie, and the canonical entity id breaks the tie.
+Legacy `DEFAULT CURRENT_TIMESTAMP` columns store whole seconds, so ties are
+common there and the id carries the order within a second. Date-filter bounds
+are normalized through the same expression, so a range comparison never mixes
+precisions.
+
+The total order is therefore **(normalized instant, canonical id)**, both in the
+same direction. Direction is per query: the two Project surfaces are ASC (they
+were before Chunk C, and an endpoint must not silently flip order when a caller
+switches from `offset` to `cursor`); the newest-first surfaces are DESC.
+
+### Cursors
+
+Opaque, versioned, size-capped, HMAC-signed, and bound to their query.
+
+**A cursor carries no authorization.** No principal, agent id, project id or
+credential is in the payload, and a structural test enforces that. Ownership
+predicates are re-applied from the authenticated principal on every page, so a
+cursor that reached the wrong caller still cannot widen what they see.
+
+**It is signed because it is semantically authoritative.** A cursor may carry a
+pinned `as_of` instant used to decide whether an Approval reads as pending or
+expired. An editable payload would let a caller change that domain output, not
+merely their scroll position. Signing is unconditional — an optional signature
+is a downgrade hole — so `VOSCUS_CURSOR_SIGNING_KEY` is required for cursor-mode
+requests and its absence is a fail-closed `503 cursor_signing_unavailable`.
+Legacy offset pagination is unaffected.
+
+**Binding.** The payload names the query kind, a fingerprint of the authenticated
+scope, and a fingerprint of the normalized filters. Replaying a cursor against a
+different kind, scope, or filter set is a deterministic `400`, rather than being
+answered from a position that means nothing in the new ordering.
+
+`limit` is **excluded** from the filter fingerprint: page size changes how much of
+an ordered sequence is returned, never which records are in it, so binding it
+would forbid a client changing page size mid-traversal for no safety gain.
+`as_of` is excluded for a related reason — it is carried *by* the cursor, so
+folding it into the fingerprint that validates the cursor would make every token
+single-use.
+
+### Consistency model — what a traversal promises
+
+- **Ordering is stable across pages**, because sort keys are immutable.
+- **Filter membership is evaluated live, per request.** This includes lifecycle
+  `state` filters *and* completion-range filters: `completed_at` / `ended_at` are
+  **not** immutable — they move once, from NULL to a terminal value. A row can
+  therefore enter or leave a filtered set mid-traversal.
+- **A traversal is not a database snapshot** unless an endpoint explicitly pins
+  an `as_of`.
+- New records inserted *before* the cursor position do not cause duplicates on
+  later pages, because the boundary is a keyset comparison, not an offset.
+
+### `last_activity_at` is returned, never ordered or filtered by
+
+**Ordering by it is refused on soundness grounds.** It is derived from child
+rows, so it is mutable; keyset pagination over a mutable sort key serves rows
+twice or skips them. Materializing it into a column would have the identical
+defect, so this is not a performance deferral — there is nothing sound to index,
+and no "activity ordering index" is added.
+
+**Filtering by it is refused as a product decision.** It is derived and unstored,
+so predicating on it would mean recomputing the derivation for every candidate
+row with no index possible. `activity_from` / `activity_to` return a typed
+`400 unsupported_filter` — named explicitly rather than falling through as an
+unknown filter, so a caller learns this is a capability gap rather than a typo,
+and so it can never become an accepted-then-ignored parameter.
+
+The **value is still returned** on Session and Run reads, derived from committed
+rows exactly as 7b specifies. The general date-range requirement is met in full
+over the immutable `created` / `started` / `completed` fields.
+
+### Query cost is bounded, not merely small
+
+`last_activity_for` answers for many entities in a fixed two statements; the
+singular helpers delegate to it, so there is one derivation rather than two
+implementations and a test asserting they agree. The guarantee asserted in tests
+is **invariance** — the statement count for a one-item page equals the count for
+a fifty-item page — rather than an exact number, which would churn on any
+refactor while still passing if the count grew linearly for another reason.
+
+Two long-standing full scans are also closed: `decisions.session_id` and
+`executions.session_id` have been unindexed linkage columns since migration 033,
+so deriving a Session's activity scanned both tables end to end.
+
+---
 
 ## 8. Non-goals
 
@@ -1787,6 +1919,21 @@ from this table is out of scope, not implicitly guaranteed.**
 | Session / Run response bodies | **Extended** — every body gains `last_activity_at` (derived, additive) | `tests/test_last_activity.py` |
 | Rewriting an identifier, `created_at`, or `started_at` by direct SQL | **Tightened** — refused by migration 041. No production writer did this | `tests/test_identity_contract.py`, `tests/test_timestamp_contract.py` |
 | A terminal status without its terminal timestamp (or vice versa) | **Tightened** — refused on INSERT and UPDATE; the migration fails closed if existing rows violate it | `tests/test_migration_041_identity_and_timestamp_invariants.py` |
+| `GET /approvals` cursor token format | **Changed** — now `v1.<payload>.<signature>`: versioned, HMAC-signed, and bound to query kind, scope and normalized filters. The previous unversioned `base64("{created_at}\|{escalation_id}")` token is refused with `400`. Announced, not compatible | `tests/test_approvals_cursor.py::test_the_pre_chunk_c_bare_token_is_refused`, `::test_a_cursor_replayed_under_different_filters_is_refused` |
+| `GET /approvals` without `VOSCUS_CURSOR_SIGNING_KEY` | **Changed** — the endpoint is cursor-only, so an unset key is `503 cursor_signing_unavailable`. **Requires a deployment configuration change.** Failing closed beats serving a page whose `next_cursor` is null, which a client cannot distinguish from "no more results" | `tests/test_approvals_cursor.py::test_the_endpoint_fails_closed_without_a_signing_key` |
+| Approval expiry on a read path | **Changed** — `GET /approvals` and `GET /approvals/{id}` no longer expire a due approval by writing to it. `status` is projected instead. Materialization moved to the authorized mutation paths, where it already ran independently | `tests/test_approvals_expiration.py::test_a_detail_read_of_a_due_approval_writes_nothing`, `::test_resolving_a_due_approval_materializes_exactly_one_event` |
+| `status` on an approval body | **Changed** — a due-but-unrecorded approval now reads `expired` on both surfaces rather than the stale stored `pending`. The filter predicate and the response body share one projection, so they cannot disagree | `tests/test_approvals_expiration.py::test_the_list_and_detail_surfaces_report_the_same_status` |
+| `GET /projects` and `GET /projects/{id}/sessions` pagination | **Extended** — `limit`/`offset` unchanged and frozen; `pagination=cursor` adds keyset pagination. `offset` combined with cursor mode is `400 conflicting_pagination`. A bare request is byte-compatible | `tests/test_projects_dual_mode.py::test_a_bare_request_is_unchanged_legacy_offset_mode`, `::test_offset_combined_with_cursor_mode_is_refused` |
+| Operator Project/Session list **ordering** | **Changed** — both reads now order by the normalized instant rather than the raw column. Text order put a space-separated 14:00 before an ISO 13:00, so a Project containing both stored shapes was ordered wrongly; it also made the two pagination modes disagree within a millisecond. Announced, and a correctness fix | `tests/test_projects_dual_mode.py::test_both_modes_return_the_same_projects_in_the_same_order` |
+| `GET /projects` query count | **Improved** — was ~2 statements per row (`load_project` per id, then `project_keys` per Project); now fixed regardless of page size | `tests/test_projects_query_counts.py::test_the_project_listing_cost_does_not_grow_with_the_page` |
+| Agent list endpoints (`GET /sessions`, `/runs`, `/sessions/{id}/runs`, `/actions`) | **Added** — cursor-only, agent+Project scoped, non-disclosing | `tests/test_agent_list_reads.py`, `tests/test_action_queries.py` |
+| Operator list/detail endpoints (`GET /projects/{id}/runs`, `/actions`, `/sessions/{sid}`, `/runs/{rid}`) | **Added** — Project-scoped, no agent parameter on the read class | `tests/test_operator_list_reads.py` |
+| `parent_of` / `children_of` signatures | **Tightened** — both now require canonical `project_id`. Neither had a caller outside its module | `tests/test_action_relationships.py::test_every_public_relationship_read_requires_a_project_scope` |
+| `ProjectOperatorReads.project_keys_for` | **Added**, keyword-only scope, matching the module's stated rule that every method takes its scope as an explicit keyword | `tests/test_operator_list_reads.py::test_every_operator_read_requires_a_project_scope` |
+| Action-ownership predicate on the executions routes | **Moved** into `ExecutionService.load_owned_action`. The 404 (`action_not_found`) vs 403 (`agent_id_mismatch`) split is preserved deliberately — this surface is disclosing where the lifecycle reads are not | `tests/test_executions_route.py`, `tests/sdk/test_retries.py` |
+| `GET /recovery/operations` query cost | **Improved** — the list no longer re-resolves each row through a full ledger re-scan. Per-row link validation is unchanged and remains per-row | `tests/test_recovery_routes.py::test_the_recovery_listing_scans_each_ledger_once` |
+| SDK `approvals.list_page()` | **Added** — returns a `Page` carrying `next_cursor`. `list()` keeps its bare-list signature unchanged | `tests/sdk/test_pagination.py` |
+| `voscus.domain.risk` | **Added** — one fail-closed risk decoder shared by `DatabaseService` and the read model, replacing two private copies | `tests/test_overall_risk.py` |
 | Phase 1 orphans and legacy-unowned rows | Preserved — readable exactly as before, never auto-linked, no Project fabricated | `tests/test_orphan_legacy_records.py` |
 | A Run created before provenance exclusion | Preserved — its exact retry still replays via the normalized stored-intent comparison | `test_a_run_stored_with_a_pre_change_fingerprint_still_replays` |
 | Reserved Run fields on historical **ownerless** rows | Preserved — values kept, readable via `domain_store.load_run`; migration 040 scopes its guards to managed Runs | `test_an_ownerless_historical_run_keeps_its_values_and_stays_loadable` |

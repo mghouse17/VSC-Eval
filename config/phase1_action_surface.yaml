@@ -162,6 +162,21 @@ routes:
      roles: [workspace_executor], router_exposed: true,
      router_location: "^~ /runs/"}
 
+  # Chunk C agent-scoped list reads. Same credential and the same agent+Project
+  # scope as the lifecycle writes above; cursor-paginated, read-only.
+  - {method: GET, rule: /sessions, classification: agent_control_plane,
+     roles: [workspace_executor], router_exposed: true,
+     router_location: "= /sessions"}
+  - {method: GET, rule: "/sessions/<session_id>/runs",
+     classification: agent_control_plane, roles: [workspace_executor],
+     router_exposed: true, router_location: "^~ /sessions/"}
+  - {method: GET, rule: /runs, classification: agent_control_plane,
+     roles: [workspace_executor], router_exposed: true,
+     router_location: "= /runs"}
+  - {method: GET, rule: /actions, classification: agent_control_plane,
+     roles: [workspace_executor], router_exposed: true,
+     router_location: "= /actions"}
+
   # --- operator-credentialed ------------------------------------------------
   # These share the router with the agent by design: the agent can reach any
   # port nginx listens on, so port separation would buy nothing. The boundary is
@@ -194,6 +209,21 @@ routes:
      roles: [provider_gateway], router_exposed: true,
      router_location: "^~ /projects/"}
   - {method: GET, rule: "/projects/<project_id>/sessions",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /projects/"}
+  # Chunk C operator list/detail reads. All under the existing /projects/
+  # prefix, so the router needs nothing new. `project_id` selects the resource,
+  # never the caller's permission -- operator authority is deployment-wide.
+  - {method: GET, rule: "/projects/<project_id>/sessions/<session_id>",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /projects/"}
+  - {method: GET, rule: "/projects/<project_id>/runs",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /projects/"}
+  - {method: GET, rule: "/projects/<project_id>/runs/<run_id>",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /projects/"}
+  - {method: GET, rule: "/projects/<project_id>/actions",
      classification: operator_only, roles: [provider_gateway],
      router_exposed: true, router_location: "^~ /projects/"}
   # Descriptive metadata only; `status` is refused here. Lifecycle state moves

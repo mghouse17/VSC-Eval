@@ -294,7 +294,9 @@ def _load_owned_action(
     enforces. Returns (action, None) on success or (None, error_response).
     """
     try:
-        action = domain_store.load_canonical_action(conn, action_id)
+        result = ExecutionService(conn).load_owned_action(
+            action_id, agent_id=principal_id,
+        )
     except (DatabaseError, sqlite3.Error):
         _log.error(
             "voscus.executions.action_load_failed",
@@ -303,13 +305,15 @@ def _load_owned_action(
         return None, request_id_error(
             500, "internal_error", "An internal error occurred", request_id
         )
-    if action is None:
+    # The service decides ownership; the route only renders it. The 404/403
+    # split is preserved deliberately -- see ExecutionService.load_owned_action.
+    if result.outcome == "not_found":
         return None, request_id_error(404, "action_not_found", "Action not found", request_id)
-    if action.actor.actor_id != principal_id:
+    if result.outcome == "not_owned":
         return None, request_id_error(
             403, "agent_id_mismatch", "API key does not match the action's agent", request_id
         )
-    return action, None
+    return result.action, None
 
 
 def _validate_create_linkage(  # pylint: disable=too-many-return-statements,too-many-arguments

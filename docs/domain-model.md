@@ -228,6 +228,7 @@ erDiagram
 | Action → Execution | **zero or more** — an Action may never be executed (e.g. BLOCK), or may be attempted multiple times (retry) | `executions.action_id` FK |
 | Execution → Decision | **required** — every Execution references the Decision that authorized it | `executions.decision_id` NOT NULL FK |
 | Execution → Approval | **required when the Decision is ESCALATE** | `executions.approval_id` nullable FK; enforced at the application layer by `authorize_execution` (a DB CHECK cannot express this cross-table conditional in SQLite) |
+| Action → Action (`PARENT_OF`) | **zero or one parent, many children** — the sole authoritative representation of Action parentage; there is deliberately no `actions.parent_action_id` | `action_relationships` rows with `relationship_type = 'PARENT_OF'`; one-parent enforced by the `uq_action_relationship_parent` partial UNIQUE index, membership and acyclicity by migration 035's triggers |
 
 **Reevaluation rule**: an Action may be evaluated multiple times (e.g. a
 policy reload, a manual re-check). Every evaluation produces a **new**
@@ -1123,6 +1124,65 @@ per-outcome columns because its terminal vocabulary is genuinely richer.
 **`last_activity_at`** is derived from committed records, never stored and never
 supplied. Its full source list, exclusions and monotonicity guarantee are in
 `docs/phase2-scope.md` §7b.
+
+### Repository and service ownership — who may read, and with what scope
+
+The read model has three layers, and the split is **structural rather than
+conventional**: it is enforced by which arguments a method accepts, not by a rule
+reviewers must remember.
+
+**Repository / query layer** (`voscus.db.listing`, the query methods on the
+services, `voscus.db.action_relationships`)
+
+- Performs SQL and row-to-read-model mapping.
+- **Requires explicit scope arguments** — canonical `project_id`, and
+  `agent_id` on every agent-owned read. Never a caller-facing `project_key`,
+  which is a lookup string and not an authorization subject.
+- Reads no request headers, no Flask state, no credentials, no ambient globals.
+- Does not decide whether a caller is an agent or an operator.
+- **Never weakens a scope predicate when an argument is absent.** There is no
+  `agent_id=None`, no `include_all_agents`, and no boolean that drops an
+  ownership clause. Widening is impossible by signature, not by discipline.
+
+**Service layer** (`SessionRunLifecycleService` for agents,
+`ProjectOperatorReads` for operators)
+
+- Owns authorization, ownership, hierarchy, lifecycle, filter validation, cursor
+  validation, and non-disclosing error behaviour.
+- Resolves `project_key → project_id` for HTTP callers, then calls the scoped
+  query method with canonical ids.
+- Calls the repository method matching the authenticated principal type. Agent
+  and operator reads are **different methods on different classes**, so an
+  agent-scoped query cannot be widened into a Project-wide one by changing an
+  argument.
+- Prevents a caller selecting a broader scope than their authority: a
+  caller-supplied `agent_id` that disagrees with the authenticated one is
+  refused rather than honoured.
+
+**Route layer**
+
+- Parses transport input, authenticates credentials, constructs an explicit
+  service request, and maps typed service errors to HTTP responses.
+- Contains no SQL, no hierarchy checks, no status-transition rules, and no
+  ownership predicates.
+
+**Two authorization dimensions, kept apart.** Project membership and agent
+ownership are independent: neither absence implies the other. Operator authority
+is deployment-scoped (§10.6 D8) — `project_id` selects the *resource being
+queried*, never the operator's permission — so operator methods take no agent
+argument at all, and agent methods require both dimensions.
+
+**Vocabulary, since several of these are strings that look alike:**
+
+| Term | What it is |
+|---|---|
+| `project_id` | the durable Voscus-generated Project identity; the sole FK target and **the authorization subject** |
+| `project_key` | a caller-facing lookup string (header `X-Voscus-Project-Key`); scopes the idempotency namespace only. Several keys may resolve to one Project |
+| agent ownership | `sessions.owner_agent_id` / `runs.owner_agent_id`; a second, independent dimension |
+| operator authorization | a deployment-wide operator credential; not a per-Project grant |
+| request id | `X-Request-ID`, one per HTTP attempt; correlation only, never authorization |
+| idempotency key | one per mutation, reused across retries; scopes replay, never authorization |
+| cursor token | an opaque signed page boundary. **Carries no authorization** — see §7c |
 
 ## 16. Compatibility policy
 
