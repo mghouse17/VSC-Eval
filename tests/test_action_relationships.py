@@ -519,6 +519,7 @@ def test_no_new_public_relationship_read_escapes_the_scope_rule():
     unscoped = [
         name for name in rel.__all__
         if name not in exempt
+        and inspect.isfunction(getattr(rel, name))
         and "project_id" not in inspect.signature(getattr(rel, name)).parameters
     ]
 

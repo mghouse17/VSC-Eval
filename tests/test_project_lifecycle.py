@@ -34,6 +34,7 @@ from voscus.db.project_service import (
     ProjectOperatorReads,
     ProjectService,
 )
+from voscus.db.scopes import OperatorContext
 from voscus.db.store import connect_db, initialize_db
 from voscus.domain_model.common import LifecycleError
 from voscus.domain_model.enums import ProjectStatus
@@ -402,7 +403,9 @@ def test_archiving_deletes_nothing_and_keeps_every_history_readable(tmp_path):
         # Historical reads still work, through the production readers.
         assert domain_store.load_session(conn, session.session_id) is not None
         assert domain_store.load_run(conn, run.run_id) is not None
-        reads = ProjectOperatorReads(conn)
+        reads = ProjectOperatorReads(
+            conn, operator=OperatorContext(operator_id=OPERATOR),
+        )
         assert reads.get_project(project_id=project_id).status is ProjectStatus.ARCHIVED
         assert len(reads.list_sessions_for_project(project_id=project_id)) == 1
         assert reads.project_keys(project_id=project_id) == ["hist"]
@@ -730,7 +733,9 @@ def test_a_project_predating_the_current_contract_stays_fully_usable(tmp_path):
         conn.commit()
         assert project.description is None and dict(project.metadata) == {}
 
-        loaded = ProjectOperatorReads(conn).get_project(project_id=project.project_id)
+        loaded = ProjectOperatorReads(
+            conn, operator=OperatorContext(operator_id=OPERATOR),
+        ).get_project(project_id=project.project_id)
         assert loaded.description is None
 
         updated, changed = service.update_project(

@@ -27,6 +27,7 @@ from voscus.db.project_service import (
     ProjectOperatorReads,
     ProjectService,
 )
+from voscus.db.scopes import OperatorContext
 from voscus.db.store import connect_db, initialize_db
 
 
@@ -58,7 +59,10 @@ def _service(app):
 
 
 def _reads(app):
-    return ProjectOperatorReads(app.config["VOSCUS_DB_SERVICE"].connection)
+    return ProjectOperatorReads(
+        app.config["VOSCUS_DB_SERVICE"].connection,
+        operator=OperatorContext(operator_id="operator-alice"),
+    )
 
 
 def _conn(tmp_path, name="projects.db"):

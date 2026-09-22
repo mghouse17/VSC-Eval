@@ -6,7 +6,7 @@ import hashlib
 import json
 import sqlite3
 from datetime import UTC, datetime
-from typing import Any, Mapping
+from typing import Any, Mapping, Protocol, runtime_checkable
 
 from voscus.db import domain_store
 from voscus.db.operation_ledger import normalize_project_scope
@@ -18,14 +18,17 @@ from voscus.db.last_activity import (
     session_last_activity_at,
 )
 from voscus.db.listing import (
-    NORMALIZED_INSTANT,
     ActionQuery,
-    OrderSpec,
     RunQuery,
     SessionQuery,
-    assert_sortable,
 )
-from voscus.db.project_service import ProjectNotFoundError, ProjectService
+from voscus.db.lifecycle_repository import AgentReadRepository, SqliteAgentReadRepository
+from voscus.db.project_service import (
+    ProjectNotFoundError,
+    ProjectService,
+    ProjectServiceInterface,
+)
+from voscus.db.scopes import AgentProjectScope
 from voscus.db.serialization import dumps_json
 from voscus.db.store import append_audit_event
 from voscus.db.txn import immediate_transaction
@@ -52,10 +55,14 @@ from voscus.projection.actions import action_read_models
 from voscus.domain_model.session import Session
 
 __all__ = [
+    "ActionReadServiceInterface",
     "LifecycleConflictError",
     "LifecycleNotFoundError",
+    "LifecycleServiceInterface",
     "LifecycleTransitionError",
     "ProjectArchivedError",
+    "RunServiceInterface",
+    "SessionServiceInterface",
     "SessionHasRunningRunsError",
     "SessionRunLifecycleService",
 ]
@@ -99,21 +106,6 @@ class SessionHasRunningRunsError(LifecycleTransitionError):
     """
 
     code = "session_has_running_runs"
-
-
-def _paginate(rows, limit: int, id_column: str):
-    """Trim the over-fetched row and derive the next page's position.
-
-    One extra row is fetched so "is there a next page?" is answered by evidence:
-    a page that ends exactly on the boundary must not advertise a next page that
-    turns out to be empty.
-    """
-    assert_sortable(rows, column="_sort_value")
-    if len(rows) <= limit:
-        return list(rows), None
-    page = list(rows[:limit])
-    last = page[-1]
-    return page, (last["_sort_value"], last[id_column])
 
 
 def _fingerprint(kind: str, payload: Mapping[str, Any]) -> str:
@@ -207,9 +199,16 @@ class SessionRunLifecycleService:
                       subject.** Every ownership predicate filters on this.
     """
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        reads: AgentReadRepository | None = None,
+        projects: ProjectServiceInterface | None = None,
+    ) -> None:
         self._conn = conn
-        self._projects = ProjectService(conn)
+        self._projects = projects or ProjectService(conn)
+        self._reads = reads or SqliteAgentReadRepository(conn)
 
     def start_session(  # pylint: disable=too-many-arguments
         self, *, agent_id: str, project_scope: str | None, agent_name: str,
@@ -464,9 +463,6 @@ class SessionRunLifecycleService:
     # two orders. Runs have no shipped order, so they take the newest-first
     # convention the rest of the read model uses.
 
-    SESSION_ORDER = OrderSpec("started_at", "session_id", descending=False)
-    RUN_ORDER = OrderSpec("created_at", "run_id", descending=True)
-
     def list_sessions_for_agent(
         self, *, project_id: str, agent_id: str, query: SessionQuery, cursor=None,
     ) -> tuple[list[sqlite3.Row], tuple[str, str] | None]:
@@ -475,31 +471,11 @@ class SessionRunLifecycleService:
         ``project_id`` is the resolved durable identity, never the caller's key:
         the key scopes idempotency, the id carries authority (§10.6).
         """
-        order = self.SESSION_ORDER
-        clauses = ["project_id = ?", "owner_agent_id = ?"]
-        params: list[Any] = [project_id, agent_id]
-        if query.status is not None:
-            clauses.append("status = ?")
-            params.append(query.status)
-        for date_range, column in (
-            (query.started, "started_at"), (query.ended, "ended_at"),
-        ):
-            range_clauses, range_params = date_range.clauses(
-                NORMALIZED_INSTANT.format(column=column)
-            )
-            clauses.extend(range_clauses)
-            params.extend(range_params)
-        if cursor is not None:
-            keyset, keyset_params = order.keyset_clause(cursor)
-            clauses.append(keyset)
-            params.extend(keyset_params)
-        rows = self._conn.execute(
-            f"""SELECT *, {order.normalized_sort} AS _sort_value FROM sessions
-                 WHERE {' AND '.join(clauses)}
-                 {order.order_by()} LIMIT ?""",  # nosec B608 - fixed names
-            (*params, query.limit + 1),
-        ).fetchall()
-        return _paginate(rows, query.limit, "session_id")
+        return self._reads.list_sessions(
+            scope=AgentProjectScope(project_id=project_id, agent_id=agent_id),
+            query=query,
+            cursor=cursor,
+        )
 
     def list_runs_for_agent(
         self, *, project_id: str, agent_id: str, query: RunQuery, cursor=None,
@@ -515,68 +491,11 @@ class SessionRunLifecycleService:
         authorization: a Session belonging to another agent simply matches
         nothing, because the ownership predicate is applied regardless.
         """
-        order = self.RUN_ORDER
-        clauses = ["project_id = ?", "owner_agent_id = ?"]
-        params: list[Any] = [project_id, agent_id]
-        if query.session_id is not None:
-            clauses.append("session_id = ?")
-            params.append(query.session_id)
-        if query.status is not None:
-            clauses.append("status = ?")
-            params.append(query.status)
-        for date_range, column in (
-            (query.created, "created_at"), (query.started, "started_at"),
-            (query.completed, "completed_at"),
-        ):
-            range_clauses, range_params = date_range.clauses(
-                NORMALIZED_INSTANT.format(column=column)
-            )
-            clauses.extend(range_clauses)
-            params.extend(range_params)
-        if cursor is not None:
-            keyset, keyset_params = order.keyset_clause(cursor)
-            clauses.append(keyset)
-            params.extend(keyset_params)
-        rows = self._conn.execute(
-            f"""SELECT *, {order.normalized_sort} AS _sort_value FROM runs
-                 WHERE {' AND '.join(clauses)}
-                 {order.order_by()} LIMIT ?""",  # nosec B608 - fixed names
-            (*params, query.limit + 1),
-        ).fetchall()
-        return _paginate(rows, query.limit, "run_id")
-
-    ACTION_ORDER = OrderSpec("created_at", "action_id", descending=True)
-
-    def _action_clauses(self, query, *, extra, params):
-        """Filter clauses shared by both Action listings.
-
-        The Decision filters are an EXISTS subquery, never a join: an Action has
-        one or more Decisions, so joining would duplicate the driving row and
-        destroy the tiebreak's uniqueness -- which is what makes the page order
-        total.
-        """
-        clauses = list(extra)
-        if query.session_id is not None:
-            clauses.append("a.session_id = ?")
-            params.append(query.session_id)
-        if query.run_id is not None:
-            clauses.append("a.run_id = ?")
-            params.append(query.run_id)
-        if query.action_type is not None:
-            clauses.append("a.action_type = ?")
-            params.append(query.action_type)
-        range_clauses, range_params = query.created.clauses(
-            NORMALIZED_INSTANT.format(column="a.created_at")
+        return self._reads.list_runs(
+            scope=AgentProjectScope(project_id=project_id, agent_id=agent_id),
+            query=query,
+            cursor=cursor,
         )
-        clauses.extend(range_clauses)
-        params.extend(range_params)
-        exists, exists_params = query.decision_exists_clause(
-            risk_column="d2.risk_scores_json"
-        )
-        if exists:
-            clauses.append(exists)
-            params.extend(exists_params)
-        return clauses
 
     def list_actions_for_agent(
         self, *, project_id: str, agent_id: str, query: ActionQuery, cursor=None,
@@ -592,23 +511,11 @@ class SessionRunLifecycleService:
         than by a special case; it stays readable through its own compatible path
         (``domain_store.load_canonical_action``), exactly as before.
         """
-        order = self.ACTION_ORDER
-        params: list[Any] = [project_id, agent_id]
-        clauses = self._action_clauses(
-            query, extra=["a.project_id = ?", "a.agent_id = ?"], params=params,
+        return self._reads.list_actions(
+            scope=AgentProjectScope(project_id=project_id, agent_id=agent_id),
+            query=query,
+            cursor=cursor,
         )
-        if cursor is not None:
-            keyset, keyset_params = order.keyset_clause(cursor)
-            clauses.append(keyset)
-            params.extend(keyset_params)
-        rows = self._conn.execute(
-            f"""SELECT a.*, {order.normalized_sort} AS _sort_value
-                  FROM actions AS a
-                 WHERE {' AND '.join(clauses)}
-                 {order.order_by()} LIMIT ?""",  # nosec B608 - fixed names
-            (*params, query.limit + 1),
-        ).fetchall()
-        return _paginate(rows, query.limit, "action_id")
 
     def actions_page(
         self, *, agent_id: str, project_scope: str | None, query: ActionQuery, cursor=None,
@@ -926,22 +833,20 @@ class SessionRunLifecycleService:
         LifecycleNotFoundError whether the row is absent, owned by another
         agent, or in another Project — the non-disclosing contract.
         """
-        row = self._conn.execute(
-            """SELECT * FROM sessions WHERE session_id = ?
-               AND owner_agent_id = ? AND project_id = ?""",
-            (session_id, agent_id, project_id),
-        ).fetchone()
+        row = self._reads.get_session(
+            scope=AgentProjectScope(project_id=project_id, agent_id=agent_id),
+            session_id=session_id,
+        )
         if row is None:
             raise LifecycleNotFoundError("session not found")
         return row
 
     def _owned_run_row(self, run_id: str, agent_id: str, project_id: str):
         """See :meth:`_owned_session_row` — same two dimensions, same contract."""
-        row = self._conn.execute(
-            """SELECT * FROM runs WHERE run_id = ?
-               AND owner_agent_id = ? AND project_id = ?""",
-            (run_id, agent_id, project_id),
-        ).fetchone()
+        row = self._reads.get_run(
+            scope=AgentProjectScope(project_id=project_id, agent_id=agent_id),
+            run_id=run_id,
+        )
         if row is None:
             raise LifecycleNotFoundError("run not found")
         return row
@@ -965,3 +870,68 @@ class SessionRunLifecycleService:
             row["completion_fingerprint"] != fingerprint
         ):
             raise LifecycleConflictError("completion operation key conflict")
+
+
+@runtime_checkable
+class SessionServiceInterface(Protocol):
+    """Application-service contract for Session lifecycle and agent reads."""
+
+    def start_session(  # pylint: disable=too-many-arguments
+        self, *, agent_id: str, project_scope: str | None, agent_name: str,
+        metadata: Mapping[str, Any], operation_key: str,
+    ) -> tuple[Session, bool]: ...
+
+    def get_session_for_agent(
+        self, session_id: str, *, agent_id: str, project_scope: str | None,
+    ) -> tuple[Session, str | None]: ...
+
+    def complete_session(  # pylint: disable=too-many-arguments
+        self, session_id: str, *, agent_id: str, project_scope: str | None,
+        status: SessionStatus, summary: str | None, operation_key: str,
+    ) -> tuple[Session, str | None]: ...
+
+    def sessions_page(
+        self, *, agent_id: str, project_scope: str | None,
+        query: SessionQuery, cursor=None,
+    ): ...
+
+
+@runtime_checkable
+class RunServiceInterface(Protocol):
+    """Application-service contract for Run lifecycle and agent reads."""
+
+    def start_run(  # pylint: disable=too-many-arguments
+        self, session_id: str, *, agent_id: str, project_scope: str | None,
+        objective: str, metadata: Mapping[str, Any], operation_key: str,
+    ) -> tuple[Run, bool]: ...
+
+    def get_run_for_agent(
+        self, run_id: str, *, agent_id: str, project_scope: str | None,
+    ) -> tuple[Run, str | None, str | None]: ...
+
+    def complete_run(  # pylint: disable=too-many-arguments
+        self, run_id: str, *, agent_id: str, project_scope: str | None,
+        status: RunStatus, summary: str | None, operation_key: str,
+    ) -> tuple[Run, str | None]: ...
+
+    def runs_page(
+        self, *, agent_id: str, project_scope: str | None,
+        query: RunQuery, cursor=None,
+    ): ...
+
+
+@runtime_checkable
+class ActionReadServiceInterface(Protocol):
+    """Agent-owned Action read contract."""
+
+    def actions_page(
+        self, *, agent_id: str, project_scope: str | None,
+        query: ActionQuery, cursor=None,
+    ): ...
+
+
+@runtime_checkable
+class LifecycleServiceInterface(
+    SessionServiceInterface, RunServiceInterface, ActionReadServiceInterface, Protocol,
+):
+    """Complete Session/Run/Action service dependency used by routes."""

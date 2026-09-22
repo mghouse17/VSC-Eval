@@ -22,6 +22,13 @@ from tests.query_count_support import (
 from voscus.app import create_app
 from voscus.config import Config
 from voscus.db.project_service import ProjectOperatorReads, ProjectService
+from voscus.db.scopes import OperatorContext
+
+
+def _reads(conn):
+    return ProjectOperatorReads(
+        conn, operator=OperatorContext(operator_id="operator-alice"),
+    )
 
 
 class _Cfg(Config):  # pylint: disable=too-few-public-methods,missing-class-docstring
@@ -88,7 +95,7 @@ def test_the_listing_still_returns_every_project_and_its_keys(app):
 def test_the_batched_key_lookup_is_one_statement(app):
     conn = app.config["VOSCUS_DB_SERVICE"].connection
     _seed(conn, 8)
-    reads = ProjectOperatorReads(conn)
+    reads = _reads(conn)
     ids = [project.project_id for project in reads.list_projects(limit=8)]
 
     _keys, log = count_queries(conn, lambda: reads.project_keys_for(project_ids=ids))
@@ -100,7 +107,7 @@ def test_the_batched_key_lookup_agrees_with_the_per_project_one(app):
     """One derivation, two entry points -- they must not drift apart."""
     conn = app.config["VOSCUS_DB_SERVICE"].connection
     _seed(conn, 4)
-    reads = ProjectOperatorReads(conn)
+    reads = _reads(conn)
     ids = [project.project_id for project in reads.list_projects(limit=4)]
 
     batched = reads.project_keys_for(project_ids=ids)
@@ -115,14 +122,14 @@ def test_a_project_with_no_keys_maps_to_an_empty_list(app):
     caller has to guess.
     """
     conn = app.config["VOSCUS_DB_SERVICE"].connection
-    reads = ProjectOperatorReads(conn)
+    reads = _reads(conn)
 
     assert reads.project_keys_for(project_ids=["no-such-project"]) == {"no-such-project": []}
 
 
 def test_no_project_ids_issues_no_query(app):
     conn = app.config["VOSCUS_DB_SERVICE"].connection
-    reads = ProjectOperatorReads(conn)
+    reads = _reads(conn)
 
     _keys, log = count_queries(conn, lambda: reads.project_keys_for(project_ids=[]))
 

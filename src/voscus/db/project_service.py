@@ -40,7 +40,7 @@ import hashlib
 import sqlite3
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Mapping, Protocol, runtime_checkable
 
 from voscus.db import domain_store
 from voscus.db.listing import (
@@ -53,6 +53,7 @@ from voscus.db.listing import (
     assert_sortable,
 )
 from voscus.db.serialization import dumps_json
+from voscus.db.scopes import OperatorContext, OperatorProjectScope
 from voscus.db.store import append_audit_event
 from voscus.db.txn import immediate_transaction
 from voscus.domain_model.enums import ProjectStatus
@@ -61,10 +62,15 @@ from voscus.domain_model.project import Project
 from voscus.projection.actions import action_read_models
 
 __all__ = [
+    "OperatorProjectReadRepository",
     "ProjectConflictError",
     "ProjectNotFoundError",
-    "ProjectService",
     "ProjectOperatorReads",
+    "ProjectOperatorService",
+    "ProjectOperatorServiceInterface",
+    "ProjectService",
+    "ProjectServiceInterface",
+    "SqliteOperatorProjectRepository",
 ]
 
 
@@ -81,6 +87,115 @@ class ProjectNotFoundError(RuntimeError):
     callers may render it as a named ``project_not_found`` — operators hold
     deployment-wide authority, so Project existence is not a secret from them.
     """
+
+
+@runtime_checkable
+class ProjectServiceInterface(Protocol):
+    """Write-side and key-resolution contract consumed by application services."""
+
+    def create_project(  # pylint: disable=too-many-arguments
+        self, *, project_key: str, name: str, owner: str,
+        description: str | None = None, metadata: Mapping[str, Any] | None = None,
+        grant_agent_ids: tuple[str, ...] = (), operation_key: str,
+    ) -> tuple[Project, bool]: ...
+
+    def update_project(
+        self, *, project_id: str, fields: Mapping[str, Any], actor_id: str,
+    ) -> tuple[Project, bool]: ...
+
+    def archive_project(
+        self, *, project_id: str, actor_id: str,
+    ) -> tuple[Project, bool]: ...
+
+    def grant_agent(
+        self, *, project_id: str, agent_id: str, project_key: str, actor_id: str,
+    ) -> None: ...
+
+    def resolve_key_for_agent(self, *, project_key: str, agent_id: str) -> str: ...
+
+
+@runtime_checkable
+class OperatorProjectReadRepository(Protocol):
+    """Persistence contract whose every operation carries operator scope."""
+
+    def get_project(self, *, scope: OperatorProjectScope) -> Project: ...
+
+    def list_projects(
+        self, *, operator: OperatorContext, limit: int = 50, offset: int = 0,
+    ) -> list[Project]: ...
+
+    def project_keys_for(
+        self, *, operator: OperatorContext, project_ids,
+    ) -> dict[str, list[str]]: ...
+
+    def project_keys(self, *, scope: OperatorProjectScope) -> list[str]: ...
+
+    def list_projects_page(
+        self, *, operator: OperatorContext, query: ProjectQuery, cursor=None,
+    ) -> tuple[list[Project], tuple[str, str] | None]: ...
+
+    def list_sessions_page(
+        self, *, scope: OperatorProjectScope, query: SessionQuery, cursor=None,
+    ) -> tuple[list[sqlite3.Row], tuple[str, str] | None]: ...
+
+    def list_runs_page(
+        self, *, scope: OperatorProjectScope, query: RunQuery, cursor=None,
+    ) -> tuple[list[sqlite3.Row], tuple[str, str] | None]: ...
+
+    def list_actions_page(
+        self, *, scope: OperatorProjectScope, query: ActionQuery, cursor=None,
+    ): ...
+
+    def get_session_row(
+        self, *, scope: OperatorProjectScope, session_id: str,
+    ) -> sqlite3.Row: ...
+
+    def get_run_row(
+        self, *, scope: OperatorProjectScope, run_id: str,
+    ) -> sqlite3.Row: ...
+
+    def list_sessions_for_project(
+        self, *, scope: OperatorProjectScope, limit: int = 50, offset: int = 0,
+    ) -> list[sqlite3.Row]: ...
+
+
+@runtime_checkable
+class ProjectOperatorServiceInterface(Protocol):
+    """Operator/UI read contract after authentication has produced a context."""
+
+    def get_project(self, *, project_id: str) -> Project: ...
+
+    def list_projects(self, *, limit: int = 50, offset: int = 0) -> list[Project]: ...
+
+    def project_keys_for(self, *, project_ids) -> dict[str, list[str]]: ...
+
+    def project_keys(self, *, project_id: str) -> list[str]: ...
+
+    def list_projects_page(
+        self, *, query: ProjectQuery, cursor=None,
+    ) -> tuple[list[Project], tuple[str, str] | None]: ...
+
+    def list_sessions_page(
+        self, *, project_id: str, query: SessionQuery, cursor=None,
+    ) -> tuple[list[sqlite3.Row], tuple[str, str] | None]: ...
+
+    def list_runs_page(
+        self, *, project_id: str, query: RunQuery, cursor=None,
+    ) -> tuple[list[sqlite3.Row], tuple[str, str] | None]: ...
+
+    def list_actions_page(
+        self, *, project_id: str, query: ActionQuery, cursor=None,
+    ): ...
+
+    def get_session_row(
+        self, *, project_id: str, session_id: str,
+    ) -> sqlite3.Row: ...
+
+    def get_run_row(self, *, project_id: str, run_id: str) -> sqlite3.Row: ...
+
+    def list_sessions_for_project(
+        self, *, project_id: str, limit: int = 50, offset: int = 0,
+    ) -> list[sqlite3.Row]: ...
 
 
 def _fingerprint(kind: str, payload: Mapping[str, Any]) -> str:
@@ -409,8 +524,8 @@ class ProjectService:
         )
 
 
-class ProjectOperatorReads:
-    """Deployment-scoped Project reads for authenticated operators.
+class SqliteOperatorProjectRepository:
+    """SQLite queries for deployment-scoped, authenticated operator reads.
 
     Structurally separate from the agent path (design decision D4): **no method
     here accepts an agent identifier**, so an agent-scoped query cannot be
@@ -426,13 +541,16 @@ class ProjectOperatorReads:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
 
-    def get_project(self, *, project_id: str) -> Project:
+    def get_project(self, *, scope: OperatorProjectScope) -> Project:
+        project_id = scope.project_id
         project = domain_store.load_project(self._conn, project_id)
         if project is None:
             raise ProjectNotFoundError("project not found")
         return project
 
-    def list_projects(self, *, limit: int = 50, offset: int = 0) -> list[Project]:
+    def list_projects(
+        self, *, operator: OperatorContext, limit: int = 50, offset: int = 0,
+    ) -> list[Project]:
         """Every Project in the deployment, oldest first.
 
         Ordering is ``(created_at, project_id)`` so equal timestamps still sort
@@ -450,6 +568,8 @@ class ProjectOperatorReads:
         the route had even started fetching keys. Selecting the full rows and
         mapping them in Python is the same result at a fixed cost.
         """
+        if not isinstance(operator, OperatorContext):
+            raise TypeError("operator must be an OperatorContext")
         rows = self._conn.execute(
             f"""SELECT * FROM projects
                 {self.PROJECT_ORDER.order_by()} LIMIT ? OFFSET ?""",  # nosec B608
@@ -457,7 +577,9 @@ class ProjectOperatorReads:
         ).fetchall()
         return [domain_store.project_from_row(row) for row in rows]
 
-    def project_keys_for(self, *, project_ids) -> dict[str, list[str]]:
+    def project_keys_for(
+        self, *, operator: OperatorContext, project_ids,
+    ) -> dict[str, list[str]]:
         """Every key resolving to each of ``project_ids``, in ONE query.
 
         The batched counterpart to :meth:`project_keys`. A caller listing a page
@@ -469,6 +591,8 @@ class ProjectOperatorReads:
         by any agent), and the caller should not have to distinguish "absent from
         the mapping" from "has no keys".
         """
+        if not isinstance(operator, OperatorContext):
+            raise TypeError("operator must be an OperatorContext")
         ids = list(dict.fromkeys(project_ids))
         if not ids:
             return {}
@@ -483,12 +607,13 @@ class ProjectOperatorReads:
             keys[row["project_id"]].append(row["project_key"])
         return keys
 
-    def project_keys(self, *, project_id: str) -> list[str]:
+    def project_keys(self, *, scope: OperatorProjectScope) -> list[str]:
         """Every key resolving to this Project.
 
         A Project may carry several keys (D7); this is the read side of that
         asymmetry.
         """
+        project_id = scope.project_id
         return [
             row["project_key"] for row in self._conn.execute(
                 "SELECT project_key FROM project_keys WHERE project_id = ? "
@@ -508,7 +633,7 @@ class ProjectOperatorReads:
     SESSION_ORDER = OrderSpec("started_at", "session_id", descending=False)
 
     def list_projects_page(
-        self, *, query: ProjectQuery, cursor=None,
+        self, *, operator: OperatorContext, query: ProjectQuery, cursor=None,
     ) -> tuple[list[Project], tuple[str, str] | None]:
         """One keyset page of Projects, oldest first.
 
@@ -518,6 +643,8 @@ class ProjectOperatorReads:
         because a cursor's binding depends on the *scope the caller was
         authorized for*, which is not a repository concern.
         """
+        if not isinstance(operator, OperatorContext):
+            raise TypeError("operator must be an OperatorContext")
         order = self.PROJECT_ORDER
         clauses: list[Any] = []
         params: list[Any] = []
@@ -541,7 +668,7 @@ class ProjectOperatorReads:
         return [domain_store.project_from_row(row) for row in rows], nxt
 
     def list_sessions_page(
-        self, *, project_id: str, query: SessionQuery, cursor=None,
+        self, *, scope: OperatorProjectScope, query: SessionQuery, cursor=None,
     ) -> tuple[list[sqlite3.Row], tuple[str, str] | None]:
         """One keyset page of Sessions in this Project, **across every agent**.
 
@@ -550,6 +677,7 @@ class ProjectOperatorReads:
         read, and passing ``None`` widens nothing that was not already
         Project-wide by design.
         """
+        project_id = scope.project_id
         order = self.SESSION_ORDER
         clauses = ["project_id = ?"]
         params: list[Any] = [project_id]
@@ -585,7 +713,7 @@ class ProjectOperatorReads:
     RUN_ORDER = OrderSpec("created_at", "run_id", descending=True)
 
     def list_runs_page(
-        self, *, project_id: str, query: RunQuery, cursor=None,
+        self, *, scope: OperatorProjectScope, query: RunQuery, cursor=None,
     ) -> tuple[list[sqlite3.Row], tuple[str, str] | None]:
         """One keyset page of Runs in this Project, **across every agent**.
 
@@ -594,6 +722,7 @@ class ProjectOperatorReads:
         NULLABLE for legacy PENDING Runs, and a NULL sort value is excluded by
         the keyset predicate, making those Runs unreachable after page one.
         """
+        project_id = scope.project_id
         order = self.RUN_ORDER
         clauses = ["project_id = ?"]
         params: list[Any] = [project_id]
@@ -661,13 +790,14 @@ class ProjectOperatorReads:
         return clauses
 
     def list_actions_page(
-        self, *, project_id: str, query: ActionQuery, cursor=None,
+        self, *, scope: OperatorProjectScope, query: ActionQuery, cursor=None,
     ):
         """Actions in this Project **across every agent**, newest first.
 
         ``query.agent_id`` NARROWS this read; it is not the authorization, and
         omitting it widens nothing that was not already Project-wide by design.
         """
+        project_id = scope.project_id
         order = self.ACTION_ORDER
         params: list[Any] = [project_id]
         extra = ["a.project_id = ?"]
@@ -689,13 +819,16 @@ class ProjectOperatorReads:
         rows, nxt = self._paginate(rows, query.limit, "action_id")
         return action_read_models(self._conn, rows, project_id=project_id), nxt
 
-    def get_session_row(self, *, project_id: str, session_id: str) -> sqlite3.Row:
+    def get_session_row(
+        self, *, scope: OperatorProjectScope, session_id: str,
+    ) -> sqlite3.Row:
         """One Session in this Project, whichever agent owns it.
 
         ``project_id`` is required and applied, so this cannot read across
         Projects. It takes **no agent argument at all** -- that is what makes the
         operator/agent split structural rather than a convention (D4).
         """
+        project_id = scope.project_id
         row = self._conn.execute(
             "SELECT * FROM sessions WHERE session_id = ? AND project_id = ?",
             (session_id, project_id),
@@ -704,8 +837,11 @@ class ProjectOperatorReads:
             raise ProjectNotFoundError("session not found")
         return row
 
-    def get_run_row(self, *, project_id: str, run_id: str) -> sqlite3.Row:
+    def get_run_row(
+        self, *, scope: OperatorProjectScope, run_id: str,
+    ) -> sqlite3.Row:
         """One Run in this Project, whichever agent owns it. See :meth:`get_session_row`."""
+        project_id = scope.project_id
         row = self._conn.execute(
             "SELECT * FROM runs WHERE run_id = ? AND project_id = ?",
             (run_id, project_id),
@@ -731,7 +867,7 @@ class ProjectOperatorReads:
         return page, (last["_sort_value"], last[id_column])
 
     def list_sessions_for_project(
-        self, *, project_id: str, limit: int = 50, offset: int = 0,
+        self, *, scope: OperatorProjectScope, limit: int = 50, offset: int = 0,
     ) -> list[sqlite3.Row]:
         """Sessions in this Project **across every agent**.
 
@@ -742,6 +878,7 @@ class ProjectOperatorReads:
         :meth:`list_sessions_page` — see :meth:`list_projects` for why the raw
         column is not compared.
         """
+        project_id = scope.project_id
         return self._conn.execute(
             f"""SELECT session_id, project_id, owner_agent_id, status,
                        started_at, ended_at, summary
@@ -750,3 +887,96 @@ class ProjectOperatorReads:
                  {self.SESSION_ORDER.order_by()} LIMIT ? OFFSET ?""",  # nosec B608
             (project_id, limit, offset),
         ).fetchall()
+
+
+class ProjectOperatorService:
+    """Operator/UI reads bound to one authenticated deployment operator.
+
+    Operator authentication remains a transport concern, but its result is
+    explicit here and on every repository call.  Project selection produces an
+    :class:`OperatorProjectScope`; no repository method accepts a bare optional
+    agent id or a flag that widens an agent-owned query.
+    """
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        operator: OperatorContext,
+        repository: OperatorProjectReadRepository | None = None,
+    ) -> None:
+        if not isinstance(operator, OperatorContext):
+            raise TypeError("operator must be an OperatorContext")
+        self._operator = operator
+        self._repository = repository or SqliteOperatorProjectRepository(conn)
+
+    def _scope(self, project_id: str) -> OperatorProjectScope:
+        return self._operator.project(project_id)
+
+    def get_project(self, *, project_id: str) -> Project:
+        return self._repository.get_project(scope=self._scope(project_id))
+
+    def list_projects(self, *, limit: int = 50, offset: int = 0) -> list[Project]:
+        return self._repository.list_projects(
+            operator=self._operator, limit=limit, offset=offset,
+        )
+
+    def project_keys_for(self, *, project_ids) -> dict[str, list[str]]:
+        return self._repository.project_keys_for(
+            operator=self._operator, project_ids=project_ids,
+        )
+
+    def project_keys(self, *, project_id: str) -> list[str]:
+        return self._repository.project_keys(scope=self._scope(project_id))
+
+    def list_projects_page(
+        self, *, query: ProjectQuery, cursor=None,
+    ) -> tuple[list[Project], tuple[str, str] | None]:
+        return self._repository.list_projects_page(
+            operator=self._operator, query=query, cursor=cursor,
+        )
+
+    def list_sessions_page(
+        self, *, project_id: str, query: SessionQuery, cursor=None,
+    ) -> tuple[list[sqlite3.Row], tuple[str, str] | None]:
+        return self._repository.list_sessions_page(
+            scope=self._scope(project_id), query=query, cursor=cursor,
+        )
+
+    def list_runs_page(
+        self, *, project_id: str, query: RunQuery, cursor=None,
+    ) -> tuple[list[sqlite3.Row], tuple[str, str] | None]:
+        return self._repository.list_runs_page(
+            scope=self._scope(project_id), query=query, cursor=cursor,
+        )
+
+    def list_actions_page(
+        self, *, project_id: str, query: ActionQuery, cursor=None,
+    ):
+        return self._repository.list_actions_page(
+            scope=self._scope(project_id), query=query, cursor=cursor,
+        )
+
+    def get_session_row(
+        self, *, project_id: str, session_id: str,
+    ) -> sqlite3.Row:
+        return self._repository.get_session_row(
+            scope=self._scope(project_id), session_id=session_id,
+        )
+
+    def get_run_row(self, *, project_id: str, run_id: str) -> sqlite3.Row:
+        return self._repository.get_run_row(
+            scope=self._scope(project_id), run_id=run_id,
+        )
+
+    def list_sessions_for_project(
+        self, *, project_id: str, limit: int = 50, offset: int = 0,
+    ) -> list[sqlite3.Row]:
+        return self._repository.list_sessions_for_project(
+            scope=self._scope(project_id), limit=limit, offset=offset,
+        )
+
+
+# Compatibility name for callers that imported the old read façade.  It now
+# names the scoped service rather than the SQL implementation.
+ProjectOperatorReads = ProjectOperatorService

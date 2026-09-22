@@ -45,6 +45,7 @@ from voscus.db.project_service import (
     ProjectOperatorReads,
     ProjectService,
 )
+from voscus.db.scopes import OperatorContext
 from voscus.db.operation_ledger import (
     DEFAULT_PROJECT_SCOPE,
     ReservedScopeError,
@@ -128,6 +129,13 @@ def _context():
     if authz.error is not None:
         return None, None, inject_request_id(authz.error, request_id)
     return request_id, auth.principal.id, None
+
+
+def _operator_reads(connection, operator_id: str) -> ProjectOperatorReads:
+    """Bind repository access to the already-authenticated operator."""
+    return ProjectOperatorReads(
+        connection, operator=OperatorContext(operator_id=operator_id),
+    )
 
 
 def _connection(request_id: str):
@@ -397,7 +405,9 @@ def create_project():
             grant_agent_ids=_grant_agent_ids(data),
             operation_key=operation_key,
         )
-        keys = ProjectOperatorReads(connection).project_keys(project_id=project.project_id)
+        keys = _operator_reads(connection, operator_id).project_keys(
+            project_id=project.project_id,
+        )
     except (ProjectConflictError, ProjectNotFoundError, DomainModelError,
             ReservedScopeError, _BadRequest, ValueError, sqlite3.Error) as exc:
         return _error(exc, request_id)
@@ -473,7 +483,7 @@ def update_project(project_id: str):
         project, _changed = ProjectService(connection).update_project(
             project_id=project_id, fields=fields, actor_id=operator_id,
         )
-        keys = ProjectOperatorReads(connection).project_keys(project_id=project_id)
+        keys = _operator_reads(connection, operator_id).project_keys(project_id=project_id)
     except (ProjectConflictError, ProjectNotFoundError, DomainModelError,
             _BadRequest, ValueError, sqlite3.Error) as exc:
         return _error(exc, request_id)
@@ -526,7 +536,7 @@ def archive_project(project_id: str):
         project, _changed = ProjectService(connection).archive_project(
             project_id=project_id, actor_id=operator_id,
         )
-        keys = ProjectOperatorReads(connection).project_keys(project_id=project_id)
+        keys = _operator_reads(connection, operator_id).project_keys(project_id=project_id)
     except (ProjectConflictError, ProjectNotFoundError, DomainModelError,
             ValueError, sqlite3.Error) as exc:
         # A lost archive race is a concurrent-modification conflict, not a
@@ -553,13 +563,13 @@ def list_projects():
         return conn_error
 
     if _cursor_mode():
-        return _list_projects_by_cursor(request_id, connection)
+        return _list_projects_by_cursor(request_id, connection, operator_id)
 
     limit, offset, page_error = _pagination(request_id)
     if page_error is not None:
         return page_error
     try:
-        reads = ProjectOperatorReads(connection)
+        reads = _operator_reads(connection, operator_id)
         projects = reads.list_projects(limit=limit, offset=offset)
         # One keys query for the whole page, not one per Project. With the
         # batched list above this makes the endpoint two statements rather than
@@ -576,7 +586,7 @@ def list_projects():
     return jsonify({"projects": body, "request_id": request_id}), 200
 
 
-def _list_projects_by_cursor(request_id: str, connection):
+def _list_projects_by_cursor(request_id: str, connection, operator_id: str):
     query, query_error = _query(ProjectQuery, request_id)
     if query_error is not None:
         return query_error
@@ -587,7 +597,7 @@ def _list_projects_by_cursor(request_id: str, connection):
     if cursor_error is not None:
         return cursor_error
     try:
-        reads = ProjectOperatorReads(connection)
+        reads = _operator_reads(connection, operator_id)
         projects, nxt = reads.list_projects_page(query=query, cursor=position)
         keys = reads.project_keys_for(
             project_ids=[project.project_id for project in projects],
@@ -618,7 +628,7 @@ def get_project(project_id: str):
     if conn_error is not None:
         return conn_error
     try:
-        reads = ProjectOperatorReads(connection)
+        reads = _operator_reads(connection, operator_id)
         project = reads.get_project(project_id=project_id)
         keys = reads.project_keys(project_id=project_id)
     except (ProjectNotFoundError, DomainModelError, sqlite3.Error) as exc:
@@ -643,13 +653,15 @@ def list_project_sessions(project_id: str):
         return conn_error
 
     if _cursor_mode():
-        return _list_sessions_by_cursor(request_id, connection, project_id)
+        return _list_sessions_by_cursor(
+            request_id, connection, project_id, operator_id,
+        )
 
     limit, offset, page_error = _pagination(request_id)
     if page_error is not None:
         return page_error
     try:
-        reads = ProjectOperatorReads(connection)
+        reads = _operator_reads(connection, operator_id)
         reads.get_project(project_id=project_id)  # 404 before disclosing an empty list
         rows = reads.list_sessions_for_project(
             project_id=project_id, limit=limit, offset=offset,
@@ -663,7 +675,9 @@ def list_project_sessions(project_id: str):
     }), 200
 
 
-def _list_sessions_by_cursor(request_id: str, connection, project_id: str):
+def _list_sessions_by_cursor(
+    request_id: str, connection, project_id: str, operator_id: str,
+):
     """Keyset page of a Project's Sessions, across every agent.
 
     The Project is resolved first, so an unknown one is a 404 rather than an
@@ -682,7 +696,7 @@ def _list_sessions_by_cursor(request_id: str, connection, project_id: str):
     if cursor_error is not None:
         return cursor_error
     try:
-        reads = ProjectOperatorReads(connection)
+        reads = _operator_reads(connection, operator_id)
         reads.get_project(project_id=project_id)
         rows, nxt = reads.list_sessions_page(
             project_id=project_id, query=query, cursor=position,
@@ -762,7 +776,7 @@ def list_project_runs(project_id: str):  # pylint: disable=too-many-locals
     if cursor_error is not None:
         return cursor_error
     try:
-        reads = ProjectOperatorReads(connection)
+        reads = _operator_reads(connection, operator_id)
         reads.get_project(project_id=project_id)  # 404 before disclosing an empty list
         rows, nxt = reads.list_runs_page(
             project_id=project_id, query=query, cursor=position,
@@ -791,7 +805,7 @@ def get_project_session(project_id: str, session_id: str):
     if conn_error is not None:
         return conn_error
     try:
-        reads = ProjectOperatorReads(connection)
+        reads = _operator_reads(connection, operator_id)
         reads.get_project(project_id=project_id)
         row = reads.get_session_row(project_id=project_id, session_id=session_id)
         activity = last_activity_for(
@@ -817,7 +831,7 @@ def get_project_run(project_id: str, run_id: str):
     if conn_error is not None:
         return conn_error
     try:
-        reads = ProjectOperatorReads(connection)
+        reads = _operator_reads(connection, operator_id)
         reads.get_project(project_id=project_id)
         row = reads.get_run_row(project_id=project_id, run_id=run_id)
         activity = last_activity_for(connection, scope="run_id", scope_ids=[run_id])[run_id]
@@ -856,7 +870,7 @@ def list_project_actions(project_id: str):  # pylint: disable=too-many-locals
     if cursor_error is not None:
         return cursor_error
     try:
-        reads = ProjectOperatorReads(connection)
+        reads = _operator_reads(connection, operator_id)
         reads.get_project(project_id=project_id)
         models, nxt = reads.list_actions_page(
             project_id=project_id, query=query, cursor=position,

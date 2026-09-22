@@ -1131,13 +1131,15 @@ The read model has three layers, and the split is **structural rather than
 conventional**: it is enforced by which arguments a method accepts, not by a rule
 reviewers must remember.
 
-**Repository / query layer** (`voscus.db.listing`, the query methods on the
-services, `voscus.db.action_relationships`)
+**Repository / query layer** (`voscus.db.lifecycle_repository`,
+`SqliteOperatorProjectRepository`, and `SqliteActionRelationshipRepository`)
 
 - Performs SQL and row-to-read-model mapping.
-- **Requires explicit scope arguments** — canonical `project_id`, and
-  `agent_id` on every agent-owned read. Never a caller-facing `project_key`,
-  which is a lookup string and not an authorization subject.
+- **Requires explicit typed scope arguments** — `AgentProjectScope` for an
+  agent-owned read, `OperatorProjectScope` for a selected operator resource,
+  and `OperatorContext` for deployment-wide operator listings. Never a
+  caller-facing `project_key`, which is a lookup string and not an
+  authorization subject.
 - Reads no request headers, no Flask state, no credentials, no ambient globals.
 - Does not decide whether a caller is an agent or an operator.
 - **Never weakens a scope predicate when an argument is absent.** There is no
@@ -1145,7 +1147,8 @@ services, `voscus.db.action_relationships`)
   ownership clause. Widening is impossible by signature, not by discipline.
 
 **Service layer** (`SessionRunLifecycleService` for agents,
-`ProjectOperatorReads` for operators)
+`ProjectOperatorService` / the compatibility name `ProjectOperatorReads` for
+operators, and `ActionRelationshipService` for Action graph lifecycle)
 
 - Owns authorization, ownership, hierarchy, lifecycle, filter validation, cursor
   validation, and non-disclosing error behaviour.
