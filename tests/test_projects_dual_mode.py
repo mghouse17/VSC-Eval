@@ -19,13 +19,19 @@ caller switched modes would make the two contracts describe different sequences.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from uuid import uuid4
+
 import pytest
 
 from tests.approvals_support import ADMIN_KEY, CURSOR_KEY
 from voscus.app import create_app
 from voscus.config import Config
+from voscus.db import domain_store
+from voscus.db.cursor import MAX_CURSOR_TOKEN_BYTES
 from voscus.db.lifecycle_service import SessionRunLifecycleService
 from voscus.db.project_service import ProjectService
+from voscus.domain_model.project import Project
 
 
 class _Cfg(Config):  # pylint: disable=too-few-public-methods,missing-class-docstring
@@ -201,6 +207,9 @@ def test_the_response_shape_is_identical_apart_from_the_cursor(app):
     ).get_json()
 
     assert set(legacy["projects"][0]) == set(cursored["projects"][0])
+    assert {"session_count", "run_count", "action_count"} <= set(
+        legacy["projects"][0]
+    )
 
 
 # --- filters ---------------------------------------------------------------------
@@ -230,6 +239,113 @@ def test_an_unknown_filter_is_refused_in_cursor_mode(app):
     )
 
     assert response.status_code == 400
+
+
+def test_a_known_but_unsupported_filter_has_its_documented_code(app):
+    response = app.test_client().get(
+        "/projects?pagination=cursor&activity_from=2026-01-01T00:00:00Z",
+        headers=_headers(),
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["error"]["code"] == "unsupported_filter"
+
+
+@pytest.mark.parametrize("limit", [0, 201])
+@pytest.mark.parametrize("mode", ["", "pagination=cursor&"])
+def test_invalid_page_sizes_have_one_code_in_both_modes(app, mode, limit):
+    response = app.test_client().get(
+        f"/projects?{mode}limit={limit}", headers=_headers(),
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["error"]["code"] == "invalid_pagination"
+
+
+def test_an_oversized_cursor_has_the_cursor_error_code(app):
+    token = "x" * (MAX_CURSOR_TOKEN_BYTES + 1)
+    response = app.test_client().get(
+        f"/projects?cursor={token}", headers=_headers(),
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["error"]["code"] == "invalid_cursor"
+
+
+@pytest.mark.parametrize("filter_name", ["status", "created_from", "created_to"])
+def test_project_filters_require_cursor_mode(app, filter_name):
+    value = "active" if filter_name == "status" else "2026-01-01T00:00:00Z"
+    response = app.test_client().get(
+        f"/projects?{filter_name}={value}", headers=_headers(),
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["error"] == {
+        "code": "invalid_request",
+        "message": "status, created_from and created_to require pagination=cursor",
+    }
+
+
+def test_project_date_ranges_are_inclusive_and_combine_with_status(app):
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+    instant = datetime(2026, 4, 5, 12, 30, tzinfo=UTC)
+    active = Project(name="At boundary", created_at=instant, updated_at=instant)
+    archived = Project(
+        name="Archived boundary", status="archived", created_at=instant,
+        updated_at=instant,
+    )
+    domain_store.insert_project(conn, active)
+    domain_store.insert_project(conn, archived)
+    conn.commit()
+
+    query = (
+        "/projects?pagination=cursor&status=active"
+        "&created_from=2026-04-05T12:30:00Z&created_to=2026-04-05T12:30:00Z"
+    )
+    payload = app.test_client().get(query, headers=_headers()).get_json()
+
+    assert _ids(payload) == [active.project_id]
+
+
+@pytest.mark.parametrize("query", [
+    "created_from=2026-02-01T00:00:00Z&created_to=2026-01-01T00:00:00Z",
+    "created_from=not-a-date",
+])
+def test_invalid_project_date_ranges_are_refused(app, query):
+    response = app.test_client().get(
+        f"/projects?pagination=cursor&{query}", headers=_headers(),
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["error"]["code"] == "invalid_request"
+
+
+def test_equal_created_at_values_traverse_exactly_once(app):
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+    instant = datetime(2026, 5, 1, tzinfo=UTC)
+    expected = []
+    for index in range(7):
+        project = Project(
+            project_id=str(uuid4()), name=f"Tie {index}",
+            created_at=instant, updated_at=instant,
+        )
+        domain_store.insert_project(conn, project)
+        expected.append(project.project_id)
+    conn.commit()
+    client = app.test_client()
+
+    seen, token = [], None
+    while True:
+        suffix = f"&cursor={token}" if token else ""
+        payload = client.get(
+            f"/projects?pagination=cursor&limit=2{suffix}", headers=_headers(),
+        ).get_json()
+        seen.extend(_ids(payload))
+        token = payload["next_cursor"]
+        if token is None:
+            break
+
+    assert seen == sorted(expected)
 
 
 def test_a_cursor_replayed_under_a_different_filter_is_refused(app):

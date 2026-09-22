@@ -75,6 +75,15 @@ def test_operator_repository_methods_never_accept_bare_ownership_identifiers():
         assert "agent_id" not in parameters
 
 
+@pytest.mark.parametrize("method_name", ["project_keys_for", "project_counts_for"])
+def test_batched_project_reads_require_typed_operator_scope(method_name):
+    method = _public_methods(OperatorProjectReadRepository)[method_name]
+    parameters = inspect.signature(method).parameters
+
+    assert parameters["operator"].annotation == "OperatorContext"
+    assert "project_ids" in parameters
+
+
 def test_concrete_repositories_satisfy_their_interfaces(db):
     agent = SqliteAgentReadRepository(db)
     relationships = SqliteActionRelationshipRepository(db)

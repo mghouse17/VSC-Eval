@@ -34,10 +34,13 @@ anywhere in this module — that is what allows a future tenant dimension to be
 threaded through without rewriting each query.
 """
 
+# pylint: disable=too-many-lines
+
 from __future__ import annotations
 
 import hashlib
 import sqlite3
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, Mapping, Protocol, runtime_checkable
@@ -64,6 +67,7 @@ from voscus.projection.actions import action_read_models
 __all__ = [
     "OperatorProjectReadRepository",
     "ProjectConflictError",
+    "ProjectCounts",
     "ProjectNotFoundError",
     "ProjectOperatorReads",
     "ProjectOperatorService",
@@ -87,6 +91,15 @@ class ProjectNotFoundError(RuntimeError):
     callers may render it as a named ``project_not_found`` — operators hold
     deployment-wide authority, so Project existence is not a secret from them.
     """
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectCounts:
+    """Reconstructible child-row counts for one Project."""
+
+    sessions: int
+    runs: int
+    actions: int
 
 
 @runtime_checkable
@@ -128,6 +141,10 @@ class OperatorProjectReadRepository(Protocol):
         self, *, operator: OperatorContext, project_ids,
     ) -> dict[str, list[str]]: ...
 
+    def project_counts_for(
+        self, *, operator: OperatorContext, project_ids,
+    ) -> dict[str, ProjectCounts]: ...
+
     def project_keys(self, *, scope: OperatorProjectScope) -> list[str]: ...
 
     def list_projects_page(
@@ -168,6 +185,8 @@ class ProjectOperatorServiceInterface(Protocol):
     def list_projects(self, *, limit: int = 50, offset: int = 0) -> list[Project]: ...
 
     def project_keys_for(self, *, project_ids) -> dict[str, list[str]]: ...
+
+    def project_counts_for(self, *, project_ids) -> dict[str, ProjectCounts]: ...
 
     def project_keys(self, *, project_id: str) -> list[str]: ...
 
@@ -571,7 +590,7 @@ class SqliteOperatorProjectRepository:
         if not isinstance(operator, OperatorContext):
             raise TypeError("operator must be an OperatorContext")
         rows = self._conn.execute(
-            f"""SELECT * FROM projects
+            f"""SELECT * FROM projects INDEXED BY idx_projects_created
                 {self.PROJECT_ORDER.order_by()} LIMIT ? OFFSET ?""",  # nosec B608
             (limit, offset),
         ).fetchall()
@@ -606,6 +625,42 @@ class SqliteOperatorProjectRepository:
         ).fetchall():
             keys[row["project_id"]].append(row["project_key"])
         return keys
+
+    def project_counts_for(
+        self, *, operator: OperatorContext, project_ids,
+    ) -> dict[str, ProjectCounts]:
+        """Count Sessions, Runs and linked Actions for each requested Project.
+
+        This is one statement regardless of page size.  Correlated subqueries
+        let SQLite perform one covering-index lookup per child type and Project,
+        without multiplying the three child relations together.
+        """
+        if not isinstance(operator, OperatorContext):
+            raise TypeError("operator must be an OperatorContext")
+        ids = list(dict.fromkeys(project_ids))
+        if not ids:
+            return {}
+        placeholders = ", ".join("?" * len(ids))
+        counts = {project_id: ProjectCounts(0, 0, 0) for project_id in ids}
+        rows = self._conn.execute(
+            f"""SELECT p.project_id,
+                       (SELECT COUNT(*) FROM sessions AS s
+                         WHERE s.project_id = p.project_id) AS session_count,
+                       (SELECT COUNT(*) FROM runs AS r
+                         WHERE r.project_id = p.project_id) AS run_count,
+                       (SELECT COUNT(*) FROM actions AS a
+                         WHERE a.project_id = p.project_id) AS action_count
+                  FROM projects AS p
+                 WHERE p.project_id IN ({placeholders})""",  # nosec B608
+            ids,
+        ).fetchall()
+        for row in rows:
+            counts[row["project_id"]] = ProjectCounts(
+                sessions=row["session_count"],
+                runs=row["run_count"],
+                actions=row["action_count"],
+            )
+        return counts
 
     def project_keys(self, *, scope: OperatorProjectScope) -> list[str]:
         """Every key resolving to this Project.
@@ -660,7 +715,8 @@ class SqliteOperatorProjectRepository:
             params.extend(keyset_params)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = self._conn.execute(
-            f"""SELECT *, {order.normalized_sort} AS _sort_value FROM projects
+            f"""SELECT *, {order.normalized_sort} AS _sort_value
+                  FROM projects INDEXED BY idx_projects_created
                 {where} {order.order_by()} LIMIT ?""",  # nosec B608 - fixed names
             (*params, query.limit + 1),
         ).fetchall()
@@ -923,6 +979,11 @@ class ProjectOperatorService:
 
     def project_keys_for(self, *, project_ids) -> dict[str, list[str]]:
         return self._repository.project_keys_for(
+            operator=self._operator, project_ids=project_ids,
+        )
+
+    def project_counts_for(self, *, project_ids) -> dict[str, ProjectCounts]:
+        return self._repository.project_counts_for(
             operator=self._operator, project_ids=project_ids,
         )
 

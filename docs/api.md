@@ -805,7 +805,7 @@ authority is deployment-wide (§10.6 D8). Consequently an absent Project is a
 
 | Endpoint | Mode | Order | Filters |
 |---|---|---|---|
-| `GET /projects` | dual (offset + cursor) | `created_at` ASC, `project_id` ASC | `status`, `created_from/to` |
+| `GET /projects` | dual (deprecated offset + cursor) | `created_at` ASC, `project_id` ASC | `status`, `created_from/to` (cursor mode only) |
 | `GET /projects/{id}/sessions` | dual | `started_at` ASC, `session_id` ASC | `agent_id`, `status`, `started_from/to`, `ended_from/to` |
 | `GET /projects/{id}/runs` | cursor only | `created_at` DESC, `run_id` DESC | `session_id`, `agent_id`, `status`, date ranges |
 | `GET /projects/{id}/actions` | cursor only | `created_at` DESC, `action_id` DESC | `session_id`, `run_id`, `agent_id`, `action_type`, `decision`, `risk_level`, `created_from/to` |
@@ -815,6 +815,15 @@ authority is deployment-wide (§10.6 D8). Consequently an absent Project is a
 `agent_id` **narrows** an operator read; it is not the authorization. The
 operator reads live on a class that accepts no agent identifier at all, so an
 agent-scoped query cannot be widened by passing one.
+
+Each entry in `GET /projects` additionally carries flat `session_count`,
+`run_count`, and `action_count` fields. Each is the number of rows with that
+`project_id` in the corresponding authoritative table, across all agents and
+including ownerless legacy rows. An unlinked Action (`project_id IS NULL`) is
+not part of any Project's count; an empty Project reports zero. These values
+appear only on collection entries, not on create, update, archive, or
+`GET /projects/{id}` responses. They are reconstructed on read and are not
+stored metrics.
 
 ### The Action read model
 
@@ -935,6 +944,12 @@ includes lifecycle `state` and completion-range filters, since `completed_at` an
 leave a filtered set mid-traversal. `GET /approvals` is the one endpoint that
 pins an instant, and only for the pending/expired boundary.
 
+The Project child counts are also **not snapshot-consistent with the page**.
+The Project rows, keys, and counts are separate read-only statements, so a
+concurrent committed child write may be reflected in the count even when it
+occurred after the page statement. The counts remain reconstructible from the
+authoritative child tables.
+
 ### Filters
 
 Filters combine with **AND**. Unknown filters are refused (`400`) rather than
@@ -950,6 +965,41 @@ column to predicate on. `activity_from` / `activity_to` return
 rather than a typo, and so it can never become an accepted-then-ignored
 parameter. Date ranges over `created` / `started` / `completed` are fully
 supported.
+
+For `GET /projects`, `status`, `created_from`, and `created_to` require cursor
+mode. Supplying any of them in deprecated offset mode returns
+`400 invalid_request` with
+`"status, created_from and created_to require pagination=cursor"`. Other
+unknown parameters retain the frozen legacy offset behavior; cursor mode
+refuses unknown parameters.
+
+### `GET /projects` error precedence
+
+Authentication happens before query or cursor parsing and before database
+access. A cursor is never authority; credentials are checked again on every
+page. When several failures are present, `GET /projects` resolves them in this
+order:
+
+| Precedence | Status and code |
+|---|---|
+| Invalid `X-Request-ID` | `400 invalid_request_id` with a fresh request id |
+| Operator-key configuration/authentication | `503 admin_key_not_configured`, then `401 missing_admin_key` or `403 invalid_admin_key` |
+| Database service absent | `503 db_not_configured` |
+| Offset mode | filter refusal (`400 invalid_request`), then `400 invalid_pagination` |
+| Cursor query parsing | `400 invalid_pagination`, `400 invalid_cursor` for an oversized token, `400 unsupported_filter`, or other `400 invalid_request` |
+| Conflicting controls | `400 conflicting_pagination` |
+| Signing configuration | `503 cursor_signing_unavailable` |
+| Cursor verification | `400 invalid_cursor` |
+| SQLite failure | `503 project_persistence_unavailable` |
+| Unexpected/stored-data fault | `500 internal_error` |
+
+The resolved request id is returned on success and every error, including the
+catch-all `500`. Read requests do not consume or alter write idempotency keys.
+The cursor-mode page-size code is `invalid_pagination`; oversized tokens are
+`invalid_cursor`; deliberately refused filters are `unsupported_filter`.
+These are announced corrections for the projects blueprint. Existing unrelated
+codes are not renamed. The equivalent `unsupported_filter`/stored-data mapping
+drift in lifecycle routes remains a follow-up and is intentionally unchanged.
 
 ### Error shape
 

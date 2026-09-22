@@ -34,10 +34,13 @@ from voscus.db.cursor import (
 )
 from voscus.db.listing import (
     ActionQuery,
+    InvalidPageSizeError,
+    MalformedCursorError,
     ProjectQuery,
     QueryValidationError,
     RunQuery,
     SessionQuery,
+    UnsupportedFilterError,
 )
 from voscus.db.project_service import (
     ProjectConflictError,
@@ -121,6 +124,7 @@ def _context():
     request_id, _present, rid_error = resolve_header_request_id()
     if rid_error is not None:
         return None, None, rid_error
+    g.voscus_request_id = request_id
     auth = authorize_admin()
     if auth.error is not None:
         return None, None, inject_request_id(auth.error, request_id)
@@ -243,6 +247,16 @@ def _query(query_type, request_id: str):
     }
     try:
         return query_type.from_params(params), None
+    except InvalidPageSizeError as exc:
+        return None, request_id_error(
+            400, "invalid_pagination", str(exc), request_id,
+        )
+    except MalformedCursorError as exc:
+        return None, request_id_error(400, "invalid_cursor", str(exc), request_id)
+    except UnsupportedFilterError as exc:
+        return None, request_id_error(
+            400, "unsupported_filter", str(exc), request_id,
+        )
     except QueryValidationError as exc:
         return None, request_id_error(400, "invalid_request", str(exc), request_id)
 
@@ -325,6 +339,29 @@ def _project_body(project, keys: list[str], request_id: str) -> dict[str, Any]:
         "metadata": dict(project.metadata),
         "request_id": request_id,
     }
+
+
+def _listed_project_body(project, keys, counts, request_id: str) -> dict[str, Any]:
+    """Serialize a list entry with cheap, reconstructible child counts."""
+    return {
+        **_project_body(project, keys, request_id),
+        "session_count": counts.sessions,
+        "run_count": counts.runs,
+        "action_count": counts.actions,
+    }
+
+
+def _project_list_bodies(reads, projects, request_id: str) -> list[dict[str, Any]]:
+    """Batch-enrich one Project page without adding per-row statements."""
+    project_ids = [project.project_id for project in projects]
+    keys = reads.project_keys_for(project_ids=project_ids)
+    counts = reads.project_counts_for(project_ids=project_ids)
+    return [
+        _listed_project_body(
+            project, keys[project.project_id], counts[project.project_id], request_id,
+        )
+        for project in projects
+    ]
 
 
 def _session_row_body(row) -> dict[str, Any]:
@@ -547,12 +584,12 @@ def archive_project(project_id: str):
 
 
 @projects_blueprint.get("/projects")
-def list_projects():
+def list_projects():  # pylint: disable=too-many-return-statements
     """Every Project in the deployment, oldest first.
 
     Dual-mode: ``limit``/``offset`` is the legacy contract, frozen and
-    deprecated; ``pagination=cursor`` selects keyset pagination. Both walk the
-    SAME order, so a caller switching modes sees no reordering.
+    deprecated; ``pagination=cursor`` selects keyset pagination and is required
+    for filters. Both walk the SAME order and return the same list-entry shape.
     """
     request_id, operator_id, context_error = _context()
     if context_error is not None:
@@ -565,23 +602,24 @@ def list_projects():
     if _cursor_mode():
         return _list_projects_by_cursor(request_id, connection, operator_id)
 
+    if any(name in request.args for name in ("status", "created_from", "created_to")):
+        return request_id_error(
+            400, "invalid_request",
+            "status, created_from and created_to require pagination=cursor",
+            request_id,
+        )
+
     limit, offset, page_error = _pagination(request_id)
     if page_error is not None:
         return page_error
     try:
         reads = _operator_reads(connection, operator_id)
         projects = reads.list_projects(limit=limit, offset=offset)
-        # One keys query for the whole page, not one per Project. With the
-        # batched list above this makes the endpoint two statements rather than
-        # roughly two per row.
-        keys = reads.project_keys_for(
-            project_ids=[project.project_id for project in projects],
-        )
-        body = [
-            _project_body(project, keys[project.project_id], request_id)
-            for project in projects
-        ]
-    except (DomainModelError, sqlite3.Error) as exc:
+        # Keys and derived counts are each fetched once for the whole page,
+        # keeping the endpoint at a fixed three statements rather than growing
+        # with the number of Projects.
+        body = _project_list_bodies(reads, projects, request_id)
+    except sqlite3.Error as exc:
         return _error(exc, request_id)
     return jsonify({"projects": body, "request_id": request_id}), 200
 
@@ -599,14 +637,8 @@ def _list_projects_by_cursor(request_id: str, connection, operator_id: str):
     try:
         reads = _operator_reads(connection, operator_id)
         projects, nxt = reads.list_projects_page(query=query, cursor=position)
-        keys = reads.project_keys_for(
-            project_ids=[project.project_id for project in projects],
-        )
-        body = [
-            _project_body(project, keys[project.project_id], request_id)
-            for project in projects
-        ]
-    except (DomainModelError, QueryValidationError, sqlite3.Error) as exc:
+        body = _project_list_bodies(reads, projects, request_id)
+    except sqlite3.Error as exc:
         return _error(exc, request_id)
     return jsonify({
         "projects": body,

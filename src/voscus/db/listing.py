@@ -68,6 +68,8 @@ __all__ = [
     "RISK_BAND_EXPR",
     "ActionQuery",
     "DateRange",
+    "InvalidPageSizeError",
+    "MalformedCursorError",
     "OrderSpec",
     "ProjectQuery",
     "QueryValidationError",
@@ -134,6 +136,14 @@ _REFUSED_FILTERS: Final[Mapping[str, str]] = {
 
 class QueryValidationError(ValueError):
     """A list query is malformed: unknown filter, bad enum, range, or page size."""
+
+
+class InvalidPageSizeError(QueryValidationError):
+    """The requested page size is not a supported integer."""
+
+
+class MalformedCursorError(QueryValidationError):
+    """The opaque cursor token cannot be accepted for decoding."""
 
 
 class UnsupportedFilterError(QueryValidationError):
@@ -263,13 +273,13 @@ def _coerce_limit(raw: Any) -> int:
     if raw is None:
         return DEFAULT_PAGE_SIZE
     if isinstance(raw, bool) or not isinstance(raw, (int, str)):
-        raise QueryValidationError("limit must be an integer")
+        raise InvalidPageSizeError("limit must be an integer")
     try:
         limit = int(raw)
     except (TypeError, ValueError) as exc:
-        raise QueryValidationError("limit must be an integer") from exc
+        raise InvalidPageSizeError("limit must be an integer") from exc
     if not 1 <= limit <= MAX_PAGE_SIZE:
-        raise QueryValidationError(f"limit must be between 1 and {MAX_PAGE_SIZE}")
+        raise InvalidPageSizeError(f"limit must be between 1 and {MAX_PAGE_SIZE}")
     return limit
 
 
@@ -318,9 +328,9 @@ def _coerce_cursor(raw: Any) -> str | None:
     if raw is None:
         return None
     if not isinstance(raw, str) or not raw.strip():
-        raise QueryValidationError("cursor must be a non-empty string")
+        raise MalformedCursorError("cursor must be a non-empty string")
     if len(raw.encode("utf-8", errors="ignore")) > MAX_CURSOR_TOKEN_BYTES:
-        raise QueryValidationError("cursor is invalid")
+        raise MalformedCursorError("cursor is invalid")
     return raw
 
 

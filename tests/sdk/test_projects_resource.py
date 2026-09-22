@@ -26,6 +26,8 @@ import pytest
 
 from voscus_sdk import VoscusOperatorClient
 from voscus_sdk.exceptions import VoscusValidationError
+from voscus_sdk.models.common import ResponseMeta
+from voscus_sdk.models.projects import Project
 
 PROJECT_ID = "01a0369e-a164-7b22-9e06-962b736ef834"
 
@@ -235,3 +237,32 @@ def test_get_and_list_use_the_documented_paths():
     assert calls[1].url.path == "/projects"
     assert calls[2].url.params["limit"] == "10"
     assert calls[2].url.params["offset"] == "5"
+
+
+def test_list_parses_project_counts_when_the_server_supplies_them():
+    body = _project_body(session_count=2, run_count=3, action_count=5)
+    with _client(lambda _request: httpx.Response(200, json={"projects": [body]})) as client:
+        project = client.projects.list()[0]
+
+    assert (project.session_count, project.run_count, project.action_count) == (2, 3, 5)
+
+
+def test_project_counts_are_none_on_detail_or_an_older_server():
+    with _client(lambda _request: httpx.Response(200, json=_project_body())) as client:
+        project = client.projects.get(PROJECT_ID)
+
+    assert project.session_count is None
+    assert project.run_count is None
+    assert project.action_count is None
+
+
+@pytest.mark.parametrize("bad", [-1, True, 1.5, "1", [], {}])
+@pytest.mark.parametrize("field", ["session_count", "run_count", "action_count"])
+def test_project_counts_must_be_strict_non_negative_integers(field, bad):
+    body = _project_body(**{field: bad})
+    meta = ResponseMeta(
+        request_id="req-1", idempotency_key=None, status_code=200, raw=body,
+    )
+
+    with pytest.raises(VoscusValidationError, match=field):
+        Project.from_response(body, meta=meta)

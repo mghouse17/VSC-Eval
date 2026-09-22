@@ -393,6 +393,16 @@ of a sort step**, not merely that the index is named — an index can be chosen 
 an equality filter while SQLite still sorts separately, which is precisely the
 defect this ordering avoids.
 
+`GET /projects` explicitly uses `idx_projects_created` so an optional `status`
+filter cannot tempt SQLite into choosing `idx_projects_status` and adding a
+temporary sort. Its three derived child counts are correlated index-only
+lookups over the existing `idx_sessions_project_id`, `idx_runs_project_id`, and
+`idx_actions_project_id` indexes (SQLite may instead choose a compatible
+covering composite index). `tests/test_projects_query_plans.py` traces and
+EXPLAINs the repository's actual emitted statements, requires no temporary
+B-tree for Project order, and rejects child-table scans without pinning one
+particular covering child index.
+
 | Index | Table | Column(s) | Serves |
 |---|---|---|---|
 | `idx_decisions_session_id` | decisions | session_id | `session_id` has been an unindexed linkage column since migration 033, so deriving a Session's activity full-scanned this table |

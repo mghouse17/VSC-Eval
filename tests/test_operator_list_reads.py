@@ -131,6 +131,17 @@ def test_every_operator_read_requires_a_project_scope():
     assert missing == [], f"operator reads with no project scope: {missing}"
 
 
+@pytest.mark.parametrize("method_name", ["project_keys_for", "project_counts_for"])
+def test_batched_operator_reads_scope_the_whole_requested_project_set(method_name):
+    parameters = inspect.signature(
+        getattr(ProjectOperatorReads, method_name)
+    ).parameters
+
+    assert "project_ids" in parameters
+    assert "project_id" not in parameters
+    assert not set(parameters) & _AGENT_PARAMETERS
+
+
 def test_no_operator_read_has_a_widening_flag():
     """No boolean may remove a predicate."""
     suspicious = ("include", "all_", "disable", "unscoped", "any_")

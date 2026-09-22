@@ -35,6 +35,9 @@ class Project:  # pylint: disable=too-many-instance-attributes
     created_by: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
     meta: ResponseMeta | None = None
+    session_count: int | None = None
+    run_count: int | None = None
+    action_count: int | None = None
 
     @classmethod
     def from_response(cls, body: Any, *, meta: ResponseMeta) -> "Project":
@@ -43,11 +46,21 @@ class Project:  # pylint: disable=too-many-instance-attributes
             if not isinstance(data.get(key), str) or not data[key]:
                 raise VoscusValidationError(f"{key} must be a non-empty string")
         keys = data.get("project_keys", [])
-        if not isinstance(keys, list) or any(not isinstance(k, str) for k in keys):
+        if not isinstance(keys, list) or any(not isinstance(key, str) for key in keys):
             raise VoscusValidationError("project_keys must be a list of strings")
         metadata = data.get("metadata", {})
         if not isinstance(metadata, Mapping):
             raise VoscusValidationError("metadata must be an object")
+        counts = {}
+        for field_name in ("session_count", "run_count", "action_count"):
+            value = data.get(field_name)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value < 0
+            ):
+                raise VoscusValidationError(
+                    f"{field_name} must be a non-negative integer or null"
+                )
+            counts[field_name] = value
         return cls(
             project_id=data["project_id"],
             name=data["name"],
@@ -59,4 +72,5 @@ class Project:  # pylint: disable=too-many-instance-attributes
             created_by=data.get("created_by"),
             metadata=dict(metadata),
             meta=meta,
+            **counts,
         )
