@@ -454,6 +454,13 @@ In particular, `GET /projects` derives `session_count`, `run_count`, and
 `action_count` directly from the `sessions`, `runs`, and linked `actions` rows
 for each Project. No aggregate column or metrics table is written.
 
+`GET /sessions` does the same at the next level down: `run_count`,
+`active_run_count`, `action_count`, `decision_count`, `execution_count` and the
+representative `active_run` are all computed on read from the authoritative
+rows, in a fixed number of statements per page. `final_outcome` is not an
+aggregate at all — it is the Session's own `status`, reported only when
+terminal, and never inferred from child records.
+
 **Any future stored aggregate is a rebuildable cache, never authoritative
 state.** Three consequences bind the metrics work: every aggregate must be
 reconstructible from source records alone; a disagreement between an
@@ -612,6 +619,79 @@ remains completable.
 
 This is lifecycle consistency, **not scheduling**: sibling Runs still start
 freely while another is running (§4).
+
+### Open Executions and Session completion
+
+```
+ACTIVE ──▶ COMPLETED   also refused while any Execution in the Session is unresolved
+ACTIVE ──▶ FAILED / CANCELLED / EXPIRED   permitted regardless
+```
+
+`409 session_has_open_executions`, and only on `COMPLETED`, for the same reason
+the Run guard is: the other three edges claim no success. Unresolved means the
+complement of `TERMINAL_EXECUTION_STATUSES` — `pending`, `authorized`,
+`executing`, `timed_out`, `unknown` — derived rather than enumerated, so a
+future status is blocking by default.
+
+**`timed_out` and `unknown` are in that set deliberately.** They are not
+terminal (§ the execution state machine): reconciliation may still settle either
+as SUCCEEDED or FAILED. A Session that declared itself complete over one would
+be asserting an outcome nobody knows yet, and the reconciliation that follows
+could contradict closed history.
+
+The guard runs inside the same `BEGIN IMMEDIATE` as the Session transition, so
+nothing can open between the check and the write, and a refusal writes nothing
+at all — not the row, not an audit event.
+
+#### Three membership rules, and why they differ
+
+`executions.session_id` and `run_id` are nullable and carry no hierarchy trigger
+(§5.4), and `POST /executions` passes only `project_id` — so an ordinary
+Execution under a Session has NULL in both, and only its Action links it there.
+Three features therefore answer "the Session's Executions" differently, on
+purpose:
+
+| Rule | Reaches the Session by | Agent-filtered | Used by |
+|---|---|---|---|
+| **Safety membership** | own `session_id`, `run_id` ∈ Runs(S), **or** Action ∈ Actions(S) | no — fail closed | the completion guard |
+| **Visible membership** | own `session_id` or Action ancestry | yes | `execution_count` on `GET /sessions` |
+| **Display ancestry** | own `session_id` or Action ancestry | **no** — entity-scoped | `last_activity_at` |
+
+Run-only ancestry is excluded from the latter two because
+`executions.action_id` is NOT NULL: an Execution whose Run is in the Session but
+whose Action is not is a hierarchy anomaly. The guard must fail closed on it; a
+count and a timestamp must not present an anomaly as ordinary history.
+
+Display ancestry is not agent-filtered because activity is a fact about the
+entity, and the same derivation serves the operator detail routes, where
+filtering by an agent would be wrong. The count is filtered because it is a
+visibility number on an agent-scoped listing.
+
+#### Known limitation, deliberately not fixed here
+
+The guard is **point-in-time**. Executions are not hierarchy-linked, so nothing
+stops one being *created* against a Session that has already completed — the
+CHECK/trigger layer that closes this for Actions (§5.4) does not apply to
+`executions`, which legitimately carries project-only rows. Closing it means
+deciding what Execution linkage must mean, which is a schema change rather than
+a guard.
+
+**No cascade.** Cancelling, failing or expiring a Session leaves every child Run
+and Execution byte-identical and independently closable afterwards, exactly as
+archiving a Project does not cascade (§5.6).
+
+#### Announced changes
+
+- Completing a Session — through `PATCH /sessions/{id}` **or** the new
+  `POST /sessions/{id}/complete` — now returns `409
+  session_has_open_executions` where an unresolved Execution exists. Previously
+  it succeeded.
+- `GET /sessions?agent_id=<another agent>` now returns `400 invalid_request`.
+  The filter was previously accepted and silently ignored.
+- `last_activity_at` can report a **later** instant wherever Action-linked
+  Executions exist, on the agent and operator detail routes alike, because the
+  shared derivation now reaches Executions through their Action. It never moves
+  backwards.
 
 ### A closed Session or Run accepts no new Actions
 
@@ -977,6 +1057,28 @@ sync, and no cached copy that can disagree with the records it summarizes.
 A Session's activity includes all of its Runs'. Approvals are reached through
 their Decision, because `escalations` carries no `session_id` or `run_id` of its
 own.
+
+**Executions are reached through their Action as well as through their own
+linkage columns**, for the same reason and with more consequence.
+`executions.session_id` and `run_id` are nullable with no hierarchy trigger
+(§5.4), and `POST /executions` passes only `project_id` — so for ordinary
+traffic both are NULL and the Action is the only path. Without that branch, an
+Execution the completion guard treats as open would never advance the Session's
+activity: one record, two contradictory stories. An Execution reachable both
+ways contributes twice, which is free, because these candidates feed a `MAX`.
+
+> **Announced change.** `last_activity_at` can now report a later instant
+> wherever Action-linked Executions exist — on `GET /sessions`, the Session and
+> Run detail bodies, and the operator detail routes, which share the derivation.
+> It never moves backwards, and no stored value changed.
+
+**Entity-scoped, never agent-scoped.** A Session's activity is the latest
+trusted work *on that Session*, whoever performed it: the Action, Decision and
+Execution branches carry no agent predicate. That is what lets the operator
+routes share one derivation, where filtering by an agent would be actively
+wrong. The agent-scoped counts on `GET /sessions` answer a different question —
+what may this caller see — and are filtered separately (§7, "visible
+membership" vs "display ancestry").
 
 **What deliberately does not count.** Reconciliation attempts
 (`last_reconciliation_attempt_at`, moved by an UNKNOWN → UNKNOWN retry the

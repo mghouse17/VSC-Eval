@@ -152,6 +152,15 @@ routes:
   - {method: PATCH, rule: "/sessions/<session_id>",
      classification: agent_control_plane, roles: [workspace_executor],
      router_exposed: true, router_location: "^~ /sessions/"}
+  # The terminal transition with its intent in the path. Same credential, same
+  # scope and the same completion identity as PATCH /sessions/<id>, which they
+  # replay against; the router already covers them under /sessions/.
+  - {method: POST, rule: "/sessions/<session_id>/complete",
+     classification: agent_control_plane, roles: [workspace_executor],
+     router_exposed: true, router_location: "^~ /sessions/"}
+  - {method: POST, rule: "/sessions/<session_id>/cancel",
+     classification: agent_control_plane, roles: [workspace_executor],
+     router_exposed: true, router_location: "^~ /sessions/"}
   - {method: POST, rule: "/sessions/<session_id>/runs",
      classification: agent_control_plane, roles: [workspace_executor],
      router_exposed: true, router_location: "^~ /sessions/"}

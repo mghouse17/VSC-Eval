@@ -45,6 +45,8 @@ __all__ = [
     "TERMINAL_RUN_STATUSES",
     "TERMINAL_APPROVAL_STATUSES",
     "TERMINAL_EXECUTION_STATUSES",
+    "NON_TERMINAL_RUN_STATUSES",
+    "NON_TERMINAL_EXECUTION_STATUSES",
     "RECONCILABLE_EXECUTION_STATUSES",
     "RETRYABLE_EXECUTION_STATUSES",
 ]
@@ -160,6 +162,14 @@ TERMINAL_RUN_STATUSES: frozenset[RunStatus] = frozenset(
     {RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED, RunStatus.TIMED_OUT}
 )
 
+# The complement, DERIVED rather than typed out. A Run reserved as PENDING is as
+# unfinished as a RUNNING one, and deriving the set means a future RunStatus
+# member is open by default -- the fail-closed direction for the guards and
+# counts that consume it.
+NON_TERMINAL_RUN_STATUSES: frozenset[RunStatus] = (
+    frozenset(RunStatus) - TERMINAL_RUN_STATUSES
+)
+
 
 class ApprovalStatus(str, Enum):
     """Lifecycle status of an Approval.
@@ -211,6 +221,13 @@ TERMINAL_EXECUTION_STATUSES: frozenset[ExecutionStatus] = frozenset(
         ExecutionStatus.FAILED,
         ExecutionStatus.CANCELLED,
     }
+)
+
+# The complement, derived for the same reason as NON_TERMINAL_RUN_STATUSES.
+# TIMED_OUT and UNKNOWN are in here: they are unresolved, not finished, so a
+# consumer asking "is anything still open?" must treat them as open.
+NON_TERMINAL_EXECUTION_STATUSES: frozenset[ExecutionStatus] = (
+    frozenset(ExecutionStatus) - TERMINAL_EXECUTION_STATUSES
 )
 
 # Unresolved outcomes that reconciliation may later resolve (never treated as

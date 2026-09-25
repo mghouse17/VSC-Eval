@@ -182,6 +182,66 @@ Session under an archived Project), `session_has_running_runs` (409, completing 
 Session whose child Run is still open), `project_state_conflict` (409, a lost
 archive race).
 
+#### Completing and cancelling a Session
+
+Three ways in, one operation:
+
+| Request | Meaning |
+|---|---|
+| `POST /sessions/{id}/complete` | terminal `completed`; optional `summary` |
+| `POST /sessions/{id}/cancel` | terminal `cancelled`; `summary` **required** |
+| `PATCH /sessions/{id}` | any terminal status, named in the body |
+
+`PATCH` is unchanged and keeps working for every terminal status. It is
+**deprecated for `completed` and `cancelled` only**, where the explicit routes
+say the same thing without letting a caller type the wrong status into a body;
+`failed` and `expired` have no explicit route and stay on `PATCH`.
+
+**The three replay against each other.** The completion identity is
+(`session_id`, status, `summary`) and does not include the route, so the same
+`Idempotency-Key` retried through a different route returns the stored outcome
+rather than `409`. The same key with a different `summary` is still
+`409 idempotency_conflict`, whichever route sends it.
+
+Both explicit routes require `Idempotency-Key` and return `200` for a new
+transition and for a replay alike. Their bodies are read identically:
+
+| Body | Result |
+|---|---|
+| absent, or `{}` | accepted (`/complete` only — `/cancel` needs its reason) |
+| `{"summary": "..."}` (≤4096) or `{"summary": null}` | accepted |
+| a JSON object sent with no `Content-Type` | accepted |
+| malformed JSON | `400 invalid_json` |
+| JSON `null`, an array, or a scalar | `400 invalid_request` |
+| any key other than `summary`, including `status` | `400 invalid_request` |
+
+A `status` key is **refused, never ignored**: a caller sending
+`{"status": "failed"}` to `/complete` believes something untrue, and a `200`
+would confirm it. `/cancel` requires a `summary` that is non-empty after
+stripping; only the emptiness check strips, and the caller's exact bytes are
+what gets stored and fingerprinted.
+
+Validation order matches `PATCH`: credentials → project-key header →
+`Idempotency-Key` → body → Project resolution → ownership → replay → evidence →
+transition → guards. So a malformed body is reported before an ungranted
+Project, while a *valid* body under an ungranted Project is the usual
+non-disclosing `404`.
+
+**`409 session_has_open_executions`** — a Session cannot be declared
+`completed` while any Execution in it is unresolved: `pending`, `authorized`,
+`executing`, `timed_out` or `unknown`. The last two are *unresolved rather than
+finished* — reconciliation may still settle them — so treating them as done
+would let a Session claim an outcome the system does not know yet. An Execution
+counts as being in the Session when its own `session_id` names it, when its
+`run_id` names one of the Session's Runs, **or** when its Action belongs to the
+Session; the Action path is the one ordinary traffic uses, because
+`POST /executions` sets only `project_id`. The refusal names no execution id,
+since this check deliberately sees more than the caller can list.
+
+Cancelling, failing and expiring are **not** gated by either guard: they claim
+no success. None of them cascades — child Runs and Executions keep their own
+state and stay independently closable afterwards.
+
 `POST /sessions`, `PATCH /sessions/{id}`, `POST /sessions/{id}/runs`, and
 `PATCH /runs/{id}` require agent authentication and `Idempotency-Key`. An optional
 `X-Voscus-Project-Key` carries the project KEY (the legacy `X-Voscus-Project-ID`
@@ -795,6 +855,54 @@ Project key and one the agent holds no grant for both return the same `404`.
 
 Default page size 50, maximum 200. Session and Run bodies carry the trusted
 derived `last_activity_at`.
+
+`agent_id` is accepted on `GET /sessions` **only when it names the
+authenticated agent**, where it changes nothing — the ownership predicate has
+already pinned the answer. Naming any other agent is `400 invalid_request`
+rather than a silently dropped filter, which would return rows the caller did
+not ask for. (The parameter narrows an *operator* read; on this surface it can
+only agree or be wrong, so the SDK does not expose it.)
+
+#### The `GET /sessions` list entry
+
+Each entry carries the Session's own fields — `session_id`, `status`,
+`started_at`, `completed_at`, `last_activity_at`, `failure_code`,
+`failure_summary`, `summary` — plus a child summary:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `run_count` | int | Runs in this Session owned by the caller |
+| `active_run_count` | int | of those, the ones still open (`pending`, `running`) |
+| `action_count` | int | the caller's Actions linked to this Session |
+| `decision_count` | int | Decisions on those Actions |
+| `execution_count` | int | Executions reaching the Session by their own `session_id` or through their Action, counted once |
+| `final_outcome` | string \| null | the Session's own terminal status, `null` while it is open |
+| `active_run` | object \| null | the newest open Run owned by the caller |
+
+`active_run` always carries `run_id`, `status`, `objective`, `started_at` and
+`last_activity_at`; `objective` and `started_at` may be `null` (a reserved
+PENDING Run has no start). Concurrent Runs stay fully supported — this is the
+newest open Run by (`created_at`, `run_id`) DESC, never "the" Run, and
+`active_run_count` reports plurality.
+
+`final_outcome` is read from the Session row and is **never inferred from
+children**: a Session whose Runs all succeeded has still not been declared
+complete by anyone.
+
+**The counts are agent-filtered; `last_activity_at` is not.** The counts answer
+"what may this caller see", so another agent's Runs or Actions under a shared
+Session are excluded, as are ownerless legacy rows. `last_activity_at` answers
+"when was this Session last worked on", covering every trusted record whoever
+wrote it — which is what lets the operator detail routes report the same
+instant. The divergence is deliberate.
+
+The counts are derived on read from the authoritative records; there is no
+stored aggregate. They are computed in a fixed number of statements per page,
+and, like any listing, they are not a snapshot: the page and its counts are
+separate reads.
+
+These fields appear on `GET /sessions` entries only. `POST /sessions`,
+`GET /sessions/{id}` and the terminal-transition responses are unchanged.
 
 ### Operator endpoints
 

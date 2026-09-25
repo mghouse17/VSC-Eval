@@ -131,6 +131,17 @@ class VoscusClient:  # pylint: disable=too-many-instance-attributes
             project_key=project_key, project_id=project_id,
         )
 
+    def cancel_session(  # pylint: disable=too-many-arguments
+        self, session: Session, *, summary: str,
+        idempotency_key: str | None = None,
+        project_key: str | None = None, project_id: str | None = None,
+    ) -> Session:
+        """Delegate to :meth:`sessions.cancel` — requires a server serving it."""
+        return self.sessions.cancel(
+            session, summary=summary, idempotency_key=idempotency_key,
+            project_key=project_key, project_id=project_id,
+        )
+
     def start_run(  # pylint: disable=too-many-arguments
         self, *, session: Session, objective: str,
         metadata: Mapping[str, Any] | None = None,

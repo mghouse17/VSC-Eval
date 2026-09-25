@@ -393,6 +393,24 @@ of a sort step**, not merely that the index is named — an index can be chosen 
 an equality filter while SQLite still sorts separately, which is precisely the
 defect this ordering avoids.
 
+`GET /sessions` (migration **043**) is where the "filters first" instinct was
+measured and rejected. The newest-open-Run pick filters on a **set** of statuses
+and orders within each Session, and an equality column placed before the sort
+expression splits the index into one ordered run per matching value — the first
+draft of `idx_runs_session_active` reported
+`USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY` for exactly that reason. With
+`status` trailing the ordering columns the plan is a plain index search. The
+guard behind `409 session_has_open_executions` was measured too: all three of
+its branches already resolve through existing indexes
+(`idx_runs_session_id`, `idx_actions_session_id`,
+`idx_executions_session_id`/`_action_id`), so a candidate
+`executions (session_id, status)` index was **not** shipped — an index no plan
+chooses is dead weight every INSERT pays for. `idx_runs_session_id` is kept
+despite now being a prefix: the guard queries `runs` by `session_id` with no
+agent dimension. `tests/test_session_summary_query_plans.py` and
+`tests/test_migration_043_session_summary_indexes.py` trace the emitted
+statements and assert the absence of the sort step.
+
 `GET /projects` explicitly uses `idx_projects_created` so an optional `status`
 filter cannot tempt SQLite into choosing `idx_projects_status` and adding a
 temporary sort. Its three derived child counts are correlated index-only
@@ -418,6 +436,7 @@ particular covering child index.
 | `idx_executions_scoped_status` | executions | project_id, run_id, status | scoped Execution composition |
 | `idx_escalations_status_created` | escalations | status, `NORM(created_at)` DESC, escalation_id DESC | `GET /approvals`. **Status first, against the rule above, deliberately** — the route defaults to `status=pending`, so the filter is near-always present *and* highly selective. Ordering-first would walk every resolved approval to fill one page of pending ones. Documented cost: an explicit cross-status listing sorts, bounded by the page limit |
 | `idx_action_relationships_project_child` | action_relationships | project_id, relationship_type, to_action_id | Project-scoped parent lookup. Migration 035's indexes are single-column, so neither serves a scoped lookup without a second probe |
+| `idx_runs_session_active` (**043**) | runs | session_id, owner_agent_id, `NORM(created_at)` DESC, run_id DESC, status | the per-Session Run questions `GET /sessions` asks for every row of a page: the caller's Run counts and the newest open Run. `status` trails the ordering columns — see below |
 | `idx_action_relationships_project_parent` | action_relationships | project_id, relationship_type, from_action_id | Project-scoped children lookup |
 
 **Sort keys are ordered by a normalized expression, never by the raw column.**

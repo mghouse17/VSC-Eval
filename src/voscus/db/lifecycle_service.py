@@ -1,3 +1,5 @@
+# pylint: disable=too-many-lines  # one lifecycle writer; splitting it would put
+# the terminal transitions and the guards that gate them in different files.
 """Authenticated persistent Session/Run lifecycle with outer idempotency."""
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from voscus.db.last_activity import (
 )
 from voscus.db.listing import (
     ActionQuery,
+    QueryValidationError,
     RunQuery,
     SessionQuery,
 )
@@ -36,10 +39,11 @@ from voscus.domain_model.action import ActorRef
 from voscus.domain_model.common import LifecycleError
 from voscus.domain_model.enums import (
     ActorType,
+    NON_TERMINAL_EXECUTION_STATUSES,
+    NON_TERMINAL_RUN_STATUSES,
     ProjectStatus,
     RunStatus,
     SessionStatus,
-    TERMINAL_RUN_STATUSES,
     TERMINAL_SESSION_STATUSES,
 )
 from voscus.domain_model.lifecycle_transitions import (
@@ -63,6 +67,7 @@ __all__ = [
     "ProjectArchivedError",
     "RunServiceInterface",
     "SessionServiceInterface",
+    "SessionHasOpenExecutionsError",
     "SessionHasRunningRunsError",
     "SessionRunLifecycleService",
 ]
@@ -108,6 +113,27 @@ class SessionHasRunningRunsError(LifecycleTransitionError):
     code = "session_has_running_runs"
 
 
+class SessionHasOpenExecutionsError(LifecycleTransitionError):
+    """A Session was completed while a descendant Execution was unresolved.
+
+    The Run guard above cannot answer this: an Execution outlives no Run
+    necessarily, and TIMED_OUT/UNKNOWN Executions are *unresolved*, not
+    finished -- reconciliation may still settle them as SUCCEEDED or FAILED.
+    Declaring the Session successfully complete first would record an outcome
+    the system does not yet know.
+
+    Like the Run guard, COMPLETED only. Cancelling, failing or expiring claims
+    no success, and gating those would strand a Session whose Executions were
+    abandoned with it.
+
+    The message names **no execution id**: safety membership is deliberately
+    broader than what the caller can list (docs/phase2-scope.md §7), so the
+    refusal must not become a disclosure channel.
+    """
+
+    code = "session_has_open_executions"
+
+
 def _fingerprint(kind: str, payload: Mapping[str, Any]) -> str:
     canonical = dumps_json({"kind": kind, **dict(payload)})
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -121,7 +147,15 @@ def _now() -> datetime:
 # a Run reserved as PENDING is equally unfinished, and deriving the set here
 # means a future RunStatus member is covered without editing this guard.
 _OPEN_RUN_STATUSES: tuple[str, ...] = tuple(
-    sorted(status.value for status in RunStatus if status not in TERMINAL_RUN_STATUSES)
+    sorted(status.value for status in NON_TERMINAL_RUN_STATUSES)
+)
+
+# The Execution half of the same rule, derived for the same reason. TIMED_OUT
+# and UNKNOWN are in here deliberately: they are unresolved outcomes that
+# reconciliation may still settle, so treating them as finished would let a
+# Session claim success over work whose result nobody knows yet.
+_OPEN_EXECUTION_STATUSES: tuple[str, ...] = tuple(
+    sorted(status.value for status in NON_TERMINAL_EXECUTION_STATUSES)
 )
 
 # Terminal outcomes whose meaning is lost without a stated reason. COMPLETED
@@ -161,6 +195,17 @@ def _require_run_terminal_evidence(status: RunStatus, summary: str | None) -> No
             f"run status {status.value!r} requires a non-empty summary "
             "stating the reason"
         )
+
+
+def _refuse_foreign_agent_filter(query: SessionQuery, agent_id: str) -> None:
+    """Refuse an ``agent_id`` filter naming anyone but the authenticated agent.
+
+    Raises :class:`QueryValidationError` -- the same type every other malformed
+    filter raises, so the routes map it through one branch to a 400 rather than
+    growing a second vocabulary for the same class of mistake.
+    """
+    if query.agent_id is not None and query.agent_id != agent_id:
+        raise QueryValidationError("agent_id must match the authenticated agent")
 
 
 def _require_terminal_evidence(status: SessionStatus, summary: str | None) -> None:
@@ -341,6 +386,9 @@ class SessionRunLifecycleService:
                 raise LifecycleTransitionError(str(exc)) from exc
             if status is SessionStatus.COMPLETED:
                 self._refuse_open_child_runs(session_id)
+                # Both guards run inside this transaction, so a concurrent
+                # writer cannot open work between the check and the UPDATE.
+                self._refuse_open_executions(session_id)
             # The ownership predicate is repeated in the UPDATE itself, not
             # merely proven by _owned_session_row above. Relying on an earlier
             # statement in the transaction makes correctness POSITIONAL — a
@@ -372,6 +420,30 @@ class SessionRunLifecycleService:
             session = domain_store.load_session(self._conn, session_id)
             assert session is not None
             return session, summary
+
+    def cancel_session(  # pylint: disable=too-many-arguments
+        self, session_id: str, *, agent_id: str, project_scope: str | None,
+        summary: str, operation_key: str,
+    ) -> tuple[Session, str | None]:
+        """Cancel a Session, stating the reason. Returns (Session, summary).
+
+        A typed spelling of :meth:`complete_session` with ``status`` fixed, for
+        the route that carries the intent in its path rather than its body. It
+        **delegates** rather than reimplementing: the completion fingerprint is
+        ``(session_id, status, summary)`` and carries no notion of which route
+        asked, so a cancellation replays identically whether it arrived through
+        ``POST /sessions/{id}/cancel`` or ``PATCH /sessions/{id}``. A separate
+        write path here would give the two routes two fingerprints and turn a
+        cross-route retry into a 409.
+
+        ``summary`` is required by signature; its non-emptiness is enforced by
+        the shared terminal-evidence rule, so one rule covers both routes.
+        """
+        return self.complete_session(
+            session_id, agent_id=agent_id, project_scope=project_scope,
+            status=SessionStatus.CANCELLED, summary=summary,
+            operation_key=operation_key,
+        )
 
     def start_run(  # pylint: disable=too-many-arguments
         self, session_id: str, *, agent_id: str, project_scope: str | None,
@@ -470,7 +542,17 @@ class SessionRunLifecycleService:
 
         ``project_id`` is the resolved durable identity, never the caller's key:
         the key scopes idempotency, the id carries authority (§10.6).
+
+        ``query.agent_id`` may only name the authenticated agent. It narrows an
+        OPERATOR read to one agent; on this agent-scoped path the ownership
+        predicate already pins the answer, so a matching value is a no-op and a
+        differing one is refused rather than silently ignored -- a dropped filter
+        returns rows the caller did not ask for, and it must not read as though
+        the widening had been honoured. The check lives here, on the public
+        method, so a direct service caller cannot step around it by not going
+        through :meth:`sessions_page`.
         """
+        _refuse_foreign_agent_filter(query, agent_id)
         return self._reads.list_sessions(
             scope=AgentProjectScope(project_id=project_id, agent_id=agent_id),
             query=query,
@@ -534,11 +616,22 @@ class SessionRunLifecycleService:
     def sessions_page(
         self, *, agent_id: str, project_scope: str | None, query: SessionQuery, cursor=None,
     ):
-        """Resolve the caller's key, then read. Returns (rows, next, activity).
+        """Resolve the caller's key, then read.
+
+        Returns ``(rows, next, activity, summaries, run_activity)``, where
+        ``summaries`` maps each returned ``session_id`` to its
+        :class:`~voscus.db.lifecycle_repository.SessionSummary` and
+        ``run_activity`` maps the representative open Runs to their activity.
 
         Authorization happens HERE, in resolution: an agent without a grant for
         the key gets the same non-disclosing error as one asking for a Project
-        that does not exist.
+        that does not exist. Resolution runs BEFORE the ``agent_id`` filter check
+        inside :meth:`list_sessions_for_agent`, so a caller with no grant learns
+        nothing about its filter being wrong -- non-disclosure outranks a 400.
+
+        **Everything below the page is batched.** Each of these is a fixed
+        number of statements whatever the page size, which is the whole reason
+        they are not derived per row.
         """
         project_id = self._resolve_project_id(
             agent_id, normalize_project_scope(project_scope),
@@ -546,12 +639,27 @@ class SessionRunLifecycleService:
         rows, nxt = self.list_sessions_for_agent(
             project_id=project_id, agent_id=agent_id, query=query, cursor=cursor,
         )
+        session_ids = [row["session_id"] for row in rows]
         # Batched: deriving this per row would be ~6 queries each.
         activity = last_activity_for(
-            self._conn, scope="session_id",
-            scope_ids=[row["session_id"] for row in rows],
+            self._conn, scope="session_id", scope_ids=session_ids,
         )
-        return rows, nxt, activity
+        summaries = self._reads.session_summaries_for(
+            scope=AgentProjectScope(project_id=project_id, agent_id=agent_id),
+            session_ids=session_ids,
+        )
+        # The representative Runs' activity comes from the SAME derivation the
+        # Run detail route uses, so the two can never report different instants
+        # for one Run.
+        run_activity = last_activity_for(
+            self._conn, scope="run_id",
+            scope_ids=[
+                summary.active_run.run_id
+                for summary in summaries.values()
+                if summary.active_run is not None
+            ],
+        )
+        return rows, nxt, activity, summaries, run_activity
 
     def runs_page(
         self, *, agent_id: str, project_scope: str | None, query: RunQuery, cursor=None,
@@ -804,6 +912,48 @@ class SessionRunLifecycleService:
                 "or fail/cancel the session instead"
             )
 
+    def _refuse_open_executions(self, session_id: str) -> None:
+        """Refuse COMPLETED while any descendant Execution is unresolved.
+
+        **Safety membership** (docs/phase2-scope.md §7): an Execution belongs to
+        this Session by its own ``session_id``, by its ``run_id`` naming one of
+        the Session's Runs, or by its Action belonging to the Session. All three
+        are checked, and the guard is deliberately broader than the visible
+        membership the list counts use.
+
+        The Action path is not redundancy. ``executions.session_id`` is nullable
+        and carries no hierarchy trigger (§5.4), and the ordinary HTTP creation
+        path passes only ``project_id`` -- so a perfectly normal Execution under
+        a Session has a NULL ``session_id`` and would escape a guard that trusted
+        that column alone. Actions DO carry the trigger-enforced hierarchy, which
+        is what makes that branch the authoritative one.
+
+        ``EXISTS`` with ``LIMIT 1`` semantics: this asks whether anything is
+        open, never how many, and it must not pay for a count.
+        """
+        placeholders = ", ".join("?" * len(_OPEN_EXECUTION_STATUSES))
+        open_execution = self._conn.execute(
+            f"""SELECT 1 FROM executions AS e
+                 WHERE e.status IN ({placeholders})
+                   AND (
+                       e.session_id = ?
+                       OR e.run_id IN (SELECT run_id FROM runs WHERE session_id = ?)
+                       OR e.action_id IN (
+                           SELECT action_id FROM actions WHERE session_id = ?
+                       )
+                   )
+                 LIMIT 1""",  # nosec B608 - placeholders counted from a fixed enum
+            (*_OPEN_EXECUTION_STATUSES, session_id, session_id, session_id),
+        ).fetchone()
+        if open_execution is not None:
+            # No execution id in the message: this guard sees work the caller
+            # may not be able to list, so naming the row would disclose it.
+            raise SessionHasOpenExecutionsError(
+                f"session {session_id!r} cannot be completed while an execution "
+                "in it is still unresolved; resolve or reconcile it first, or "
+                "fail/cancel the session instead"
+            )
+
     def _resolve_project_id(self, agent_id: str, project_key: str) -> str:
         """Resolve a caller key to the durable project_id for authorization.
 
@@ -888,6 +1038,11 @@ class SessionServiceInterface(Protocol):
     def complete_session(  # pylint: disable=too-many-arguments
         self, session_id: str, *, agent_id: str, project_scope: str | None,
         status: SessionStatus, summary: str | None, operation_key: str,
+    ) -> tuple[Session, str | None]: ...
+
+    def cancel_session(  # pylint: disable=too-many-arguments
+        self, session_id: str, *, agent_id: str, project_scope: str | None,
+        summary: str, operation_key: str,
     ) -> tuple[Session, str | None]: ...
 
     def sessions_page(

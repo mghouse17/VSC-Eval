@@ -83,6 +83,10 @@ WORKSPACE_EXECUTOR_ROUTES: frozenset[tuple[str, str]] = HEALTH_ROUTES | frozense
     ("POST", "/sessions"),
     ("GET", "/sessions/<session_id>"),
     ("PATCH", "/sessions/<session_id>"),
+    # The explicit terminal transitions: same credential and scope as the PATCH
+    # above, which they replay against.
+    ("POST", "/sessions/<session_id>/complete"),
+    ("POST", "/sessions/<session_id>/cancel"),
     ("POST", "/sessions/<session_id>/runs"),
     ("GET", "/runs/<run_id>"),
     ("PATCH", "/runs/<run_id>"),

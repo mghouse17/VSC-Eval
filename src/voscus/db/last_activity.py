@@ -67,6 +67,14 @@ module would otherwise create at exactly the moment it became useful. The
 singular helpers are thin delegations to it, so there is one derivation rather
 than two implementations and a test asserting they agree.
 
+**Entity-scoped, never agent-scoped.** A Session's activity is the latest trusted
+work *on that Session*, whoever performed it: the ``actions``, ``decisions`` and
+``executions`` branches carry no agent predicate. That is deliberate and is what
+lets the operator detail routes share this derivation, where filtering by an
+agent would be actively wrong. The agent-scoped counts on ``GET /sessions`` ask a
+different question -- what may this caller see -- and answer it separately
+(docs/phase2-scope.md §7, "display ancestry" vs "visible membership").
+
 **Absent and unreadable are different, and are kept apart in SQL.** A nullable
 column that is simply NULL contributes no candidate. A non-null value SQLite
 cannot interpret raises :class:`MalformedActivityTimestampError`. Collapsing the
@@ -101,14 +109,16 @@ class MalformedActivityTimestampError(DomainModelError):
 # so adding a column to the table is a deliberate decision here rather than a
 # silent change of meaning -- which is how last_reconciliation_attempt_at stays
 # out (see the module docstring).
+_EXECUTION_TIMESTAMPS: tuple[str, ...] = (
+    "created_at", "authorized_at", "started_at", "completed_at",
+    "cancelled_at", "timed_out_at", "unknown_at",
+)
+
 _RUN_SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("runs", ("started_at", "completed_at", "updated_at")),
     ("actions", ("created_at",)),
     ("decisions", ("created_at",)),
-    ("executions", (
-        "created_at", "authorized_at", "started_at", "completed_at",
-        "cancelled_at", "timed_out_at", "unknown_at",
-    )),
+    ("executions", _EXECUTION_TIMESTAMPS),
 )
 
 _SESSION_SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -116,10 +126,7 @@ _SESSION_SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("runs", ("started_at", "completed_at", "updated_at")),
     ("actions", ("created_at",)),
     ("decisions", ("created_at",)),
-    ("executions", (
-        "created_at", "authorized_at", "started_at", "completed_at",
-        "cancelled_at", "timed_out_at", "unknown_at",
-    )),
+    ("executions", _EXECUTION_TIMESTAMPS),
 )
 
 _SCOPES: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
@@ -161,6 +168,27 @@ def _candidate_sql(scope: str, sources) -> str:
         f"JOIN ids ON d.{scope} = ids.scope_id "
         f"WHERE e.{column} IS NOT NULL"
         for column in ("created_at", "resolved_at")
+    )
+    # Executions reach their scope through their ACTION as well as through their
+    # own linkage columns, and for ordinary traffic that is the ONLY path that
+    # works: `executions.session_id`/`run_id` are nullable, carry no hierarchy
+    # trigger (docs/phase2-scope.md §5.4), and `POST /executions` passes only
+    # `project_id` -- so a perfectly normal Execution under a Session has NULLs
+    # in both, and the direct branches above see nothing. Without this, work the
+    # Session-completion guard treats as open would never advance that Session's
+    # activity: one Execution, two contradictory stories.
+    #
+    # An Execution reachable by BOTH paths contributes its instants twice. That
+    # is free here -- this relation feeds a MAX, so a duplicate candidate cannot
+    # change the answer. (`execution_count` is a different question, and
+    # deduplicates with a UNION for exactly that reason.)
+    branches.extend(
+        f"SELECT a.{scope} AS scope_id, e.{column} AS ts "  # nosec B608 - fixed names
+        "FROM executions AS e "
+        "JOIN actions AS a ON a.action_id = e.action_id "
+        f"JOIN ids ON a.{scope} = ids.scope_id "
+        f"WHERE e.{column} IS NOT NULL"
+        for column in _EXECUTION_TIMESTAMPS
     )
     return " UNION ALL ".join(branches)
 

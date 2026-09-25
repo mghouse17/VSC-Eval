@@ -7,12 +7,14 @@ from datetime import datetime
 from typing import Any
 
 from flask import Blueprint, current_app, jsonify, request
+from werkzeug.exceptions import BadRequest
 
 from voscus.db.lifecycle_service import (
     LifecycleConflictError,
     LifecycleNotFoundError,
     LifecycleTransitionError,
     ProjectArchivedError,
+    SessionHasOpenExecutionsError,
     SessionHasRunningRunsError,
     SessionRunLifecycleService,
 )
@@ -41,7 +43,11 @@ from voscus.domain_model.provenance import (
     ProvenanceValidationError,
     validate_provenance_metadata,
 )
-from voscus.domain_model.enums import RunStatus, SessionStatus
+from voscus.domain_model.enums import (
+    RunStatus,
+    SessionStatus,
+    TERMINAL_SESSION_STATUSES,
+)
 from voscus.payload_safety import assess_payload_safety
 from voscus.routes.support import (
     check_agent_api_key,
@@ -53,6 +59,13 @@ from voscus.routes.support import (
 )
 
 lifecycle_blueprint = Blueprint("lifecycle", __name__)
+
+# Stored values rather than enum members: `final_outcome` is decided against the
+# raw `status` column, which a legacy row may carry without it ever having been
+# through the domain enum on the way out.
+_TERMINAL_SESSION_STATUS_VALUES: frozenset[str] = frozenset(
+    status.value for status in TERMINAL_SESSION_STATUSES
+)
 
 
 class _BadRequest(ValueError):
@@ -114,6 +127,69 @@ def _load(request_id: str, *, required: tuple[str, ...], allowed: set[str]):
             verdict.message or "Request payload is unsafe", request_id,
         )
     return data, None
+
+
+def _optional_json_object(request_id: str, *, allowed: set[str]):
+    """Load a request body that may legitimately be absent. Returns (data, error).
+
+    ``_load`` cannot express this: it goes through ``load_json_object_request``,
+    which calls ``get_json(force=False, silent=False)`` and therefore raises on
+    an empty body and on a missing JSON content type. A bodyless POST is a
+    reasonable way to say "complete this, no summary", so it gets a loader that
+    says so rather than a 400 that blames the caller for sending nothing.
+
+    ``silent=True`` is deliberately NOT used: it returns ``None`` for malformed
+    JSON *and* for a valid ``null``, which collapses two different mistakes into
+    one code. So emptiness is decided on the raw bytes, and anything non-empty is
+    parsed loudly.
+
+    ============================================  ==========================
+    empty body, any or absent Content-Type        ``{}``
+    a JSON object                                 the object
+    malformed JSON                                400 ``invalid_json``
+    valid JSON ``null``, array or scalar          400 ``invalid_request``
+    a key outside ``allowed``                     400 ``invalid_request``
+    credential-like payload                       the payload verdict's code
+    ============================================  ==========================
+
+    ``force=True`` means a well-formed object with no ``Content-Type`` is
+    accepted rather than becoming Werkzeug's 415 HTML. Nothing is trusted on
+    that account: the allowlist and the payload-safety gate below still apply,
+    in the same order ``_load`` applies them.
+    """
+    if not request.get_data():
+        return {}, None
+    try:
+        data = request.get_json(force=True, silent=False)
+    except BadRequest:
+        return None, request_id_error(
+            400, "invalid_json", "Request body must be valid JSON", request_id,
+        )
+    if not isinstance(data, dict):
+        return None, request_id_error(
+            400, "invalid_request", "Request body must be a JSON object", request_id,
+        )
+    if set(data) - allowed:
+        return None, request_id_error(
+            400, "invalid_request", "Request contains unsupported fields", request_id,
+        )
+    verdict = assess_payload_safety(data)
+    if not verdict.safe:
+        return None, request_id_error(
+            400, verdict.code or "unsafe_payload",
+            verdict.message or "Request payload is unsafe", request_id,
+        )
+    return data, None
+
+
+def _summary_field(data: dict[str, Any]) -> str | None:
+    """The optional ``summary``, validated exactly as PATCH validates it."""
+    summary = data.get("summary")
+    if summary is not None and not isinstance(summary, str):
+        raise _BadRequest("summary must be a string or null")
+    if isinstance(summary, str) and len(summary) > 4096:
+        raise _BadRequest("summary must not exceed 4096 characters")
+    return summary
 
 
 def _required_string(data: dict[str, Any], field: str) -> str:
@@ -205,8 +281,14 @@ def _error(exc: Exception, request_id: str):  # pylint: disable=too-many-return-
     # the generic branch below would answer for them and erase the distinction
     # between "this Project is closed", "finish your runs" and "that transition
     # is illegal" -- three different fixes for the caller.
-    if isinstance(exc, (ProjectArchivedError, SessionHasRunningRunsError)):
+    if isinstance(exc, (ProjectArchivedError, SessionHasRunningRunsError,
+                        SessionHasOpenExecutionsError)):
         return request_id_error(409, exc.code, str(exc), request_id)
+    # A malformed filter, named. It reaches here from the service rather than
+    # from query parsing -- `agent_id` is well-formed but names someone else --
+    # so it needs the specific message, not the generic ValueError text below.
+    if isinstance(exc, QueryValidationError):
+        return request_id_error(400, "invalid_request", str(exc), request_id)
     if isinstance(exc, LifecycleTransitionError):
         return request_id_error(
             409, "invalid_lifecycle_transition", "Lifecycle transition is not allowed",
@@ -320,6 +402,101 @@ def complete_session(session_id: str):
         session, stored_summary, request_id,
         last_activity_at=service.last_activity_for_session(session.session_id),
     )), 200
+
+
+def _terminal_session_response(request_id: str, session, stored_summary):
+    """The shared 200 body for every terminal Session transition."""
+    service = current_app.config["VOSCUS_LIFECYCLE_SERVICE"]
+    return jsonify(_session_body(
+        session, stored_summary, request_id,
+        last_activity_at=service.last_activity_for_session(session.session_id),
+    )), 200
+
+
+@lifecycle_blueprint.post("/sessions/<session_id>/complete")
+def complete_session_explicitly(session_id: str):
+    """Complete a Session. The intent is in the path, not the body.
+
+    ``PATCH /sessions/{id}`` still does this and keeps working; what it cannot do
+    is stop a caller from typing the wrong terminal status into a body. Here the
+    status is structural.
+
+    **Replays across routes.** This delegates to the same service method PATCH
+    calls, and the completion fingerprint is ``(session_id, status, summary)``
+    with no notion of which route asked -- so the same ``Idempotency-Key`` with
+    the same effective intent replays, whichever route sent it first. That is
+    why this handler contains no write logic of its own.
+
+    The body is optional: bodyless, ``{}`` and ``{"summary": ...}`` all mean the
+    same thing. A ``status`` key is **refused** rather than ignored -- a caller
+    sending ``{"status": "failed"}`` here believes something that is not true,
+    and a 200 would confirm it.
+    """
+    request_id, agent_id, scope, context_error = _context()
+    if context_error is not None:
+        return context_error
+    assert request_id is not None and agent_id is not None
+    key, key_error = _operation_key(request_id)
+    if key_error is not None:
+        return key_error
+    data, data_error = _optional_json_object(request_id, allowed={"summary"})
+    if data_error is not None:
+        return data_error
+    assert data is not None and key is not None
+    service = current_app.config["VOSCUS_LIFECYCLE_SERVICE"]
+    try:
+        session, stored_summary = service.complete_session(
+            session_id, agent_id=agent_id, project_scope=scope,
+            status=SessionStatus.COMPLETED, summary=_summary_field(data),
+            operation_key=key,
+        )
+    except (LifecycleConflictError, LifecycleNotFoundError, LifecycleTransitionError,
+            DomainModelError, _BadRequest, ValueError, sqlite3.Error) as exc:
+        return _error(exc, request_id)
+    return _terminal_session_response(request_id, session, stored_summary)
+
+
+@lifecycle_blueprint.post("/sessions/<session_id>/cancel")
+def cancel_session_explicitly(session_id: str):
+    """Cancel a Session, stating why. See :func:`complete_session_explicitly`.
+
+    ``summary`` is required here and carries the reason, which is the existing
+    rule for a cancellation rather than a new one: the service's terminal
+    evidence check refuses an empty or whitespace-only reason whichever route
+    supplied it. An absent body is therefore a ``400`` too -- optional-body
+    parsing is about how the bytes are read, not about what the route requires.
+    Cancelling is permitted with open Runs and unresolved Executions -- it
+    claims no success, so it gates on neither.
+    """
+    request_id, agent_id, scope, context_error = _context()
+    if context_error is not None:
+        return context_error
+    assert request_id is not None and agent_id is not None
+    key, key_error = _operation_key(request_id)
+    if key_error is not None:
+        return key_error
+    # The SAME loader `/complete` uses, deliberately. The two new routes must
+    # answer one malformed body identically; going through `_load` here made a
+    # body with no Content-Type a 415 on this route and a 400 on its sibling,
+    # for a mistake that is the same mistake. `summary` is still required --
+    # `_required_string` below refuses an absent one -- so nothing is loosened
+    # except which code names the failure.
+    data, data_error = _optional_json_object(request_id, allowed={"summary"})
+    if data_error is not None:
+        return data_error
+    assert data is not None and key is not None
+    service = current_app.config["VOSCUS_LIFECYCLE_SERVICE"]
+    try:
+        session, stored_summary = service.cancel_session(
+            session_id, agent_id=agent_id, project_scope=scope,
+            # `_required_string` applies the same non-empty and 4096-character
+            # rules PATCH applies, before the request reaches the service.
+            summary=_required_string(data, "summary"), operation_key=key,
+        )
+    except (LifecycleConflictError, LifecycleNotFoundError, LifecycleTransitionError,
+            DomainModelError, _BadRequest, ValueError, sqlite3.Error) as exc:
+        return _error(exc, request_id)
+    return _terminal_session_response(request_id, session, stored_summary)
 
 
 @lifecycle_blueprint.post("/sessions/<session_id>/runs")
@@ -500,16 +677,43 @@ def _next_token(position, *, key, query, scope_fingerprint) -> str | None:
     )
 
 
-def _session_list_item(row, activity) -> dict[str, Any]:
-    """One Session in a list body.
+def _active_run_body(active_run, activity) -> dict[str, Any] | None:
+    """The representative open Run beside a Session, or null when there is none."""
+    if active_run is None:
+        return None
+    return {
+        "run_id": active_run.run_id,
+        "status": active_run.status,
+        "objective": active_run.objective,
+        # Null for a reserved PENDING Run, which has no start.
+        "started_at": format_utc(active_run.started_at, name="started_at"),
+        "last_activity_at": format_utc(activity),
+    }
+
+
+def _session_list_item(row, activity, summary, run_activity) -> dict[str, Any]:
+    """One Session in a list body, with its child summary.
 
     Deliberately narrower than ``_session_body``: no ``request_id`` (it belongs
     to the envelope, not to each row) and no ``metadata`` (a list of large blobs
     is a payload problem, and the detail endpoint already returns it).
+
+    The counts are **this caller's view**: every one carries the agent
+    predicate, so another agent's Runs or Actions under the same Session are not
+    counted here. ``last_activity_at`` is not filtered that way -- it is an
+    entity fact derived from every trusted record on the Session, which is what
+    lets the operator routes share one derivation. The divergence is intentional
+    (docs/phase2-scope.md §7).
+
+    ``final_outcome`` is read from this row's own ``status`` and is null while
+    the Session is open. It is never inferred from child records: a Session with
+    every Run succeeded has still not been declared complete by anyone, and
+    reporting an outcome nobody recorded would invent history.
     """
+    status = row["status"]
     return {
         "session_id": row["session_id"],
-        "status": row["status"],
+        "status": status,
         # Raw row strings through format_utc: a legacy Session may carry a
         # space-separated, offset-less value.
         "started_at": format_utc(row["started_at"], name="started_at"),
@@ -518,6 +722,19 @@ def _session_list_item(row, activity) -> dict[str, Any]:
         "failure_code": row["failure_code"],
         "failure_summary": row["failure_summary"],
         "summary": row["summary"],
+        "run_count": summary.run_count,
+        "active_run_count": summary.active_run_count,
+        "action_count": summary.action_count,
+        "decision_count": summary.decision_count,
+        "execution_count": summary.execution_count,
+        "final_outcome": (
+            status if status in _TERMINAL_SESSION_STATUS_VALUES else None
+        ),
+        "active_run": _active_run_body(
+            summary.active_run,
+            run_activity.get(summary.active_run.run_id)
+            if summary.active_run is not None else None,
+        ),
     }
 
 
@@ -547,7 +764,7 @@ def _run_list_item(row, activity) -> dict[str, Any]:
 
 
 @lifecycle_blueprint.get("/sessions")
-def list_sessions():
+def list_sessions():  # pylint: disable=too-many-locals
     """The caller's own Sessions in one Project, oldest first."""
     request_id, agent_id, scope, context_error = _context()
     if context_error is not None:
@@ -560,14 +777,22 @@ def list_sessions():
         return error
     service = current_app.config["VOSCUS_LIFECYCLE_SERVICE"]
     try:
-        rows, nxt, activity = service.sessions_page(
+        rows, nxt, activity, summaries, run_activity = service.sessions_page(
             agent_id=agent_id, project_scope=scope, query=query, cursor=position,
         )
-    except (LifecycleNotFoundError, DomainModelError, sqlite3.Error) as exc:
+    except (LifecycleNotFoundError, DomainModelError, QueryValidationError,
+            sqlite3.Error) as exc:
+        # QueryValidationError covers the `agent_id` filter naming another
+        # agent. It is raised by the service rather than by query parsing,
+        # because that is the boundary a direct caller cannot step around.
         return _error(exc, request_id)
     return jsonify({
         "sessions": [
-            _session_list_item(row, activity.get(row["session_id"])) for row in rows
+            _session_list_item(
+                row, activity.get(row["session_id"]),
+                summaries[row["session_id"]], run_activity,
+            )
+            for row in rows
         ],
         "next_cursor": _next_token(
             nxt, key=key, query=query, scope_fingerprint=scope_fp,

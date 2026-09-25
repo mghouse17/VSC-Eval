@@ -43,7 +43,9 @@ from voscus_sdk.models.projects import Project
 from voscus_sdk.models.recovery import RecoveryEvidenceObservation, RecoveryOperation
 from voscus_sdk.models.sessions import (
     TERMINAL_SESSION_STATUSES,
+    ActiveRun,
     Session,
+    SessionListItem,
     SessionStatus,
 )
 
@@ -81,6 +83,8 @@ __all__ = [
     "RecoveryEvidenceObservation",
     "SessionStatus",
     "Session",
+    "SessionListItem",
+    "ActiveRun",
     "TERMINAL_SESSION_STATUSES",
     "RunStatus",
     "Run",

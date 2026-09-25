@@ -53,6 +53,8 @@ delegates to the canonical resource method below.
 | Resource | Method | Intended endpoint | Status |
 |---|---|---|---|
 | `sessions` | `start / get / complete(…)` — also `client.start_session/complete_session` | `POST/GET/PATCH /sessions[...]` | **Live** — authenticated, project-scoped, persisted, idempotent mutations |
+| `sessions` | `cancel(session, *, summary)` — also `client.cancel_session` | `POST /sessions/{id}/cancel` | **Live** — `summary` required. Needs a server serving this route; `complete()` still uses `PATCH` for every status, including `cancelled`, and works against older servers |
+| `sessions` | `list(*, status, started_from/to, ended_from/to, limit, cursor)` | `GET /sessions` | **Live** — a `Page` of `SessionListItem`, each with the caller-scoped child counts and the newest open Run |
 | `runs` | `start / get / complete(…)` — also `client.start_run/complete_run` | `POST /sessions/{id}/runs`, `GET/PATCH /runs/{id}` | **Live** — authenticated child ownership and immutable terminal state |
 | `decisions` | `create(action, *, idempotency_key)` | `POST /decisions` | **Live** — evaluates + persists; caller-owned key required |
 | `decisions` | `evaluate(action)` | `POST /evaluate` | **Live** — preview, no persistence |
@@ -173,6 +175,29 @@ with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as 
     client.complete_run(run, status=RunStatus.SUCCEEDED, summary="done")
     client.complete_session(session, status=SessionStatus.COMPLETED)
 ```
+
+Listing Sessions, and abandoning one:
+
+```python
+page = client.sessions.list(status="active", limit=25)
+for item in page:                      # SessionListItem
+    print(item.session_id, item.run_count, item.active_run_count)
+    if item.active_run is not None:
+        print("  newest open run:", item.active_run.run_id)
+
+while page.has_more:                   # keep the filters identical across pages
+    page = client.sessions.list(status="active", limit=25, cursor=page.next_cursor)
+
+# A cancellation states its reason; the server requires one.
+client.cancel_session(session, summary="superseded by a newer plan")
+```
+
+The counts are **this caller's view** — another agent's Runs under a shared
+Session are not included — while `last_activity_at` covers all trusted work on
+the Session. Each count is `None` rather than `0` when the server does not
+report it, so an older deployment is distinguishable from an empty Session.
+Completing a Session fails with `409 session_has_open_executions` while any
+Execution in it is still unresolved; cancelling does not.
 
 `wait_for_approval` returns the `Approval` **only** when APPROVED; every other
 terminal state raises a typed exception (`…Rejected/…Expired/…Cancelled`), and the

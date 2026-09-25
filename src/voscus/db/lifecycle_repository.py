@@ -9,7 +9,8 @@ agent read into a Project-wide operator read.
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Protocol, runtime_checkable
+from dataclasses import dataclass, replace
+from typing import Any, Iterable, Protocol, runtime_checkable
 
 from voscus.db.listing import (
     NORMALIZED_INSTANT,
@@ -20,16 +21,59 @@ from voscus.db.listing import (
     assert_sortable,
 )
 from voscus.db.scopes import AgentProjectScope
+from voscus.domain_model.enums import NON_TERMINAL_RUN_STATUSES
 
 __all__ = [
+    "ActiveRunSummary",
     "AgentReadRepository",
     "ActionReadRepository",
     "RunReadRepository",
     "SessionReadRepository",
+    "SessionSummary",
     "SqliteAgentReadRepository",
 ]
 
 PagePosition = tuple[str, str] | None
+
+# Open Run statuses as stored values, derived from the enum complement so a new
+# RunStatus member counts as open without an edit here.
+_OPEN_RUN_STATUS_VALUES: tuple[str, ...] = tuple(
+    sorted(status.value for status in NON_TERMINAL_RUN_STATUSES)
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveRunSummary:
+    """The one open Run shown beside a Session in a list body.
+
+    ``last_activity_at`` is deliberately absent: it is derived by
+    :mod:`voscus.db.last_activity` from committed rows, and duplicating that
+    derivation here would create a second answer that can disagree with the one
+    the detail routes give.
+    """
+
+    run_id: str
+    status: str
+    objective: str | None
+    started_at: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class SessionSummary:
+    """Per-Session child counts, scoped to the agent that may see them.
+
+    Counts are **visibility** numbers on an agent-scoped list, so every one of
+    them carries the agent predicate (docs/phase2-scope.md §7, "visible
+    membership"). They are derived on read and never stored: §6 forbids an
+    authoritative aggregate, and a stored copy could disagree with its sources.
+    """
+
+    run_count: int = 0
+    active_run_count: int = 0
+    action_count: int = 0
+    decision_count: int = 0
+    execution_count: int = 0
+    active_run: ActiveRunSummary | None = None
 
 
 @runtime_checkable
@@ -43,6 +87,10 @@ class SessionReadRepository(Protocol):
     def list_sessions(
         self, *, scope: AgentProjectScope, query: SessionQuery, cursor: Any = None,
     ) -> tuple[list[sqlite3.Row], PagePosition]: ...
+
+    def session_summaries_for(
+        self, *, scope: AgentProjectScope, session_ids: Iterable[str],
+    ) -> dict[str, SessionSummary]: ...
 
 
 @runtime_checkable
@@ -142,6 +190,120 @@ class SqliteAgentReadRepository(
             (*params, query.limit + 1),
         ).fetchall()
         return _paginate(rows, query.limit, "session_id")
+
+    def session_summaries_for(
+        self, *, scope: AgentProjectScope, session_ids: Iterable[str],
+    ) -> dict[str, SessionSummary]:
+        """Child counts and the representative open Run for a page of Sessions.
+
+        **Two statements, whatever the page size.** Counting per Session would be
+        five queries a row; this is one counts statement and one windowed pick.
+
+        Every requested id appears in the result. A Session with no children maps
+        to an all-zero :class:`SessionSummary` with ``active_run=None``, so a
+        caller never has to tell "absent from the mapping" from "has nothing".
+        An id outside this scope also maps to the zero summary -- the counts
+        statement re-applies the ownership predicate rather than trusting the
+        caller to have filtered, so a summary can never describe a Session the
+        caller could not have listed.
+
+        ``execution_count`` is a ``UNION`` of two indexed branches, never a
+        cross-table ``OR``: an Execution reaches its Session either by its own
+        ``session_id`` or through its Action (docs/phase2-scope.md §7), an
+        ordinary HTTP-created Execution carries only the second, and one
+        reachable both ways must still count once.
+        """
+        ids = list(dict.fromkeys(session_ids))
+        if not ids:
+            return {}
+        summaries = {session_id: SessionSummary() for session_id in ids}
+        placeholders = ", ".join("?" * len(ids))
+        open_placeholders = ", ".join("?" * len(_OPEN_RUN_STATUS_VALUES))
+        agent, project = scope.agent_id, scope.project_id
+
+        counts_sql = f"""
+            SELECT s.session_id AS session_id,
+                   (SELECT COUNT(*) FROM runs r
+                     WHERE r.session_id = s.session_id
+                       AND r.owner_agent_id = ?) AS run_count,
+                   (SELECT COUNT(*) FROM runs r
+                     WHERE r.session_id = s.session_id
+                       AND r.owner_agent_id = ?
+                       AND r.status IN ({open_placeholders})) AS active_run_count,
+                   (SELECT COUNT(*) FROM actions a
+                     WHERE a.session_id = s.session_id
+                       AND a.agent_id = ?) AS action_count,
+                   (SELECT COUNT(*) FROM decisions d
+                      JOIN actions a ON a.action_id = d.action_id
+                     WHERE d.session_id = s.session_id
+                       AND a.agent_id = ?) AS decision_count,
+                   (SELECT COUNT(*) FROM (
+                        SELECT e.execution_id FROM executions e
+                          JOIN actions a ON a.action_id = e.action_id
+                         WHERE e.session_id = s.session_id AND a.agent_id = ?
+                        UNION
+                        SELECT e.execution_id FROM executions e
+                          JOIN actions a ON a.action_id = e.action_id
+                         WHERE a.session_id = s.session_id AND a.agent_id = ?
+                   )) AS execution_count
+              FROM sessions s
+             WHERE s.session_id IN ({placeholders})
+               AND s.project_id = ? AND s.owner_agent_id = ?
+        """  # nosec B608 - every interpolation is a counted placeholder list
+        counts_params = [
+            agent, agent, *_OPEN_RUN_STATUS_VALUES, agent, agent, agent, agent,
+            *ids, project, agent,
+        ]
+        for row in self._conn.execute(counts_sql, counts_params).fetchall():
+            summaries[row["session_id"]] = SessionSummary(
+                run_count=row["run_count"],
+                active_run_count=row["active_run_count"],
+                action_count=row["action_count"],
+                decision_count=row["decision_count"],
+                execution_count=row["execution_count"],
+            )
+
+        for row in self._active_run_rows(ids, agent=agent):
+            # `replace` rather than a field-by-field rebuild: a later field added
+            # to SessionSummary would be silently dropped by the latter.
+            summaries[row["session_id"]] = replace(
+                summaries[row["session_id"]],
+                active_run=ActiveRunSummary(
+                    run_id=row["run_id"], status=row["status"],
+                    objective=row["objective"], started_at=row["started_at"],
+                ),
+            )
+        return summaries
+
+    def _active_run_rows(self, ids: list[str], *, agent: str) -> list[sqlite3.Row]:
+        """The newest open Run per Session, in ONE windowed statement.
+
+        Ordered by the same (normalized ``created_at``, ``run_id``) DESC key as
+        :data:`RUN_ORDER`, so "newest" means the same thing here as in the Run
+        listing and equal timestamps still resolve deterministically.
+
+        ``runs`` is deliberately NOT aliased: migration 043's index is built on
+        ``strftime(..., created_at)`` and SQLite matches expression indexes
+        structurally, so the sort expression is spelled exactly as the index
+        spells it.
+        """
+        placeholders = ", ".join("?" * len(ids))
+        open_placeholders = ", ".join("?" * len(_OPEN_RUN_STATUS_VALUES))
+        normalized = NORMALIZED_INSTANT.format(column="created_at")
+        return self._conn.execute(
+            f"""SELECT session_id, run_id, status, objective, started_at FROM (
+                    SELECT session_id, run_id, status, objective, started_at,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY session_id
+                               ORDER BY {normalized} DESC, run_id DESC
+                           ) AS pick
+                      FROM runs
+                     WHERE session_id IN ({placeholders})
+                       AND owner_agent_id = ?
+                       AND status IN ({open_placeholders})
+                ) WHERE pick = 1""",  # nosec B608 - counted placeholders, fixed names
+            (*ids, agent, *_OPEN_RUN_STATUS_VALUES),
+        ).fetchall()
 
     def list_runs(
         self, *, scope: AgentProjectScope, query: RunQuery, cursor=None,
