@@ -23,6 +23,11 @@ _LIMITS = ObserverLimits()
         ("-----BEGIN RSA PRIVATE KEY-----\nMIIEabc", "private_key"),
         ("token = ghp_" + "a" * 36, "github_token"),
         ("Authorization: Bearer " + "x" * 40, "bearer_token"),
+        ("xoxb-" + "a1b2c3d4e5" * 3, "slack_token"),
+        ("key = 'AIza" + "b" * 35 + "'", "google_api_key"),
+        # Google keys can end in "-", which a trailing \b would not match.
+        ("key = 'AIza" + "b" * 34 + "-'", "google_api_key"),
+        ("key = 'AIza" + "b" * 33 + "_-'", "google_api_key"),
     ],
 )
 def test_scan_detects_high_confidence_patterns(text, expected_type):
@@ -246,3 +251,15 @@ def test_inspect_pull_request_content_enforces_aggregate_limits():
     assert findings.scan_truncated is True
     assert findings.scan_stop_reason == "max_files"
     assert findings.target_files == ("a.txt",)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "AIza" + "b" * 34,  # one character short
+        "AIza" + "b" * 36,  # longer token: not a Google key shape
+        "AIza" + "b" * 35 + "-x",  # continues past the key length
+    ],
+)
+def test_google_api_key_requires_exact_token_length(text):
+    assert "google_api_key" not in scan_text(text, _LIMITS).secret_types

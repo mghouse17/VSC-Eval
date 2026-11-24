@@ -27,7 +27,9 @@ CREDENTIAL_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
         r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
     ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,251}\b")),
     ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,120}\b")),
-    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
+    # Google keys may end in "-", which is not a word character, so a trailing
+    # ``\b`` would miss them; a negative lookahead bounds the token instead.
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])")),
     ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{20,200}")),
 )
 
