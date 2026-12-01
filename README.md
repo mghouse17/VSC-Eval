@@ -270,48 +270,76 @@ filters (logical AND), `--json`, and `--verify` for full audit-chain hash
 verification. See [docs/cli.md](docs/cli.md) for flags, exit codes,
 and examples.
 
-## Benchmarks
+## Results
 
-Local measurements on a 4-core Linux VM (Python 3.13, single gunicorn sync worker,
-file-backed SQLite with WAL). Each `/decisions` request persists the action, the
-decision, the audit events and the idempotency ledger in one transaction. The
-workload is a random mix of action types, scopes and reversibility, so all four
-outcomes occur (about 33% ALLOW, 24% WARN, 36% ESCALATE, 7% BLOCK).
+Each result below is reproducible from `benchmarks/` against the real Flask
+server, SQLite database and `voscus_sdk` client. Local measurements on a 4-core
+Linux VM (Python 3.13, single worker), not production numbers.
 
-| What | Result |
+### 1. No retry runs an action twice
+
+`python -m benchmarks.replay_harness --actions 1000`
+
+The REST API and SDK use idempotency keys, a durable operation ledger and
+fenced leases. The harness sends every request through a fault-injecting
+transport, so the SDK retries and the simulated agent re-submits; every action
+is then replayed sequentially and from several threads at once. A server-side
+counter records how many times the executor actually performed each action.
+
+| Measured | Result |
 |---|---|
-| Policy enforcement latency, 10,000 `/decisions` over HTTP | p50 3.4 ms · p95 7.1 ms · p99 9.0 ms (target: p95 < 150 ms) |
-| Concurrent duplicates: 100 keys × 50 simultaneous requests | 5,000 requests → exactly 100 decisions, 0 keys with two decision ids |
-| Audit tamper detection after a 23,610-event run | 100 / 100 single-row edits detected; direct `UPDATE`/`DELETE` refused |
-| Credential scanner: 3,000 planted secrets, 6 types | 3,000 / 3,000 detected; 0 false positives across 177 source files |
+| HTTP requests (replay, concurrency and retries) | **12,668** |
+| Injected failures | **5,668** (2,554 lost responses after the server finished, 1,219 connect timeouts, 1,895 × 503) |
+| Actions run more than once | **0 of 1,000** |
+| Replies naming a different operation for the same key | 0 |
+| Audit hash chain | valid (19,554 events) |
 
-These are local, single-machine numbers, not production measurements.
+Also verified separately: 5,000 simultaneous duplicate requests over HTTP to
+gunicorn (100 keys × 50) produced exactly 100 decisions.
+
+### 2. Every filesystem, shell and Git action is checked before it runs
+
+A deterministic policy, risk and blast-radius pipeline decides ALLOW, WARN,
+ESCALATE or BLOCK before any side effect. Each `/decisions` call also persists
+the action, decision, audit events and ledger row in one transaction.
+
+| Measured (10,000 mixed action evaluations) | Result |
+|---|---|
+| Latency over HTTP | p50 3.4 ms · **p95 7.1 ms** · p99 9.0 ms (budget: p95 < 150 ms) |
+| Outcome mix | 33% ALLOW · 24% WARN · 36% ESCALATE · 7% BLOCK |
+| Credential scanner, 3,000 planted secrets (6 types) | 3,000 detected; 0 false positives across 177 source files |
+| Audit tampering, 100 single-row edits | 100 detected; direct `UPDATE`/`DELETE` refused |
+
+### 3. Six-layer provenance: every action is traceable end to end
+
+`python -m benchmarks.provenance_reconstruction --workflows 5000`
+
+Every agent action sits in one chain, under a Project:
+
+**Session → Run → Action → Decision → Approval → Execution**
+
+The harness generates workflows that cover every outcome (WARN writes, ESCALATE
+approved by a named operator, ESCALATE rejected, BLOCKed credential writes), then
+ignores its own ground truth and rebuilds each workflow from the database alone:
+the hash-chained audit log supplies all six layers and the final outcome, and
+the `actions` table supplies the one link the audit snapshot does not carry
+(which Run an Action belongs to). A workflow counts only if every layer matches,
+including that approved work ran exactly once and rejected or blocked work never
+ran. Small-scale runs reconstruct 100% of workflows; the 5,000-workflow result
+is recorded here once that run is captured.
 
 ## Roadmap
 
-Next steps, in order. Each one ships with a reproducible benchmark or test that
-proves its claim; nothing here is described as done until that evidence exists.
-
-1. **Replay and concurrency harness at scale.** Grow today's evidence (the 45-cell
-   guarded-mutation matrix, the 28-cell GitHub crash-window matrix, and the
-   5,000-request duplicate storm above) into a checked-in harness that drives
-   **10,000+ simulated replay and concurrency requests with injected timeouts and
-   retry failures** through the REST API and SDK, and asserts that no retry ever
-   runs an action twice.
-2. **Checked-in latency benchmark.** Commit the benchmark behind the table above so
-   the **p95 < 150 ms across 10,000+ action evaluations** budget for filesystem,
-   shell and Git checks runs in CI on every release, not only as a local check.
-3. **Six-layer provenance reconstruction.** Treat Session → Run → Action → Decision
-   → Approval → Execution (under a Project) as one traceable chain, and add a
-   reconstruction check that rebuilds **5,000+ generated workflows** end to end,
-   from authorization to final execution outcome, from the audit trail alone.
-   Includes the Phase 2 work in `PHASE2_SPEC.md` (`parent_action_id`,
-   `action_relationships`, session timeline routes).
-4. **Claude Code integration.** A `voscus hook` PreToolUse adapter and `voscus init`
+1. **Claude Code integration.** A `voscus hook` PreToolUse adapter and `voscus init`
    so Claude Code's shell, edit and write actions go through the policy engine
    locally, with no server to run, plus a default policy pack.
-5. **Approval inbox.** Approve or reject escalations from Slack or a web page
+2. **Approval inbox.** Approve or reject escalations from Slack or a web page
    instead of the CLI/API.
+3. **Session/Run in the audit snapshot.** Record an action's Session and Run in
+   its hash-chained audit event, so provenance needs no relational lookup.
+4. **Phase 2 lineage** from `PHASE2_SPEC.md`: `parent_action_id`,
+   `action_relationships`, and session timeline routes.
+5. **Benchmarks in CI** so these results are re-measured on every release.
 
 ## Project Structure
 
