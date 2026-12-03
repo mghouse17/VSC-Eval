@@ -46,10 +46,14 @@ from voscus import cli  # noqa: E402
 from voscus.app import create_app  # noqa: E402
 from voscus.config import Config  # noqa: E402
 from voscus_sdk import VoscusClient  # noqa: E402
-from voscus_sdk.exceptions import VoscusExecutionTransitionError  # noqa: E402
+from voscus_sdk.exceptions import (  # noqa: E402
+    VoscusExecutionLeaseError,
+    VoscusExecutionTransitionError,
+)
 from voscus_sdk.identifiers import generate_idempotency_key  # noqa: E402
 from voscus_sdk.models.executions import (  # noqa: E402
     ExecutionCreateRequest,
+    ExecutionLease,
     ExecutionResultRequest,
 )
 # pylint: enable=wrong-import-position
@@ -138,8 +142,14 @@ def _submit_and_prepare(client: VoscusClient, target: str, goal: str) -> tuple[s
     return decision.action_id, decision.decision_id
 
 
-def _create_authorize_start(client: VoscusClient, action_id: str, decision_id: str) -> str:
-    """create -> authorize -> start; print each server-confirmed status. Returns execution_id."""
+def _create_authorize_start(
+    client: VoscusClient, action_id: str, decision_id: str
+) -> tuple[str, ExecutionLease]:
+    """create -> authorize -> claim a lease -> start; print each server-confirmed status.
+
+    Every live transition after authorize is fenced by the worker lease, so the
+    execution id and the lease travel together. Returns (execution_id, lease).
+    """
     execution = client.executions.create(
         action_id,
         ExecutionCreateRequest(
@@ -150,9 +160,11 @@ def _create_authorize_start(client: VoscusClient, action_id: str, decision_id: s
     _step("created", execution.status.value)
     execution = client.executions.authorize(execution.execution_id)
     _step("authorized", execution.status.value)
-    execution = client.executions.start(execution.execution_id)
+    lease = client.executions.claim(execution.execution_id, lease_owner="demo-tool")
+    _step("lease claimed", f"fencing_token={lease.fencing_token}")
+    execution = client.executions.start(execution.execution_id, lease=lease)
     _step("started", execution.status.value)
-    return execution.execution_id
+    return execution.execution_id, lease
 
 
 def run_success(client: VoscusClient) -> str:
@@ -160,12 +172,13 @@ def run_success(client: VoscusClient) -> str:
     action_id, decision_id = _submit_and_prepare(
         client, "repo:org/demo/pull/1", "Update the README"
     )
-    execution_id = _create_authorize_start(client, action_id, decision_id)
+    execution_id, lease = _create_authorize_start(client, action_id, decision_id)
     execution = client.executions.complete(
         execution_id,
         ExecutionResultRequest(
             succeeded=True, result_summary="README updated", result_reference="commit:abc123"
         ),
+        lease=lease,
     )
     _step("completed", execution.status.value)
     final = client.executions.get(execution_id)
@@ -178,9 +191,9 @@ def run_failure(client: VoscusClient) -> None:
     action_id, decision_id = _submit_and_prepare(
         client, "repo:org/demo/pull/2", "Bump a dependency"
     )
-    execution_id = _create_authorize_start(client, action_id, decision_id)
+    execution_id, lease = _create_authorize_start(client, action_id, decision_id)
     execution = client.executions.fail(
-        execution_id, failure_code="tool_error",
+        execution_id, lease=lease, failure_code="tool_error",
         failure_summary="dependency bump broke the build",
     )
     _step("failed", execution.status.value)
@@ -207,8 +220,8 @@ def run_idempotency(client: VoscusClient) -> None:
 
 
 def run_guardrail(client: VoscusClient) -> None:
-    """Show the state machine rejecting an illegal transition: completing a PENDING
-    execution skips authorize+start, so the server refuses it with a typed 409."""
+    """Show the state machine refusing to skip authorization: a worker cannot claim a
+    lease on a PENDING execution, so it can never start or complete unapproved work."""
     print("\n=== Run 4: state-machine guardrail (invalid transition rejected) ===")
     action_id, decision_id = _submit_and_prepare(
         client, "repo:org/demo/pull/4", "Delete a branch"
@@ -222,11 +235,11 @@ def run_guardrail(client: VoscusClient) -> None:
     )
     _step("created", execution.status.value)
     try:
-        client.executions.complete(
-            execution.execution_id, ExecutionResultRequest(succeeded=True)
-        )
+        # A worker can't take a lease on work nobody has authorized, so it can
+        # never reach start/complete for it.
+        client.executions.claim(execution.execution_id, lease_owner="demo-tool")
         _step("unexpected", "server allowed an invalid transition!")
-    except VoscusExecutionTransitionError as exc:
+    except (VoscusExecutionLeaseError, VoscusExecutionTransitionError) as exc:
         _step("rejected (expected)", f"{exc.code}  (HTTP {exc.status_code})")
     still = client.executions.get(execution.execution_id)
     _step("state after (GET)", still.status.value)

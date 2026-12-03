@@ -29,7 +29,6 @@ dist/
 # IDEs, assistants, and OS files
 .idea/
 .vscode/
-.claude/
 .DS_Store
 Thumbs.db
 
@@ -41,3 +40,6 @@ data/
 
 # Docker acceptance evidence (control-plane outage proof)
 /.docker-evidence/
+
+# Personal Claude Code settings (shared settings live in .claude/settings.json)
+.claude/settings.local.json
