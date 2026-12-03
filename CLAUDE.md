@@ -15,7 +15,8 @@ Python 3.12 (CI), Flask, SQLite (WAL), single gunicorn worker by design.
   `security-reviewer` for authority-boundary paths), passing them the changed file
   list. Use the `ship` skill to finish work.
 - Explore with `Grep` / `Glob` and read line ranges. Do not read whole large files:
-  `reports/*.md` (thousands of lines), `docs/domain-model.md`, `PHASE2_SPEC.md`.
+  `docs/audits/*.md` (thousands of lines), `docs/domain-model.md`,
+  `docs/archive/phase2-spec-snapshot.md`.
 - For a subsystem, read its doc in `docs/` before its code (table below).
 - Don't re-verify what is already established in the conversation. Don't narrate.
 
