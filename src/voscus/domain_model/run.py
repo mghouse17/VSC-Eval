@@ -13,6 +13,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from voscus.domain_model.common import (
+    format_utc,
     CURRENT_SCHEMA_VERSION,
     MAX_METADATA_BYTES,
     DomainModelError,
@@ -173,16 +174,16 @@ class Run(JsonSerializable):
             "run_type": self.run_type,
             "status": self.status.value,
             "initiated_by": self.initiated_by,
-            "started_at": self.started_at.isoformat() if self.started_at else None,
-            "completed_at": self.completed_at.isoformat() if self.completed_at else None,
+            "started_at": format_utc(self.started_at),
+            "completed_at": format_utc(self.completed_at),
             "failure_code": self.failure_code,
             "failure_summary": self.failure_summary,
             "parent_run_id": self.parent_run_id,
             "retry_of_run_id": self.retry_of_run_id,
             "sequence_number": self.sequence_number,
             "metadata": dict(self.metadata),
-            "created_at": self.created_at.isoformat(),
-            "updated_at": self.updated_at.isoformat(),
+            "created_at": format_utc(self.created_at),
+            "updated_at": format_utc(self.updated_at),
         }
 
     @classmethod

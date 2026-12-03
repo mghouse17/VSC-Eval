@@ -80,10 +80,6 @@ def make_risk_score(level: float = 0.1) -> RiskScore:
     )
 
 
-def make_risk_score_dict(level: float = 0.1) -> dict:
-    return make_risk_score(level).to_dict()
-
-
 def make_blast_radius(**overrides) -> SoftwareBlastRadius:
     defaults = {
         "affected_systems": ["github"],
@@ -96,7 +92,3 @@ def make_blast_radius(**overrides) -> SoftwareBlastRadius:
     }
     defaults.update(overrides)
     return SoftwareBlastRadius(**defaults)
-
-
-def make_blast_radius_dict(**overrides) -> dict:
-    return make_blast_radius(**overrides).to_dict()

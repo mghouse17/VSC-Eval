@@ -1,3 +1,5 @@
+# pylint: disable=too-many-lines  # one state machine; splitting it would
+# put transitions and their guards in different files.
 """ExecutionService — the single authoritative execution state machine.
 
 Every execution status change goes through this service. It is the ONLY writer
@@ -54,6 +56,7 @@ from voscus.domain_model.enums import (
     AuthorizationDisposition,
     ExecutionStatus,
 )
+from voscus.domain_model.action import Action
 from voscus.domain_model.execution import Execution, ExecutionValidationError
 from voscus.domain_model.execution_transitions import validate_transition
 from voscus.domain_model.relationships import authorization_disposition
@@ -98,6 +101,23 @@ class ExecutionLease:
 
 class _StaleCas(Exception):
     """Internal: a compare-and-swap matched zero rows inside a transaction."""
+
+
+@dataclass(frozen=True, slots=True)
+class OwnedActionResult:
+    """An Action lookup plus WHY it failed, when it did.
+
+    ``outcome`` is one of ``"owned"``, ``"not_found"`` or ``"not_owned"``. Three
+    states rather than an optional Action, because the executions surface renders
+    the last two differently (404 vs 403) and a bare ``None`` cannot say which.
+    """
+
+    action: Action | None
+    outcome: str
+
+    @property
+    def ok(self) -> bool:
+        return self.outcome == "owned"
 
 
 class ExecutionService:  # pylint: disable=too-many-public-methods
@@ -616,8 +636,35 @@ class ExecutionService:  # pylint: disable=too-many-public-methods
     # ------------------------------------------------------------------
 
     def get_execution(self, execution_id: str) -> Execution | None:
-        """Return the Execution, or None if it does not exist."""
+        """Return the Execution, or None if it does not exist.
+
+        **Unscoped by design.** Ownership on this surface derives from the
+        owning Action, not from the Execution row, so it is resolved by
+        :meth:`load_owned_action` and applied by the caller.
+        """
         return domain_store.load_execution(self._conn, execution_id)
+
+    def load_owned_action(self, action_id: str, *, agent_id: str) -> OwnedActionResult:
+        """Load an Action and check that ``agent_id`` owns it.
+
+        Ownership is ``actions.agent_id`` -- the same link ``/decisions``
+        enforces. The predicate lived inline in the executions routes and was
+        repeated at six call sites; it belongs here, where the Action is loaded.
+
+        **Returns a discriminated result rather than raising one error.** This
+        surface distinguishes an absent Action from one owned by someone else,
+        and that distinction is deliberate: unlike the Session/Run reads, which
+        are non-disclosing, an agent working against an Execution already knows
+        the Action id it supplied. Collapsing the two into a single 404 would be
+        a change to the disclosure contract, not a refactor -- so the outcomes
+        stay separable and the route decides how to render them.
+        """
+        action = domain_store.load_canonical_action(self._conn, action_id)
+        if action is None:
+            return OwnedActionResult(action=None, outcome="not_found")
+        if action.actor.actor_id != agent_id:
+            return OwnedActionResult(action=None, outcome="not_owned")
+        return OwnedActionResult(action=action, outcome="owned")
 
     # ------------------------------------------------------------------
     # Internal helpers

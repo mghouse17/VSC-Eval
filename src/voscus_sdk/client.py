@@ -56,6 +56,7 @@ class VoscusClient:  # pylint: disable=too-many-instance-attributes
         base_url: str,
         timeout: float = 30.0,
         max_retries: int = 2,
+        default_project_key: str | None = None,
         default_project_id: str | None = None,
         log_payloads: bool = False,
         base_delay: float = 0.25,
@@ -68,6 +69,7 @@ class VoscusClient:  # pylint: disable=too-many-instance-attributes
             base_url=base_url,
             timeout=timeout,
             max_retries=max_retries,
+            default_project_key=default_project_key,
             default_project_id=default_project_id,
             log_payloads=log_payloads,
             base_delay=base_delay,
@@ -105,46 +107,64 @@ class VoscusClient:  # pylint: disable=too-many-instance-attributes
     # no validation, dispatch, polling, or state logic lives here.
     # ------------------------------------------------------------------
 
-    def start_session(
+    def start_session(  # pylint: disable=too-many-arguments
         self, *, agent_name: str, metadata: Mapping[str, Any] | None = None,
-        idempotency_key: str | None = None, project_id: str | None = None,
+        idempotency_key: str | None = None,
+        project_key: str | None = None, project_id: str | None = None,
     ) -> Session:
         """Delegate to the live persisted :meth:`sessions.start` route."""
         return self.sessions.start(
             agent_name=agent_name, metadata=metadata,
-            idempotency_key=idempotency_key, project_id=project_id,
+            idempotency_key=idempotency_key,
+            project_key=project_key, project_id=project_id,
         )
 
     def complete_session(  # pylint: disable=too-many-arguments
         self, session: Session, *, status: SessionStatus = SessionStatus.COMPLETED,
         summary: str | None = None,
-        idempotency_key: str | None = None, project_id: str | None = None,
+        idempotency_key: str | None = None,
+        project_key: str | None = None, project_id: str | None = None,
     ) -> Session:
         """Delegate to :meth:`sessions.complete`."""
         return self.sessions.complete(
             session, status=status, summary=summary, idempotency_key=idempotency_key,
-            project_id=project_id,
+            project_key=project_key, project_id=project_id,
+        )
+
+    def cancel_session(  # pylint: disable=too-many-arguments
+        self, session: Session, *, summary: str,
+        idempotency_key: str | None = None,
+        project_key: str | None = None, project_id: str | None = None,
+    ) -> Session:
+        """Delegate to :meth:`sessions.cancel` — requires a server serving it."""
+        return self.sessions.cancel(
+            session, summary=summary, idempotency_key=idempotency_key,
+            project_key=project_key, project_id=project_id,
         )
 
     def start_run(  # pylint: disable=too-many-arguments
         self, *, session: Session, objective: str,
         metadata: Mapping[str, Any] | None = None,
-        idempotency_key: str | None = None, project_id: str | None = None,
+        idempotency_key: str | None = None,
+        project_key: str | None = None, project_id: str | None = None,
     ) -> Run:
         """Delegate to the live persisted :meth:`runs.start` route."""
         return self.runs.start(
             session=session, objective=objective, metadata=metadata,
-            idempotency_key=idempotency_key, project_id=project_id,
+            idempotency_key=idempotency_key,
+            project_key=project_key, project_id=project_id,
         )
 
     def complete_run(  # pylint: disable=too-many-arguments
         self, run: Run, *, status: RunStatus, summary: str | None = None,
-        idempotency_key: str | None = None, project_id: str | None = None,
+        idempotency_key: str | None = None,
+        project_key: str | None = None, project_id: str | None = None,
     ) -> Run:
         """Delegate to :meth:`runs.complete`."""
         return self.runs.complete(
             run, status=status, summary=summary,
-            idempotency_key=idempotency_key, project_id=project_id,
+            idempotency_key=idempotency_key,
+            project_key=project_key, project_id=project_id,
         )
 
     def request_decision(  # pylint: disable=too-many-arguments
@@ -154,12 +174,14 @@ class VoscusClient:  # pylint: disable=too-many-instance-attributes
         session_id: str | None = None,
         run_id: str | None = None,
         idempotency_key: str,
+        project_key: str | None = None,
         project_id: str | None = None,
     ) -> EvaluationResponse:
         """Delegate to :meth:`decisions.request` (live ``POST /decisions``)."""
         return self.decisions.request(
             action, session_id=session_id, run_id=run_id,
-            idempotency_key=idempotency_key, project_id=project_id,
+            idempotency_key=idempotency_key,
+            project_key=project_key, project_id=project_id,
         )
 
     def wait_for_approval(

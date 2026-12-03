@@ -4,10 +4,10 @@ This is the only SDK suite that opens a real socket: it starts the actual Flask
 app with ``werkzeug.serving.make_server`` on an ephemeral ``127.0.0.1`` port in a
 background thread, and drives it with a real :class:`VoscusClient` over HTTP.
 
-Scope is deliberately limited (per the locked plan) to the two live endpoints —
-``POST /decisions`` and ``POST /evaluate`` — plus an auth-failure path. The
-approvals/executions resources have no server route yet and are covered by the
-mock-based unit suite.
+Scope: ``POST /decisions`` and ``POST /evaluate``, the decision -> execution and
+session/run handoffs, the agent ask -> wait -> approve flow (agent reads its own
+approval; an operator client approves it), and auth-failure paths. Edge cases of
+each resource are covered by the mock-based unit suite.
 
 Thread affinity: ``create_app`` (which opens the single SQLite connection) is
 called **inside the server thread**, and the server runs single-threaded, so the
@@ -26,6 +26,7 @@ import pytest
 from werkzeug.serving import make_server
 
 from tests.factories import make_action_dict
+from tests.project_provisioning import provision_for_app
 from voscus.app import create_app
 from voscus.config import Config
 from voscus_sdk import RunStatus, SessionStatus, VoscusClient
@@ -62,6 +63,8 @@ def live_base_url(tmp_path):
         try:
             # create_app opens the SQLite connection HERE, in this thread.
             app = create_app(E2EConfig)
+            # Provision on the same connection, for the same reason.
+            provision_for_app(app, project_key="e2e-project", agent_ids=(AGENT_ID,))
             server = make_server("127.0.0.1", 0, app, threaded=False)
             holder["server"] = server
             holder["port"] = server.server_port
@@ -197,3 +200,41 @@ def test_agent_id_mismatch_raises_authentication_error(live_base_url):
             client.decisions.evaluate(action)
     assert excinfo.value.status_code == 403
     assert excinfo.value.code == "agent_id_mismatch"
+
+
+def test_agent_asks_waits_and_is_approved_over_http(live_base_url):
+    """The documented agent flow end to end with real HTTP and both real clients:
+    an ESCALATE returns its approval_id, the agent reads it with its OWN key,
+    an operator approves it, and the agent's wait returns the approval."""
+    from voscus_sdk import VoscusOperatorClient  # pylint: disable=import-outside-toplevel
+
+    action = make_action_dict(
+        agent_id=AGENT_ID, action_type="config_change", target_system="sandbox",
+    )
+    with _client(live_base_url) as agent:
+        decision = agent.decisions.create(action, idempotency_key="e2e-escalate")
+        assert decision.decision is DecisionOutcome.ESCALATE
+        assert decision.requires_approval
+        assert decision.approval_id
+
+        pending = agent.approvals.get(decision.approval_id)
+        assert pending.approval_id == decision.approval_id
+        assert pending.decision_id == decision.decision_id
+
+        with VoscusOperatorClient(
+            operator_key="admin-secret", base_url=live_base_url, max_retries=0,
+        ) as operator:
+            operator.approvals.approve(decision.approval_id, reason="e2e reviewed")
+
+        approved = agent.wait_for_approval(decision.approval_id, timeout=5.0)
+    assert approved.approval_id == decision.approval_id
+    assert approved.status.value == "approved"
+
+
+def test_non_escalating_create_has_no_approval_id_over_http(live_base_url):
+    with _client(live_base_url) as agent:
+        decision = agent.decisions.create(
+            make_action_dict(agent_id=AGENT_ID), idempotency_key="e2e-allow",
+        )
+    assert decision.decision is not DecisionOutcome.ESCALATE
+    assert decision.approval_id is None

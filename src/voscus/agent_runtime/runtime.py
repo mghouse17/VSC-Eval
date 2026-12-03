@@ -40,7 +40,7 @@ from voscus.db.operation_ledger import (
     safe_outcome_envelope,
     transition as ledger_transition,
 )
-from voscus.db.txn import owned_transaction
+from voscus.db.txn import immediate_transaction, owned_transaction
 from voscus.db.execution_service import ExecutionLease, ExecutionService
 from voscus.db.errors import ExecutionLeaseFencedError
 from voscus.db.lease_heartbeat import (
@@ -409,18 +409,27 @@ class AgentRuntime:  # pylint: disable=too-many-instance-attributes
     ) -> tuple[str, str, str | None]:
         """Reuse pre-dispatch linkage after a fenced takeover; never duplicate it."""
         if ledger is None or ledger.status == LedgerStatus.CLAIMED:
-            identified = self._identify(
-                action, evaluation, approval_id=approval_id, request_id=request_id
-            )
-            if approval_id is None and context.session_id is not None:
-                domain_store.link_action_hierarchy(
-                    self._conn, identified[0], project_id=context.project_id,
-                    session_id=context.session_id, run_id=context.run_id,
+            # ONE durability boundary for persist + audit + link. _identify
+            # reaches persist_evaluation, whose inner unit_of_work defers to
+            # this owner instead of committing (txn.py nesting composition), so
+            # there is no committed state in which an Action carries
+            # action_recorded evidence but no hierarchy. That guarantee is what
+            # licenses having no success-side linkage audit event
+            # (docs/phase2-scope.md 10.6 D9). Previously persist_evaluation
+            # committed first and the links rode a later, unrelated commit.
+            with immediate_transaction(self._conn):
+                identified = self._identify(
+                    action, evaluation, approval_id=approval_id, request_id=request_id
                 )
-                domain_store.link_decision_hierarchy(
-                    self._conn, identified[1], project_id=context.project_id,
-                    session_id=context.session_id, run_id=context.run_id,
-                )
+                if approval_id is None and context.run_id is not None:
+                    domain_store.link_action_hierarchy(
+                        self._conn, identified[0], project_id=context.project_id,
+                        session_id=context.session_id, run_id=context.run_id,
+                    )
+                    domain_store.link_decision_hierarchy(
+                        self._conn, identified[1], project_id=context.project_id,
+                        session_id=context.session_id, run_id=context.run_id,
+                    )
             return identified
         if approval_id is not None:
             identified = self._identify(
@@ -859,17 +868,6 @@ class AgentRuntime:  # pylint: disable=too-many-instance-attributes
                 execution_id, failure_code="connector_reported_failure",
                 failure_summary=summary, actor=actor.actor_id, request_id=request_id,
                 lease=execution_lease,
-            )
-
-    def _safe_report(  # pylint: disable=too-many-arguments
-        self, report: Callable[[], Any], execution_id: str, reason: str, *,
-        actor: ActorIdentity, request_id: str,
-    ) -> None:
-        try:
-            report()
-        except Exception:  # pylint: disable=broad-except
-            self._persist_unknown(
-                execution_id, reason, actor=actor, request_id=request_id,
             )
 
     def _persist_unknown(  # pylint: disable=too-many-arguments

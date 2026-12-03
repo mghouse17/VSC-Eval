@@ -22,6 +22,12 @@ conventions shared across them.
 | `/executions/{execution_id}/lease/heartbeat` | POST | owning agent API key | **yes** | Renew the current fenced worker lease |
 | `/executions/{execution_id}` | PATCH | agent API key | **yes** | Apply one execution lifecycle transition |
 | `/executions/{execution_id}` | GET | agent API key | no (read) | Fetch one execution record |
+| `/projects` | POST | named operator | **yes** | Provision a Project and bind its caller-facing key |
+| `/projects` | GET | named operator | no (read) | List every Project in the deployment |
+| `/projects/{project_id}` | GET | named operator | no (read) | Fetch one Project and its keys |
+| `/projects/{project_id}/sessions` | GET | named operator | no (read) | Sessions in the Project **across all agents** |
+| `/projects/{project_id}` | PATCH | named operator | no (convergent) | Update `name`/`description`/`metadata`; `status` is refused |
+| `/projects/{project_id}/archive` | POST | named operator | no (convergent) | Archive: retention, never deletion. No request body |
 | `/recovery/operations` | GET | named operator + owning agent keys | no (read) | List UNKNOWN/stuck operations in one project scope |
 | `/recovery/operations/{operation_ref}` | GET | named operator + owning agent keys | no (read) | Inspect safe recovery evidence |
 | `/recovery/operations/{operation_ref}/evidence` | GET | named operator + owning agent keys | no (read) | Obtain a fresh server-owned provider evidence descriptor |
@@ -40,7 +46,7 @@ conventions shared across them.
 
 `POST /filesystem/operations`, `/shell/operations`, and `/git/operations` expose
 the existing guarded facades as authenticated remote executors. All require a
-printable `Idempotency-Key`; `X-Voscus-Project-ID` is bound into the opaque outer
+printable `Idempotency-Key`; the project key is bound into the opaque outer
 operation key. The server owns the workspace root, policies, executable and remote
 allowlists, Git binary, audit store, and approval records. Those configuration
 fields are not accepted or disclosed by the routes.
@@ -62,9 +68,187 @@ unguarded HTTP fallback.
 
 ## Session and run lifecycle
 
+**Project update and archive carry no `Idempotency-Key`.** Both are
+state-convergent — a repeated `PATCH` with the same body converges on the same
+row, and archive is guarded by `WHERE status = 'active'` — so there is no
+duplicate-creation risk to protect against, and requiring the header without a
+durable ledger behind it would be theater. A request that changes nothing returns
+200 and emits no audit event. `POST /projects` keeps its required key.
+
+**Session and Run completion replay is identified by the idempotency key, not by
+the resulting status.** Re-asserting a terminal status under a *new* key is a new
+request and returns `409 invalid_lifecycle_transition`; an exact replay on the
+original key returns the stored record and emits no second event. A replay is
+answered before evidence and transition validation, so a record written before a
+later rule still replays.
+
+**`POST /sessions` resolves authorization before its replay lookup**, so an exact
+replay after the agent's grant is revoked returns `404`, matching the other three
+lifecycle methods.
+
+**Timestamps are UTC instants in one wire form.** Every timestamp on every
+response is ISO 8601 with an explicit `+00:00` offset — `2026-01-01T12:00:00+00:00`.
+`Z` is accepted on input and never emitted. A value with no offset is never
+returned, so a client never has to guess a timezone.
+
+Values are **converted** to UTC, not relabelled: send `2026-01-01T07:00:00-05:00`
+and reads come back as `2026-01-01T12:00:00+00:00`. The instant is unchanged, so
+two responses describing the same moment are always byte-identical and safe to
+compare or sort as strings.
+
+> **Announced change.** `GET /approvals` (`requested_at`, `responded_at`,
+> `expires_at`), `GET /approvals/{id}` (timeline `timestamp`) and
+> `GET /projects/{id}/sessions` (`started_at`, `ended_at`) previously returned
+> the stored value verbatim. Those particular columns are written by SQLite's
+> `DEFAULT CURRENT_TIMESTAMP` and are stored as `2026-01-01 12:00:00` — space
+> separated, with **no offset at all**. They now emit the canonical form. Stored
+> data is unchanged; only serialization moved.
+
+Timestamps are **server-generated**. A caller-supplied `started_at` on a
+lifecycle request is refused as an unknown field rather than recorded as truth.
+
+**Identifiers are server-generated and opaque.** `project_id`, `session_id`,
+`run_id`, `action_id`, `decision_id`, `approval_id` and `execution_id` are minted
+by Voscus and are stable for the life of the record — none can be rewritten.
+Treat them as strings: do not parse a UUID version out of them, and do not assume
+two entities use the same generator. `approval_id` is the API name for the
+persisted `escalation_id`. `project_id` is not `project_key`: the key is what an
+agent presents, the id is the durable subject, and several keys may resolve to
+one Project.
+
+**Session and Run responses carry `last_activity_at`.** It answers "when did
+governed work last happen here?" and is **derived from committed Voscus records**
+— Session and Run transitions, linked Actions and Decisions, approval requests
+and resolutions, and Execution transitions. It is not stored and cannot be set:
+nothing a caller sends contributes to it, including metadata, the reserved
+`voscus.*` provenance keys, and the `timestamp` field inside a submitted Action.
+
+Work that leaves no durable record does not move it — a refused request, a
+rolled-back write, or an exact idempotent replay all leave it exactly where it
+was. Neither do purely operational events: reconciliation retries against an
+`unknown` Execution and lease heartbeats are excluded on purpose, so a stalled
+operation cannot look perpetually active. Archiving a Project does not change it.
+
+`last_activity_at` is `null` only for a record with no activity at all, and its
+resolution is bounded by the coarsest contributing column (some are stored to
+whole seconds), so two events in the same second may report the same value.
+
+**Run responses carry a derived `duration_seconds`.** It is
+`(completed_at - started_at).total_seconds()`, or `null` when either endpoint is
+missing — a running Run has no end, a reserved PENDING Run has no start. Nothing
+is stored, so there is no second value that can drift from the timestamps.
+
+**Run responses carry explicit failure evidence.** Every Run body — from
+`POST /sessions/{id}/runs`, `GET /runs/{id}` and `PATCH /runs/{id}` alike —
+includes `failure_code` and `failure_summary`.
+
+`failure_code` is server-set and, when present, is always the constant
+`"reported_failed"`. It identifies the **source** of the failure report — an
+agent reported this Run as failed — and is **not a causal category**. It is not
+an error taxonomy and must not be branched on as one; a future taxonomy would
+arrive as a separate field rather than by widening this one.
+
+`failure_summary` is populated **only** for `failed`, where it repeats the
+required `summary`. Every other status leaves both fields `null`, including
+`cancelled` — a cancelled Run states its reason in `summary`, which is required
+for it. So the two fields are not interchangeable: `summary` is "the reason this
+Run ended" for both required-reason statuses, while `failure_summary` marks the
+narrower fact that the ending was a reported failure.
+
+**Run metadata reserves the `voscus.*` namespace** for three observational
+provenance keys: `voscus.sdk_version` (populated by the SDK), `voscus.framework`
+and `voscus.environment` (caller-supplied). Any other `voscus.*` key is refused
+with `400 invalid_request`. The values are self-reported and never used for
+authorization, policy, lifecycle state, idempotency identity, or hierarchy
+validation — and they are excluded from the Run creation fingerprint, so a retry
+issued after an SDK upgrade still replays rather than conflicting.
+
+Two distinct rules apply, and only the first is a vocabulary. The **set of keys**
+is closed: those three and nothing else. The **values** of `voscus.framework` and
+`voscus.environment` are open bounded *labels*, validated for shape only —
+`[a-z0-9._-]+` in full, plus a length cap. `production`, `staging` and `ci` are
+conventions, not an allowlist, so `qa`, `preprod` or a per-tenant name are all
+accepted. Matching is whole-string with no newline exemption, so a value carrying
+a line break — including a single trailing one — is refused with `400
+invalid_request` rather than stored.
+
+**Completing a Run** requires a non-empty `summary` for `failed` and `cancelled`
+(`400 invalid_request` otherwise); `succeeded` and `timed_out` do not.
+`failure_code` is server-set and appears only on `failed`. A **PENDING** Run
+cannot be completed (`409 invalid_lifecycle_transition`); it remains readable.
+
+Error codes added with the Project lifecycle: `project_archived` (409, a new
+Session under an archived Project), `session_has_running_runs` (409, completing a
+Session whose child Run is still open), `project_state_conflict` (409, a lost
+archive race).
+
+#### Completing and cancelling a Session
+
+Three ways in, one operation:
+
+| Request | Meaning |
+|---|---|
+| `POST /sessions/{id}/complete` | terminal `completed`; optional `summary` |
+| `POST /sessions/{id}/cancel` | terminal `cancelled`; `summary` **required** |
+| `PATCH /sessions/{id}` | any terminal status, named in the body |
+
+`PATCH` is unchanged and keeps working for every terminal status. It is
+**deprecated for `completed` and `cancelled` only**, where the explicit routes
+say the same thing without letting a caller type the wrong status into a body;
+`failed` and `expired` have no explicit route and stay on `PATCH`.
+
+**The three replay against each other.** The completion identity is
+(`session_id`, status, `summary`) and does not include the route, so the same
+`Idempotency-Key` retried through a different route returns the stored outcome
+rather than `409`. The same key with a different `summary` is still
+`409 idempotency_conflict`, whichever route sends it.
+
+Both explicit routes require `Idempotency-Key` and return `200` for a new
+transition and for a replay alike. Their bodies are read identically:
+
+| Body | Result |
+|---|---|
+| absent, or `{}` | accepted (`/complete` only — `/cancel` needs its reason) |
+| `{"summary": "..."}` (≤4096) or `{"summary": null}` | accepted |
+| a JSON object sent with no `Content-Type` | accepted |
+| malformed JSON | `400 invalid_json` |
+| JSON `null`, an array, or a scalar | `400 invalid_request` |
+| any key other than `summary`, including `status` | `400 invalid_request` |
+
+A `status` key is **refused, never ignored**: a caller sending
+`{"status": "failed"}` to `/complete` believes something untrue, and a `200`
+would confirm it. `/cancel` requires a `summary` that is non-empty after
+stripping; only the emptiness check strips, and the caller's exact bytes are
+what gets stored and fingerprinted.
+
+Validation order matches `PATCH`: credentials → project-key header →
+`Idempotency-Key` → body → Project resolution → ownership → replay → evidence →
+transition → guards. So a malformed body is reported before an ungranted
+Project, while a *valid* body under an ungranted Project is the usual
+non-disclosing `404`.
+
+**`409 session_has_open_executions`** — a Session cannot be declared
+`completed` while any Execution in it is unresolved: `pending`, `authorized`,
+`executing`, `timed_out` or `unknown`. The last two are *unresolved rather than
+finished* — reconciliation may still settle them — so treating them as done
+would let a Session claim an outcome the system does not know yet. An Execution
+counts as being in the Session when its own `session_id` names it, when its
+`run_id` names one of the Session's Runs, **or** when its Action belongs to the
+Session; the Action path is the one ordinary traffic uses, because
+`POST /executions` sets only `project_id`. The refusal names no execution id,
+since this check deliberately sees more than the caller can list.
+
+Cancelling, failing and expiring are **not** gated by either guard: they claim
+no success. None of them cascades — child Runs and Executions keep their own
+state and stay independently closable afterwards.
+
 `POST /sessions`, `PATCH /sessions/{id}`, `POST /sessions/{id}/runs`, and
 `PATCH /runs/{id}` require agent authentication and `Idempotency-Key`. An optional
-`X-Voscus-Project-ID` participates in ownership and idempotency scope. GET routes
+`X-Voscus-Project-Key` carries the project KEY (the legacy `X-Voscus-Project-ID`
+spelling is a deprecated alias; sending both with different values is a `400`
+`conflicting_project_headers`). The key is resolved to a durable `project_id`,
+which is what ownership is checked against; the key itself scopes only the
+idempotency namespace. GET routes
 require the same authenticated agent and project scope; a cross-agent or
 cross-project lookup returns the same non-disclosing 404 as a missing resource.
 
@@ -102,7 +286,7 @@ URL, HTTP method, headers, policy, approval state, execution lease, and mutation
 dispatch. A caller cannot supply any of those values.
 
 The route requires agent authentication and a printable ASCII `Idempotency-Key`
-(maximum 256 characters). An optional `X-Voscus-Project-ID` scopes the durable
+(maximum 256 characters). An optional `X-Voscus-Project-Key` scopes the durable
 operation ledger. Reuse the same key, actor, project, and request after a lost
 response or after resolving an approval; changing the request under the same key
 returns `409 idempotency_conflict`.
@@ -354,16 +538,20 @@ Because `/decisions` persists, its 200 response additionally carries the
 server-assigned identifiers of the stored records:
 
 ```json
-{ "decision": "ALLOW", "…": "…", "action_id": "<uuid>", "decision_id": "<uuid>",
-  "request_id": "req_…" }
+{ "decision": "ESCALATE", "…": "…", "action_id": "<uuid>", "decision_id": "<uuid>",
+  "approval_id": "<uuid>", "request_id": "req_…" }
 ```
 
-`action_id` and `decision_id` are taken directly from the persist result (never
-re-queried or fabricated) and are returned for **every** outcome
-(ALLOW/WARN/ESCALATE/BLOCK). Use them to create an execution
-(`POST /actions/{action_id}/executions`) without any out-of-band lookup.
+`action_id`, `decision_id` and `approval_id` are taken directly from the persist
+result (never re-queried or fabricated) and are returned for **every** outcome
+(ALLOW/WARN/ESCALATE/BLOCK). `approval_id` is the pending approval an
+`ESCALATE` decision created and is `null` for every other outcome — it is
+non-null **if and only if** `decision` is `ESCALATE`. Poll it with
+`GET /approvals/{approval_id}` (the SDK's `approvals.wait`) and use `action_id`
+to create an execution (`POST /actions/{action_id}/executions`) without any
+out-of-band lookup. An idempotent replay returns the same identifiers.
 `/evaluate` responses do **not** include these fields (nothing is persisted, so
-there is no `decision_id`).
+there is no `decision_id` or approval).
 
 ---
 
@@ -603,7 +791,7 @@ reauthorization_required` without creating an Execution row.
 Recovery calls require both `X-Voscus-Admin-Key` for a named entry in
 `VOSCUS_OPERATOR_KEYS` and the owning agent credential via `Authorization:
 Bearer` or `X-Voscus-API-Key`. The legacy shared admin credential is refused.
-An absent `X-Voscus-Project-ID` selects only the default project bucket; a
+An absent project key selects only the default project bucket; a
 present value selects exactly that project. Cross-principal and cross-project
 lookups return 404.
 
@@ -649,6 +837,138 @@ match; zero or multiple matches remain UNKNOWN without redispatch.
 
 ---
 
+## Query APIs (list and detail reads)
+
+Cursor-only unless stated. Every timestamp uses the canonical `+00:00` form; see
+`### Pagination` and `### Filters` below for the shared rules.
+
+### Agent endpoints
+
+Credential: agent API key (`Authorization: Bearer` or `X-Voscus-API-Key`).
+Scope: the authenticated `agent_id` **and** the `project_id` resolved from
+`X-Voscus-Project-Key`. Both predicates are always applied; there is no
+parameter that widens either. Failures are **non-disclosing**: an unknown
+Project key and one the agent holds no grant for both return the same `404`.
+
+| Endpoint | Order | Filters |
+|---|---|---|
+| `GET /sessions` | `started_at` ASC, `session_id` ASC | `status`, `started_from/to`, `ended_from/to` |
+| `GET /runs` | `created_at` DESC, `run_id` DESC | `session_id`, `status`, `created_from/to`, `started_from/to`, `completed_from/to` |
+| `GET /sessions/{id}/runs` | as `GET /runs` | as `GET /runs`; the path Session wins, and a conflicting `session_id` is `400` |
+| `GET /actions` | `created_at` DESC, `action_id` DESC | `session_id`, `run_id`, `action_type`, `decision`, `risk_level`, `created_from/to` |
+
+Default page size 50, maximum 200. Session and Run bodies carry the trusted
+derived `last_activity_at`.
+
+`agent_id` is accepted on `GET /sessions` **only when it names the
+authenticated agent**, where it changes nothing — the ownership predicate has
+already pinned the answer. Naming any other agent is `400 invalid_request`
+rather than a silently dropped filter, which would return rows the caller did
+not ask for. (The parameter narrows an *operator* read; on this surface it can
+only agree or be wrong, so the SDK does not expose it.)
+
+#### The `GET /sessions` list entry
+
+Each entry carries the Session's own fields — `session_id`, `status`,
+`started_at`, `completed_at`, `last_activity_at`, `failure_code`,
+`failure_summary`, `summary` — plus a child summary:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `run_count` | int | Runs in this Session owned by the caller |
+| `active_run_count` | int | of those, the ones still open (`pending`, `running`) |
+| `action_count` | int | the caller's Actions linked to this Session |
+| `decision_count` | int | Decisions on those Actions |
+| `execution_count` | int | Executions reaching the Session by their own `session_id` or through their Action, counted once |
+| `final_outcome` | string \| null | the Session's own terminal status, `null` while it is open |
+| `active_run` | object \| null | the newest open Run owned by the caller |
+
+`active_run` always carries `run_id`, `status`, `objective`, `started_at` and
+`last_activity_at`; `objective` and `started_at` may be `null` (a reserved
+PENDING Run has no start). Concurrent Runs stay fully supported — this is the
+newest open Run by (`created_at`, `run_id`) DESC, never "the" Run, and
+`active_run_count` reports plurality.
+
+`final_outcome` is read from the Session row and is **never inferred from
+children**: a Session whose Runs all succeeded has still not been declared
+complete by anyone.
+
+**The counts are agent-filtered; `last_activity_at` is not.** The counts answer
+"what may this caller see", so another agent's Runs or Actions under a shared
+Session are excluded, as are ownerless legacy rows. `last_activity_at` answers
+"when was this Session last worked on", covering every trusted record whoever
+wrote it — which is what lets the operator detail routes report the same
+instant. The divergence is deliberate.
+
+The counts are derived on read from the authoritative records; there is no
+stored aggregate. They are computed in a fixed number of statements per page,
+and, like any listing, they are not a snapshot: the page and its counts are
+separate reads.
+
+These fields appear on `GET /sessions` entries only. `POST /sessions`,
+`GET /sessions/{id}` and the terminal-transition responses are unchanged.
+
+### Operator endpoints
+
+Credential: operator key (`X-Voscus-Admin-Key`). Scope: `project_id` from the
+path, which selects the **resource**, never the caller's permission — operator
+authority is deployment-wide (§10.6 D8). Consequently an absent Project is a
+**named** `404 project_not_found`, unlike the agent surface.
+
+| Endpoint | Mode | Order | Filters |
+|---|---|---|---|
+| `GET /projects` | dual (deprecated offset + cursor) | `created_at` ASC, `project_id` ASC | `status`, `created_from/to` (cursor mode only) |
+| `GET /projects/{id}/sessions` | dual | `started_at` ASC, `session_id` ASC | `agent_id`, `status`, `started_from/to`, `ended_from/to` |
+| `GET /projects/{id}/runs` | cursor only | `created_at` DESC, `run_id` DESC | `session_id`, `agent_id`, `status`, date ranges |
+| `GET /projects/{id}/actions` | cursor only | `created_at` DESC, `action_id` DESC | `session_id`, `run_id`, `agent_id`, `action_type`, `decision`, `risk_level`, `created_from/to` |
+| `GET /projects/{id}/sessions/{session_id}` | detail | — | — |
+| `GET /projects/{id}/runs/{run_id}` | detail | — | — |
+
+`agent_id` **narrows** an operator read; it is not the authorization. The
+operator reads live on a class that accepts no agent identifier at all, so an
+agent-scoped query cannot be widened by passing one.
+
+Each entry in `GET /projects` additionally carries flat `session_count`,
+`run_count`, and `action_count` fields. Each is the number of rows with that
+`project_id` in the corresponding authoritative table, across all agents and
+including ownerless legacy rows. An unlinked Action (`project_id IS NULL`) is
+not part of any Project's count; an empty Project reports zero. These values
+appear only on collection entries, not on create, update, archive, or
+`GET /projects/{id}` responses. They are reconstructed on read and are not
+stored metrics.
+
+### The Action read model
+
+An Action carries **`decisions: [...]`**, not a single Decision: every
+re-evaluation appends one and there is no uniqueness constraint, so "the
+Decision" would mean an arbitrary choice. They are ordered by normalized
+`created_at` then `decision_id`.
+
+`decision` and `risk_level` filter with **EXISTS** semantics — the Action
+qualifies when at least one of its Decisions matches, and **all** of its
+Decisions are still returned, so a filtered and an unfiltered read of the same
+Action produce the same body. Both filters must be satisfied by the *same*
+Decision.
+
+`risk_level` is `low` / `medium` / `high`, derived from the engine's own
+thresholds. A Decision with no `overall_risk` reports `risk_level: null` and
+matches no band. A Decision whose stored risk is **malformed** is excluded from
+a filtered result and causes an unfiltered read to fail — an unreadable risk is
+not a low risk.
+
+`parent_action_id` comes from the `PARENT_OF` edge table, the sole authoritative
+representation. There is no `actions.parent_action_id` column.
+
+**Legacy-record visibility.** A Phase 1 standalone Action has no Project linkage,
+so the scope predicate excludes it from every listing by construction. It remains
+readable through its existing compatible path, unchanged.
+
+### Query cost
+
+Each listing costs a **fixed number of statements regardless of page size**:
+the keyset page query, plus batched enrichment (Decisions, `PARENT_OF` parents,
+and `last_activity_at`). No listing issues a query per returned row.
+
 ## Shared conventions (all authenticated routes)
 
 ### Authentication (agent API key)
@@ -686,6 +1006,112 @@ If neither credential is supplied at all, the request is rejected with
 The presented key is then compared against every configured agent key using a
 constant-time comparison; no match yields `403 invalid_api_key`. The key value
 is never logged, echoed in an error message, or otherwise disclosed.
+
+### Pagination
+
+Two modes. `limit`/`offset` is the original contract, **frozen and deprecated**;
+`pagination=cursor` selects keyset pagination. Both walk the **same order**, so
+switching modes never reorders results.
+
+Which mode a request selects is explicit, because neither obvious signal works:
+`offset` defaults to `0`, so its absence cannot mean "cursor", and the *first*
+cursor page carries no token either.
+
+| Request | Mode |
+|---|---|
+| `pagination=cursor` | cursor; without a `cursor` token this is the first page |
+| a `cursor` token | cursor, implicitly |
+| neither | legacy offset, unchanged |
+| `offset` alongside either of the above | `400 conflicting_pagination` |
+
+**Cursor tokens** are `v1.<payload>.<signature>`: opaque, versioned, size-capped
+(512 bytes) and HMAC-signed. A token is bound to the query kind, the scope it was
+issued for, and a fingerprint of the *normalized* filters — replaying one against
+a different query is `400 invalid_cursor`, not a page resumed at a meaningless
+position. `limit` is deliberately **not** bound, so page size may change
+mid-traversal.
+
+A cursor **carries no authorization**. Ownership predicates are re-applied from
+the authenticated principal on every page; the binding is about coherence, not
+access. It is signed because a cursor may carry a pinned evaluation instant that
+changes what a response reports (see `docs/approvals.md`).
+
+`VOSCUS_CURSOR_SIGNING_KEY` (≥32 bytes, stable across restarts and workers) is
+required **for cursor-mode requests only**; unset, they return
+`503 cursor_signing_unavailable` and legacy offset requests are unaffected.
+`GET /approvals` is the exception — it is cursor-only, so the key is required
+there outright.
+
+**Ordering** is `(normalized timestamp, canonical id)`, both in the same
+direction. Timestamps are normalized to a real UTC instant before comparison,
+because stored values come in two shapes and text order puts a space-separated
+14:00 *before* an ISO 13:00. Resolution is **milliseconds**: millisecond
+chronological ordering is preserved, sub-millisecond ordering is not promised,
+and the canonical id breaks ties.
+
+**A traversal is not a snapshot.** Ordering is stable across pages because sort
+keys are immutable, but filter membership is evaluated live per request — that
+includes lifecycle `state` and completion-range filters, since `completed_at` and
+`ended_at` move once from null to a terminal value. A row may therefore enter or
+leave a filtered set mid-traversal. `GET /approvals` is the one endpoint that
+pins an instant, and only for the pending/expired boundary.
+
+The Project child counts are also **not snapshot-consistent with the page**.
+The Project rows, keys, and counts are separate read-only statements, so a
+concurrent committed child write may be reflected in the count even when it
+occurred after the page statement. The counts remain reconstructible from the
+authoritative child tables.
+
+### Filters
+
+Filters combine with **AND**. Unknown filters are refused (`400`) rather than
+ignored — a silently dropped filter returns more rows than the caller asked for.
+Malformed enums, timestamps and ranges are refused, `from` must not be after
+`to`, and page size is capped.
+
+`last_activity_at` is **returned but never orderable or filterable**. It is
+derived from child rows, so it is mutable, and keyset pagination over a mutable
+sort key serves rows twice or skips them; it is also unstored, so there is no
+column to predicate on. `activity_from` / `activity_to` return
+`400 unsupported_filter` — named explicitly so it reads as a capability gap
+rather than a typo, and so it can never become an accepted-then-ignored
+parameter. Date ranges over `created` / `started` / `completed` are fully
+supported.
+
+For `GET /projects`, `status`, `created_from`, and `created_to` require cursor
+mode. Supplying any of them in deprecated offset mode returns
+`400 invalid_request` with
+`"status, created_from and created_to require pagination=cursor"`. Other
+unknown parameters retain the frozen legacy offset behavior; cursor mode
+refuses unknown parameters.
+
+### `GET /projects` error precedence
+
+Authentication happens before query or cursor parsing and before database
+access. A cursor is never authority; credentials are checked again on every
+page. When several failures are present, `GET /projects` resolves them in this
+order:
+
+| Precedence | Status and code |
+|---|---|
+| Invalid `X-Request-ID` | `400 invalid_request_id` with a fresh request id |
+| Operator-key configuration/authentication | `503 admin_key_not_configured`, then `401 missing_admin_key` or `403 invalid_admin_key` |
+| Database service absent | `503 db_not_configured` |
+| Offset mode | filter refusal (`400 invalid_request`), then `400 invalid_pagination` |
+| Cursor query parsing | `400 invalid_pagination`, `400 invalid_cursor` for an oversized token, `400 unsupported_filter`, or other `400 invalid_request` |
+| Conflicting controls | `400 conflicting_pagination` |
+| Signing configuration | `503 cursor_signing_unavailable` |
+| Cursor verification | `400 invalid_cursor` |
+| SQLite failure | `503 project_persistence_unavailable` |
+| Unexpected/stored-data fault | `500 internal_error` |
+
+The resolved request id is returned on success and every error, including the
+catch-all `500`. Read requests do not consume or alter write idempotency keys.
+The cursor-mode page-size code is `invalid_pagination`; oversized tokens are
+`invalid_cursor`; deliberately refused filters are `unsupported_filter`.
+These are announced corrections for the projects blueprint. Existing unrelated
+codes are not renamed. The equivalent `unsupported_filter`/stored-data mapping
+drift in lifecycle routes remains a follow-up and is intentionally unchanged.
 
 ### Error shape
 

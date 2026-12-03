@@ -40,6 +40,7 @@ from voscus.routes.guarded_operations import (
     guarded_shell_blueprint,
 )
 from voscus.routes.lifecycle import lifecycle_blueprint
+from voscus.routes.projects import projects_blueprint
 from voscus.routes.recovery import recovery_blueprint
 from voscus.routes.support import error_response, inject_request_id
 from voscus.routes.webhooks_github import webhooks_github_blueprint
@@ -319,6 +320,7 @@ def create_app(  # pylint: disable=too-many-statements,too-many-branches
         app.register_blueprint(recovery_blueprint)
         app.register_blueprint(webhooks_github_blueprint)
         app.register_blueprint(approvals_blueprint)
+        app.register_blueprint(projects_blueprint)
     if service_role in {"all", "workspace_executor"}:
         app.register_blueprint(guarded_filesystem_blueprint)
         app.register_blueprint(guarded_shell_blueprint)

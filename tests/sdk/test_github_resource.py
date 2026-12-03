@@ -59,12 +59,12 @@ def test_all_typed_operations_use_one_authenticated_bounded_endpoint(operation, 
     def handler(request: httpx.Request) -> httpx.Response:
         captured["path"] = request.url.path
         captured["body"] = json.loads(request.content)
-        captured["project"] = request.headers.get("X-Voscus-Project-ID")
+        captured["project"] = request.headers.get("X-Voscus-Project-Key")
         captured["key"] = request.headers.get("Idempotency-Key")
         captured["authorization"] = request.headers.get("Authorization")
         return httpx.Response(200, json=_result(expected))
 
-    with make_client(handler, default_project_id="project-1") as client:
+    with make_client(handler, default_project_key="project-1") as client:
         result = client.github.execute(
             operation, idempotency_key="op-key",
             session_id="session-1", run_id="run-1",

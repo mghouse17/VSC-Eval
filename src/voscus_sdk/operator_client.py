@@ -13,6 +13,7 @@ from voscus_sdk.interceptors.logging import StructuredLoggingInterceptor
 from voscus_sdk.interceptors.operator_authentication import OperatorAuthenticationInterceptor
 from voscus_sdk.interceptors.request_id import RequestIdInterceptor
 from voscus_sdk.resources.approvals import Approvals
+from voscus_sdk.resources.projects import ProjectsResource
 from voscus_sdk.resources.recovery import RecoveryOperations
 from voscus_sdk.transport.http import HttpTransport
 
@@ -25,6 +26,7 @@ class VoscusOperatorClient:
     def __init__(  # pylint: disable=too-many-arguments
         self, *, operator_key: str, base_url: str, agent_api_key: str | None = None,
         timeout: float = 30.0, max_retries: int = 2,
+        default_project_key: str | None = None,
         default_project_id: str | None = None, log_payloads: bool = False,
         base_delay: float = 0.25, max_delay: float = 4.0,
         transport: httpx.BaseTransport | None = None,
@@ -32,7 +34,9 @@ class VoscusOperatorClient:
     ) -> None:
         config = ClientConfig(
             api_key=operator_key, base_url=base_url, timeout=timeout,
-            max_retries=max_retries, default_project_id=default_project_id,
+            max_retries=max_retries,
+            default_project_key=default_project_key,
+            default_project_id=default_project_id,
             log_payloads=log_payloads, base_delay=base_delay, max_delay=max_delay,
         )
         pipeline = list(interceptors) if interceptors is not None else [
@@ -43,6 +47,8 @@ class VoscusOperatorClient:
         self._transport = HttpTransport(config, transport=transport, interceptors=pipeline)
         self.approvals = Approvals(self._transport, config)
         self.recovery = RecoveryOperations(self._transport, config)
+        # Project provisioning is operator-only; there is no agent-client twin.
+        self.projects = ProjectsResource(self._transport, config)
 
     def close(self) -> None:
         self._transport.close()

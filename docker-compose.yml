@@ -16,6 +16,9 @@ services:
       # operator-provided .env file or the shell environment. Empty means
       # the corresponding feature is unavailable.
       VOSCUS_ADMIN_KEY: ${VOSCUS_ADMIN_KEY:-}
+      # Signs list pagination cursors. Must be identical across every worker
+      # and stable across restarts, or in-flight cursors stop verifying.
+      VOSCUS_CURSOR_SIGNING_KEY: ${VOSCUS_CURSOR_SIGNING_KEY:-}
       # Named operators (``operator_id=credential,...``). Approval commands go
       # through the authenticated API rather than the database, so without this
       # the only way to administer approvals against this stack is the shared

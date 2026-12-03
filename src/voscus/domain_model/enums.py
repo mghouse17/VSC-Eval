@@ -34,6 +34,7 @@ __all__ = [
     "ReversibilityDifficulty",
     "DecisionOutcome",
     "AuthorizationDisposition",
+    "ActionOrigin",
     "ActorType",
     "ProjectStatus",
     "SessionStatus",
@@ -44,6 +45,8 @@ __all__ = [
     "TERMINAL_RUN_STATUSES",
     "TERMINAL_APPROVAL_STATUSES",
     "TERMINAL_EXECUTION_STATUSES",
+    "NON_TERMINAL_RUN_STATUSES",
+    "NON_TERMINAL_EXECUTION_STATUSES",
     "RECONCILABLE_EXECUTION_STATUSES",
     "RETRYABLE_EXECUTION_STATUSES",
 ]
@@ -83,6 +86,33 @@ class ActorType(str, Enum):
     HUMAN = "human"
     SYSTEM = "system"
     ADMIN = "admin"
+
+
+class ActionOrigin(str, Enum):
+    """WHICH KIND OF SYSTEM initiated an Action — origin, never identity.
+
+    Deliberately distinct from :class:`ActorType`, and both are stored.
+    ``ActorRef`` records *who*; this records *which origin path*. Neither is
+    derivable from the other: three separate origins here (``POLICY_SYSTEM``,
+    ``RECOVERY_SYSTEM``, ``CONNECTOR``) all present as ``actor_type="system"``,
+    which is exactly why the coarser field cannot answer provenance questions.
+
+    Never store an agent id, operator id, or principal here — that is
+    ``ActorRef.actor_id``. Correct::
+
+        initiated_by = ActionOrigin.AGENT
+        actor.actor_id = "agent-123"
+
+    Also distinct from ``Run.initiated_by``, which despite the shared name holds
+    an actor id rather than an origin class. See docs/phase2-scope.md 10.4.
+    """
+
+    AGENT = "agent"
+    OPERATOR = "operator"
+    POLICY_SYSTEM = "policy_system"
+    RECOVERY_SYSTEM = "recovery_system"
+    CONNECTOR = "connector"
+    EXTERNAL_API = "external_api"
 
 
 class ProjectStatus(str, Enum):
@@ -130,6 +160,14 @@ class RunStatus(str, Enum):
 
 TERMINAL_RUN_STATUSES: frozenset[RunStatus] = frozenset(
     {RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED, RunStatus.TIMED_OUT}
+)
+
+# The complement, DERIVED rather than typed out. A Run reserved as PENDING is as
+# unfinished as a RUNNING one, and deriving the set means a future RunStatus
+# member is open by default -- the fail-closed direction for the guards and
+# counts that consume it.
+NON_TERMINAL_RUN_STATUSES: frozenset[RunStatus] = (
+    frozenset(RunStatus) - TERMINAL_RUN_STATUSES
 )
 
 
@@ -183,6 +221,13 @@ TERMINAL_EXECUTION_STATUSES: frozenset[ExecutionStatus] = frozenset(
         ExecutionStatus.FAILED,
         ExecutionStatus.CANCELLED,
     }
+)
+
+# The complement, derived for the same reason as NON_TERMINAL_RUN_STATUSES.
+# TIMED_OUT and UNKNOWN are in here: they are unresolved, not finished, so a
+# consumer asking "is anything still open?" must treat them as open.
+NON_TERMINAL_EXECUTION_STATUSES: frozenset[ExecutionStatus] = (
+    frozenset(ExecutionStatus) - TERMINAL_EXECUTION_STATUSES
 )
 
 # Unresolved outcomes that reconciliation may later resolve (never treated as

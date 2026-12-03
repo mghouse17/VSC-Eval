@@ -9,6 +9,12 @@ Implementation lives in `src/voscus/domain_model/`. JSON Schemas live in
 `src/voscus/db/migrations/`, with insert/load primitives in
 `src/voscus/db/domain_store.py`.
 
+For **runtime behavior** — run concurrency, ownership across surfaces,
+sources of truth, and which status values Phase 2 actually produces — see
+`docs/phase2-scope.md`, which takes precedence over this document where the
+two disagree. This document remains authoritative for the frozen
+`schema_version 1.0` field definitions themselves.
+
 This package is strictly **additive** on top of the Phase 0 deterministic
 engine (`voscus.engine`) and its persistence layer (`voscus.db`). Phase 0's
 `Action`, decision/risk/blast-radius/policy engines, database schema, API
@@ -130,6 +136,7 @@ vocabulary; new enums are defined here.
 | `ReversibilityDifficulty` | `easy`, `medium`, `hard`, `irreversible` | re-exported from `voscus.engine.types` |
 | `DecisionOutcome` | `ALLOW`, `WARN`, `ESCALATE`, `BLOCK` | re-exported as `FinalDecision` from `voscus.engine.types` — see §10 |
 | `ActorType` | `agent`, `human`, `system`, `admin` | new; identical vocabulary to `audit_log.actor_type` |
+| `ActionOrigin` | `agent`, `operator`, `policy_system`, `recovery_system`, `connector`, `external_api` | new; **origin category** of an Action, orthogonal to `ActorType` — see §7 disambiguation |
 | `ProjectStatus` | `active`, `archived` | new |
 | `SessionStatus` | `pending`, `active`, `completed`, `failed`, `cancelled`, `expired` | new; widened from the original `active`/`ended`/`expired` by migration 027 |
 | `RunStatus` | `pending`, `running`, `succeeded`, `failed`, `cancelled`, `timed_out` | new |
@@ -221,6 +228,7 @@ erDiagram
 | Action → Execution | **zero or more** — an Action may never be executed (e.g. BLOCK), or may be attempted multiple times (retry) | `executions.action_id` FK |
 | Execution → Decision | **required** — every Execution references the Decision that authorized it | `executions.decision_id` NOT NULL FK |
 | Execution → Approval | **required when the Decision is ESCALATE** | `executions.approval_id` nullable FK; enforced at the application layer by `authorize_execution` (a DB CHECK cannot express this cross-table conditional in SQLite) |
+| Action → Action (`PARENT_OF`) | **zero or one parent, many children** — the sole authoritative representation of Action parentage; there is deliberately no `actions.parent_action_id` | `action_relationships` rows with `relationship_type = 'PARENT_OF'`; one-parent enforced by the `uq_action_relationship_parent` partial UNIQUE index, membership and acyclicity by migration 035's triggers |
 
 **Reevaluation rule**: an Action may be evaluated multiple times (e.g. a
 policy reload, a manual re-check). Every evaluation produces a **new**
@@ -282,6 +290,8 @@ adapter; no Phase 0 write path was changed.
 |---|---|---|
 | Blast-radius / policy input | `execution_scope` (enum: local/repository/tenant/production/organization/global) | The engine's own scope vocabulary — governs risk floors and policy matching. |
 | Fine-grained target context | `target.scope` (free string, optional) | A connector-supplied label (e.g. a branch name or account tier) — **not** used for risk scoring. Distinct from `execution_scope`. |
+| Origin vs. identity | `initiated_by` vs. `actor` | **Different questions, both stored.** `initiated_by` answers *what kind of system started this* (`agent`, `operator`, `policy_system`, `recovery_system`, `connector`, `external_api`); `actor.actor_id` answers *who*. Neither is derivable from the other — `policy_system`, `recovery_system` and `connector` all appear as `actor_type="system"`. Never store an id in `initiated_by`. |
+| `Action.initiated_by` vs. `Run.initiated_by` | same name, different meaning | `Action.initiated_by` is an **origin category** from the closed vocabulary above. `Run.initiated_by` is an **actor id** (`start_run` passes the authenticated `agent_id`). `Run.initiated_by="agent-1"` and `Action.initiated_by="agent"` are both correct simultaneously. Neither is ever copied into the other. |
 | Deployment environment | `context.environment` (free non-empty string) | Kept **open vocabulary**, not a closed enum — Phase 0 already validates this as "any non-empty string" and connectors report arbitrary environment names (`"prod-us-east"`, `"qa2"`, …). Locking it to an enum would be a Phase 0 behavior change, which is out of scope. Recommended convention: `local`/`dev`/`staging`/`production`. |
 | Blast radius (computed) | *not stored on Action* | Blast radius is a per-evaluation output, stored on `Decision.evidence.blast_radius` — it is derived, not an Action property. |
 
@@ -307,6 +317,7 @@ adapter; no Phase 0 write path was changed.
 | `project_id` | string\|null | no | `null` | Owning Project. | no | low |
 | `session_id` | string\|null | no | `null` | Owning Session. | no | low |
 | `run_id` | string\|null | no | `null` | Owning Run. | no | low |
+| `initiated_by` | ActionOrigin\|null | no | `null` | **Origin category** that started this Action — not actor identity (see §7 disambiguation). `null` = not recorded. | no | low |
 | `actor` | ActorRef | yes | — | Who proposed/executed this. | no | medium (may include principal) |
 | `action_type` | ActionType | yes | — | Universal action category. | no | low |
 | `target` | TargetRef | yes | — | What is being acted on. | no | medium |
@@ -509,7 +520,7 @@ within a Session. A Run contains **one or more** Actions.
 | `external_run_id` | string\|null | no | `null` | Provider-native run/job id. | no | low |
 | `run_type` | string | yes | — | e.g. `"agent_task"`, `"ci_job"`. | no | low |
 | `status` | RunStatus | yes | `pending` | §11.4. | yes (status transition) | low |
-| `initiated_by` | string | yes | — | Actor id that started the run. | no | low |
+| `initiated_by` | string | yes | — | **Actor id** that started the run — NOT an origin category. Distinct from `Action.initiated_by`; see §7 disambiguation. | no | low |
 | `started_at` | datetime\|null | no | `null` | | yes (set once) | low |
 | `completed_at` | datetime\|null | no | `null` | Required iff status is terminal. | yes (set once) | low |
 | `failure_code` | string\|null | no | `null` | Required iff status is `failed`. | yes (set once) | low |
@@ -923,8 +934,21 @@ Authorization is re-checked at dispatch: an Approval that expires between
 active ──(archive)──▶ archived
 ```
 
-No transition out of `archived` is modeled in this schema (re-activation, if
-ever needed, is a Phase 1.x product decision, not a data-model one).
+No transition out of `archived`, and this is now enforced twice: the transition
+matrix (`voscus.domain_model.lifecycle_transitions.ALLOWED_PROJECT_TRANSITIONS`)
+refuses the operation, and migration 039's `projects_status_is_forward_only`
+trigger refuses the write. Re-activation would silently re-admit new Sessions to
+a Project whose history was closed.
+
+Archiving is **retention, not deletion**: no Session, Run, Action, Decision,
+approval, execution or audit row is touched, and every historical read keeps
+working. The single effect is that new Session creation under the Project is
+refused; Sessions already open keep their own lifecycle and are **not**
+cancelled. See `docs/phase2-scope.md` §5.6.
+
+`project_id`, `schema_version`, `created_at` and `created_by` are immutable, also
+structurally as of 039 (`projects_identity_is_immutable`). `name`, `description`
+and `metadata` are the mutable descriptive fields.
 
 ### 15.2 Session (no reopen)
 
@@ -939,19 +963,66 @@ active ──(timeout)────▶ expired
 `cancelled`/`expired`); `status` must stay `pending`/`active` while `ended_at`
 is unset. `failure_code`/`failure_summary` are required exactly when status
 is `failed`, forbidden otherwise. There is no transition back to `active` —
-a new Session is created instead (see §9 "Session vs. Run"). `pending` is
-reserved for a future created-but-not-yet-active flow and is not produced by
-any code path today.
+a new Session is created instead (see §9 "Session vs. Run").
+
+`pending` remains a legal compatibility value. Migration 027 did not convert
+migrated records to PENDING, and no managed Phase 2 lifecycle writer emits it.
+Readers must continue to accept it, but it has **no modeled outgoing
+transition** — there is no activation operation for it to be the source of.
+
+It is not, however, unreachable: `domain_store.insert_session` accepts it
+deliberately so fixtures and historical records can carry it (see
+`docs/phase2-scope.md` §7).
+
+Terminal states likewise have no outgoing transition, **including to
+themselves**. Re-asserting a settled outcome under a new idempotency key is a new
+request and is refused; an exact replay on the original key is a different
+question, answered before the transition is considered at all. The complete
+matrix, the replay rule, the terminal-evidence requirements and the child-Run
+rule for `completed` are in `docs/phase2-scope.md` §7.
 
 ### 15.3 Run
 
 ```
-pending ──▶ running ──▶ succeeded
-                    ├──▶ failed
-                    ├──▶ cancelled
-                    └──▶ timed_out
-pending ──▶ cancelled
+running ──▶ succeeded
+        ├──▶ failed
+        ├──▶ cancelled
+        └──▶ timed_out
 ```
+
+Runs are created by the managed Phase 2 writer
+`SessionRunLifecycleService.start_run`, which emits `running` with `started_at`
+set — see `docs/phase2-scope.md` §7. `pending` remains a legal compatibility
+value that no managed Phase 2 lifecycle writer emits; there is consequently no
+modeled `pending → running` or `pending → cancelled` transition to describe.
+
+As with Sessions, this is a statement about the managed writers, not about
+reachability: `domain_store.insert_run` accepts `pending`, and
+`test_no_phase2_path_produces_pending_but_the_value_stays_reserved` constructs
+exactly such a Run to prove the value stays readable.
+
+The matrix is now explicit and enforced by
+`voscus.domain_model.lifecycle_transitions.ALLOWED_RUN_TRANSITIONS`, which is the
+sole authority — `complete_run` keeps no membership guards of its own:
+
+```
+running ──▶ succeeded | failed | cancelled | timed_out
+pending ──▶ (nothing)
+terminal ─▶ (nothing, including itself)
+```
+
+`pending` therefore has no modeled outgoing transition **and none is enforced**:
+completing a PENDING Run returns `409`, where the guarded UPDATE previously
+matched `status IN ('pending','running')` and allowed it. Terminal states are
+never reopened; re-asserting a settled outcome under a new idempotency key is a
+new request and is refused, while an exact replay on the original key is a
+separate question answered before the matrix is consulted.
+
+`failed` and `cancelled` additionally require a non-empty summary; `succeeded`
+and `timed_out` do not. Duration is derived from `started_at`/`completed_at` and
+never stored. `sequence_number`, `parent_run_id` and `retry_of_run_id` stay
+reserved, enforced on managed Runs by migration 040. See
+`docs/phase2-scope.md` §7.
 
 `completed_at` is required iff status ∈ {succeeded, failed, cancelled,
 timed_out} (`TERMINAL_RUN_STATUSES`) and forbidden otherwise.
@@ -1005,6 +1076,116 @@ audit-event, and error-code specification lives in
 No lifecycle. Decision is immutable from construction (§11 "Reevaluation").
 
 ---
+
+### Identity and time — the invariants a read model depends on
+
+Cross-references `docs/phase2-scope.md` §7b, which carries the full contract.
+Recorded here because these are properties of the domain model itself, not of one
+API surface.
+
+**Identity.** Every entity — Project, Session, Run, Action, action relationship,
+Decision, Approval, Execution — has exactly one canonical identifier, minted by
+the server and immutable for the life of the record. Identifiers are **opaque
+strings**: the current generators (uuid7, and uuid4 for `decision_id` and
+`escalation_id`) are a historical fact about when each writer was built, never a
+format anything may parse or validate against. Phase 1 identifiers are preserved
+as they are; conforming them to a newer shape would break references callers
+already hold.
+
+`approval_id` is the API and domain name for the persisted `escalation_id` —
+one durable identifier, two names by layer, and no `approvals` table.
+
+**Time.** Every timestamp is a UTC instant. New ones are written by server or
+database code; a caller-supplied lifecycle timestamp is refused rather than
+recorded. `Action.timestamp` is the one timestamp a caller *does* supply, and it
+is never treated as evidence of when anything happened — `actions.created_at`,
+written by the database, is.
+
+The wire form is ISO 8601 with an explicit `+00:00`; `Z` is accepted on input
+and never emitted. Comparisons between stored timestamps normalize first, because
+the schema holds two shapes: values written explicitly by a service carry an
+offset, while columns filled by SQLite's `DEFAULT CURRENT_TIMESTAMP` do not.
+Once two such values share a date prefix, text order inverts them — `' '` sorts
+before `'T'` — so any comparison done as strings silently ranks a later instant
+lower.
+
+**What cannot move** (migration 041): an identifier; a `created_at`, on every
+entity; a `started_at`, in any direction including to null; a terminal timestamp
+once written. A terminal status and its terminal timestamp must agree in both
+directions, so a "completed" Session always has an end and an "active" one never
+does. Ordering is enforced when a row is inserted as well as when it is updated,
+and a value the database cannot read as a time is refused rather than stored.
+
+Sessions and Runs express cancellation and expiry as `status` plus that single
+terminal timestamp rather than as `cancelled_at` / `expired_at` columns, which
+would be a second value free to contradict the first. `executions` keeps
+per-outcome columns because its terminal vocabulary is genuinely richer.
+
+**`last_activity_at`** is derived from committed records, never stored and never
+supplied. Its full source list, exclusions and monotonicity guarantee are in
+`docs/phase2-scope.md` §7b.
+
+### Repository and service ownership — who may read, and with what scope
+
+The read model has three layers, and the split is **structural rather than
+conventional**: it is enforced by which arguments a method accepts, not by a rule
+reviewers must remember.
+
+**Repository / query layer** (`voscus.db.lifecycle_repository`,
+`SqliteOperatorProjectRepository`, and `SqliteActionRelationshipRepository`)
+
+- Performs SQL and row-to-read-model mapping.
+- **Requires explicit typed scope arguments** — `AgentProjectScope` for an
+  agent-owned read, `OperatorProjectScope` for a selected operator resource,
+  and `OperatorContext` for deployment-wide operator listings. Never a
+  caller-facing `project_key`, which is a lookup string and not an
+  authorization subject.
+- Reads no request headers, no Flask state, no credentials, no ambient globals.
+- Does not decide whether a caller is an agent or an operator.
+- **Never weakens a scope predicate when an argument is absent.** There is no
+  `agent_id=None`, no `include_all_agents`, and no boolean that drops an
+  ownership clause. Widening is impossible by signature, not by discipline.
+
+**Service layer** (`SessionRunLifecycleService` for agents,
+`ProjectOperatorService` / the compatibility name `ProjectOperatorReads` for
+operators, and `ActionRelationshipService` for Action graph lifecycle)
+
+- Owns authorization, ownership, hierarchy, lifecycle, filter validation, cursor
+  validation, and non-disclosing error behaviour.
+- Resolves `project_key → project_id` for HTTP callers, then calls the scoped
+  query method with canonical ids.
+- Calls the repository method matching the authenticated principal type. Agent
+  and operator reads are **different methods on different classes**, so an
+  agent-scoped query cannot be widened into a Project-wide one by changing an
+  argument.
+- Prevents a caller selecting a broader scope than their authority: a
+  caller-supplied `agent_id` that disagrees with the authenticated one is
+  refused rather than honoured.
+
+**Route layer**
+
+- Parses transport input, authenticates credentials, constructs an explicit
+  service request, and maps typed service errors to HTTP responses.
+- Contains no SQL, no hierarchy checks, no status-transition rules, and no
+  ownership predicates.
+
+**Two authorization dimensions, kept apart.** Project membership and agent
+ownership are independent: neither absence implies the other. Operator authority
+is deployment-scoped (§10.6 D8) — `project_id` selects the *resource being
+queried*, never the operator's permission — so operator methods take no agent
+argument at all, and agent methods require both dimensions.
+
+**Vocabulary, since several of these are strings that look alike:**
+
+| Term | What it is |
+|---|---|
+| `project_id` | the durable Voscus-generated Project identity; the sole FK target and **the authorization subject** |
+| `project_key` | a caller-facing lookup string (header `X-Voscus-Project-Key`); scopes the idempotency namespace only. Several keys may resolve to one Project |
+| agent ownership | `sessions.owner_agent_id` / `runs.owner_agent_id`; a second, independent dimension |
+| operator authorization | a deployment-wide operator credential; not a per-Project grant |
+| request id | `X-Request-ID`, one per HTTP attempt; correlation only, never authorization |
+| idempotency key | one per mutation, reused across retries; scopes replay, never authorization |
+| cursor token | an opaque signed page boundary. **Carries no authorization** — see §7c |
 
 ## 16. Compatibility policy
 

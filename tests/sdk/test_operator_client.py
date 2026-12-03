@@ -56,14 +56,14 @@ def test_recovery_client_supplies_dual_auth_and_project_scope():
 
     with VoscusOperatorClient(
         operator_key="operator-secret", agent_api_key="agent-secret",
-        base_url="https://voscus.test", default_project_id="project-1",
+        base_url="https://voscus.test", default_project_key="project-1",
         transport=httpx.MockTransport(handler),
     ) as client:
         operations = client.recovery.list()
 
     assert captured["headers"]["X-Voscus-Admin-Key"] == "operator-secret"
     assert captured["headers"]["Authorization"] == "Bearer agent-secret"
-    assert captured["headers"]["X-Voscus-Project-ID"] == "project-1"
+    assert captured["headers"]["X-Voscus-Project-Key"] == "project-1"
     assert operations[0].operation_ref == "op_deadbeef"
 
 
@@ -113,7 +113,7 @@ def test_recovery_observation_is_dual_authenticated_and_typed():
 
     with VoscusOperatorClient(
         operator_key="operator-secret", agent_api_key="agent-secret",
-        base_url="https://voscus.test", default_project_id="project-1",
+        base_url="https://voscus.test", default_project_key="project-1",
         transport=httpx.MockTransport(handler),
     ) as client:
         observation = client.recovery.observe_evidence("gh_deadbeef")

@@ -21,7 +21,7 @@ from voscus.db.store import connect_db
 from voscus.guarded_files.config import GuardedFilesystemConfig
 from voscus.guarded_files.models import FilesystemActionRequest, FilesystemOperation
 from tests.agent_runtime_support import ACTOR
-from tests.approvals_support import ADMIN_KEY, escalating_delete, headers, make_app, seed
+from tests.approvals_support import ADMIN_KEY, escalating_delete, headers, make_app, seed, seed_at
 from voscus.retry_policy import retry_policy_from_config
 
 
@@ -60,15 +60,12 @@ def test_list_returns_pending(tmp_path: Path):
 def test_list_newest_first(tmp_path: Path):
     app = make_app()
     svc = app.config["VOSCUS_DB_SERVICE"]
-    older = seed(svc, tmp_path, request_id="r1", target="d1")
+    # created_at has 1s resolution, so the older approval is *recorded* with an
+    # old request time rather than seeded-then-rewritten: migration 041 makes an
+    # approval's creation time immutable, and a fixture that edited it would be
+    # simulating a row production can no longer produce.
+    older = seed_at(svc, tmp_path, created_at="2000-01-01 00:00:00")
     newer = seed(svc, tmp_path, request_id="r2", target="d2")
-    # created_at has 1s resolution, so backdate one row to make the ordering by time
-    # unambiguous (the list is newest-first by created_at, tie-broken by id).
-    svc.connection.execute(
-        "UPDATE escalations SET created_at='2000-01-01 00:00:00' WHERE escalation_id=?",
-        (older,),
-    )
-    svc.connection.commit()
     approvals = app.test_client().get("/approvals", headers=headers()).get_json()["approvals"]
     order = [a["approval_id"] for a in approvals]
     assert order.index(newer) < order.index(older)

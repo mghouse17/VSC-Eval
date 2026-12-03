@@ -41,9 +41,9 @@ _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 # ever compared to a scope, and a lifecycle project UUID only ever to a UUID.
 # ``github_gateway_requests.project_id`` holds the authenticated scope; the
 # ``executions``/``actions``/``sessions``/``runs`` ``project_id`` columns hold the
-# canonical lifecycle UUID. ``api_project_scopes`` (migration 026) is the
-# purpose-built bridge between them, keyed by (agent, scope) and written on the
-# real request path by ``SessionRunLifecycleService._project_id``.
+# canonical lifecycle UUID. ``resolved_project_grants`` (migration 038) is the
+# canonical read-only bridge between them. It admits a row only when the agent
+# grant and global key binding agree on the same durable Project.
 #
 # The project test is two explicit branches, not ``e.project_id IS p.project_id``
 # with a fallback. ``NULL IS NULL`` is true in SQLite, so a bare disjunction lets
@@ -77,8 +77,8 @@ SELECT g.principal_id, g.project_id, g.idempotency_key,
     ON e.execution_id = g.execution_id AND e.action_id = g.action_id
   JOIN actions AS a
     ON a.action_id = g.action_id AND a.agent_id = g.principal_id
-  LEFT JOIN api_project_scopes AS p
-    ON p.agent_id = g.principal_id AND p.project_scope = g.project_id
+  LEFT JOIN resolved_project_grants AS p
+    ON p.agent_id = g.principal_id AND p.project_key = g.project_id
   LEFT JOIN sessions AS s ON s.session_id = e.session_id
   LEFT JOIN runs AS r ON r.run_id = e.run_id
  WHERE g.status = 'unknown' AND e.status = 'unknown'
@@ -154,7 +154,7 @@ class GitHubAutomaticRecovery:
 
         Eligibility is the compatible-namespace invariant documented on
         :data:`_DUE_CANDIDATES_SQL`: scope is compared only to scope and
-        lifecycle UUID only to UUID, via the ``api_project_scopes`` bridge.
+        lifecycle UUID only to UUID, via the canonical resolved-grants view.
         """
         if limit < 1:
             return []

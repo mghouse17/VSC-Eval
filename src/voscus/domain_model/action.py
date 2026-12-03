@@ -29,6 +29,7 @@ from typing import Any, Mapping
 from uuid import UUID
 
 from voscus.domain_model.common import (
+    format_utc,
     CURRENT_SCHEMA_VERSION,
     MAX_METADATA_BYTES,
     MAX_PARAMETERS_BYTES,
@@ -43,7 +44,12 @@ from voscus.domain_model.common import (
     validate_optional_id,
     validate_optional_string,
 )
-from voscus.domain_model.enums import ActionType, ActorType, ExecutionScope
+from voscus.domain_model.enums import (
+    ActionOrigin,
+    ActionType,
+    ActorType,
+    ExecutionScope,
+)
 from voscus.engine.action_schema import (
     Action as EngineAction,
 )
@@ -199,6 +205,7 @@ _ACTION_FIELDS = frozenset(
         "project_id",
         "session_id",
         "run_id",
+        "initiated_by",
         "actor",
         "action_type",
         "target",
@@ -232,6 +239,7 @@ class Action(JsonSerializable):
     project_id: str | None = None
     session_id: str | None = None
     run_id: str | None = None
+    initiated_by: ActionOrigin | None = None
     actor: ActorRef
     action_type: ActionType
     target: TargetRef
@@ -263,6 +271,17 @@ class Action(JsonSerializable):
         object.__setattr__(
             self, "run_id", validate_optional_id("Action.run_id", self.run_id, err)
         )
+        # Optional CLOSED vocabulary: coerce_enum rejects None outright, so the
+        # None case is handled before it is reached. None means "origin not
+        # recorded", which is also how every pre-035 row reads.
+        if self.initiated_by is not None:
+            object.__setattr__(
+                self, "initiated_by",
+                coerce_enum(
+                    ActionOrigin, self.initiated_by,
+                    name="Action.initiated_by", error_type=err,
+                ),
+            )
         if not isinstance(self.actor, ActorRef):
             raise err("Action.actor must be an ActorRef")
         object.__setattr__(
@@ -334,6 +353,7 @@ class Action(JsonSerializable):
         project_id: str | None = None,
         session_id: str | None = None,
         run_id: str | None = None,
+        initiated_by: ActionOrigin | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> Action:
         """Wrap an existing Phase 0 engine Action in the canonical envelope.
@@ -359,6 +379,9 @@ class Action(JsonSerializable):
             project_id=project_id,
             session_id=session_id,
             run_id=run_id,
+            # Server-side only: the Phase 0 engine action cannot carry this, so
+            # the enrichment site is the sole place it can be set.
+            initiated_by=initiated_by,
             actor=actor,
             action_type=ActionType(engine_action.action_type),
             target=resolved_target,
@@ -381,6 +404,7 @@ class Action(JsonSerializable):
             "project_id": self.project_id,
             "session_id": self.session_id,
             "run_id": self.run_id,
+            "initiated_by": self.initiated_by.value if self.initiated_by else None,
             "actor": self.actor.to_dict(),
             "action_type": self.action_type.value,
             "target": self.target.to_dict(),
@@ -401,7 +425,7 @@ class Action(JsonSerializable):
                 "time_estimate": self.reversibility.time_estimate,
             },
             "parameters": dict(self.parameters),
-            "requested_at": self.requested_at.isoformat(),
+            "requested_at": format_utc(self.requested_at),
             "source": self.source,
             "metadata": dict(self.metadata),
         }
@@ -414,7 +438,8 @@ class Action(JsonSerializable):
         if unknown:
             raise ActionEnvelopeValidationError(f"Unknown Action field(s): {', '.join(unknown)}")
         required = _ACTION_FIELDS - {
-            "action_id", "schema_version", "project_id", "session_id", "run_id", "metadata",
+            "action_id", "schema_version", "project_id", "session_id", "run_id",
+            "initiated_by", "metadata",
         }
         missing = sorted(required - set(data))
         if missing:
@@ -432,6 +457,7 @@ class Action(JsonSerializable):
             project_id=data.get("project_id"),
             session_id=data.get("session_id"),
             run_id=data.get("run_id"),
+            initiated_by=data.get("initiated_by"),
             actor=ActorRef.from_dict(data["actor"]),
             action_type=action_type,
             target=TargetRef.from_dict(data["target"]),

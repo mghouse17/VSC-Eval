@@ -18,8 +18,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin, urlparse
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urljoin, urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import UUID
 
 from voscus.db.errors import (
@@ -38,6 +38,10 @@ from voscus.engine.provenance import UNVERIFIED_INPUT
 from voscus.policy_provider import PolicyProvider
 
 _DEFAULT_POLICY_PATH = "policies/default.yaml"
+# Byte-identical copy of policies/default.yaml shipped inside the package so an
+# installed `voscus evaluate` works outside a repository checkout. A test pins
+# the two files together.
+_BUNDLED_DEFAULT_POLICY_PATH = Path(__file__).parent / "bundled_policies" / "default.yaml"
 _DEFAULT_DB_PATH = "data/voscus.db"
 _log = logging.getLogger("voscus.cli.evaluate")
 
@@ -133,6 +137,29 @@ def _format_pretty(result: EvaluationResult) -> str:
     return "\n".join(lines)
 
 
+def _resolve_policy_path(explicit: str | None) -> str | Path:
+    """Pick the policy file for `evaluate`.
+
+    Precedence: --policy, then $VOSCUS_POLICY_PATH, then ./policies/default.yaml.
+    Only when NONE of those was chosen explicitly and ./policies/default.yaml does
+    not exist does this fall back to the bundled default policy. An explicit path
+    that is missing, unreadable or invalid is never replaced by the bundled one —
+    the load fails and the command errors, exactly as before (fail closed).
+    """
+    if explicit:
+        return explicit
+    env_path = os.getenv("VOSCUS_POLICY_PATH")
+    if env_path is not None:
+        # Set-but-empty is an explicit (broken) choice, not "unset": it fails to
+        # load rather than silently selecting the bundled policy.
+        return env_path
+    if Path(_DEFAULT_POLICY_PATH).exists():
+        return _DEFAULT_POLICY_PATH
+    # Emitted only under --verbose (the only mode that enables INFO logging).
+    _log.info("policy_source=bundled")
+    return _BUNDLED_DEFAULT_POLICY_PATH
+
+
 def _cmd_evaluate(args: argparse.Namespace) -> int:
     if args.verbose:
         logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
@@ -147,7 +174,7 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         print(_INVALID_ACTION_MESSAGE, file=sys.stderr)
         return EXIT_USAGE_ERROR
 
-    policy_path = args.policy or os.getenv("VOSCUS_POLICY_PATH", _DEFAULT_POLICY_PATH)
+    policy_path = _resolve_policy_path(args.policy)
     try:
         policy_set = PolicyProvider.from_file(policy_path).get()
     except PolicyValidationError as exc:
@@ -241,6 +268,43 @@ class _ApprovalApiError(RuntimeError):
     """Safe CLI-facing failure from the authenticated approval API."""
 
 
+class _RejectRedirects(HTTPRedirectHandler):
+    """Never follow a redirect from the approval API.
+
+    urllib's default handler re-sends every non-content header — including
+    X-Voscus-Admin-Key — to the redirect target, whatever its host. Returning
+    None makes urllib surface the 3xx as an HTTPError instead (fail closed).
+    """
+
+    def redirect_request(self, *_args, **_kwargs):  # noqa: D102
+        return None
+
+
+_NO_REDIRECT_OPENER = build_opener(_RejectRedirects)
+
+
+def urlopen(request: Request, timeout: float):
+    """Open an approval API request without following redirects.
+
+    Module-level (named like urllib's) so tests can substitute the transport.
+    """
+    return _NO_REDIRECT_OPENER.open(request, timeout=timeout)
+
+
+def _approval_path_segment(approval_id: str) -> str | None:
+    """Return the approval ID percent-encoded as ONE path segment, or None.
+
+    IDs are opaque server-minted strings (docs/api.md), so no format is assumed;
+    only values that can never be an ID are refused. Encoding every reserved
+    character (safe="") means an ID can never add path segments, a query or a
+    fragment — e.g. "../admin/reload-policy#" cannot retarget the request.
+    """
+    if (not approval_id.strip() or approval_id in {".", ".."}
+            or not approval_id.isprintable()):
+        return None
+    return quote(approval_id, safe="")
+
+
 def _approval_api_config(args: argparse.Namespace) -> tuple[str, str]:
     base_url = (args.api_url or os.getenv("VOSCUS_API_URL") or "").strip()
     operator_key = (os.getenv("VOSCUS_OPERATOR_KEY") or "").strip()
@@ -251,6 +315,8 @@ def _approval_api_config(args: argparse.Namespace) -> tuple[str, str]:
         )
     if not operator_key:
         raise _ApprovalApiError("VOSCUS_OPERATOR_KEY is required")
+    if not (operator_key.isascii() and operator_key.isprintable()):
+        raise _ApprovalApiError("VOSCUS_OPERATOR_KEY must be printable ASCII")
     return base_url.rstrip("/") + "/", operator_key
 
 
@@ -272,6 +338,12 @@ def _approval_api_request(
         with urlopen(request_obj, timeout=30) as response:  # noqa: S310
             parsed = json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
+        if 300 <= exc.code < 400:
+            raise _ApprovalApiError(
+                # ASCII only: Windows consoles mangle non-ASCII on stderr.
+                f"approval API redirected ({exc.code}); redirects are not followed; "
+                "set VOSCUS_API_URL or --api-url to the final URL"
+            ) from None
         try:
             error_body = json.loads(exc.read().decode("utf-8"))
             code = error_body.get("error", {}).get("code", "api_error")
@@ -282,6 +354,10 @@ def _approval_api_request(
         raise _ApprovalApiError("approval API is unavailable") from None
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise _ApprovalApiError("approval API returned an invalid response") from None
+    except ValueError:
+        # http.client rejects malformed URLs/headers with ValueError (InvalidURL);
+        # ordered after the decode errors above, which subclass ValueError.
+        raise _ApprovalApiError("invalid approval API request") from None
     if not isinstance(parsed, dict):
         raise _ApprovalApiError("approval API returned an invalid response")
     return parsed
@@ -324,10 +400,14 @@ def _resolve_approval_cli(args: argparse.Namespace, outcome: str) -> int:
     if not args.reason.strip():
         print("error: --reason must not be empty", file=sys.stderr)
         return EXIT_USAGE_ERROR
+    segment = _approval_path_segment(args.approval_id)
+    if segment is None:
+        print("error: invalid approval id", file=sys.stderr)
+        return EXIT_USAGE_ERROR
     try:
         record = _approval_api_request(
             args, "POST",
-            f"/approvals/{args.approval_id}/"
+            f"/approvals/{segment}/"
             f"{'approve' if outcome == 'approved' else 'reject'}",
             {"reason": args.reason},
         )
@@ -613,7 +693,10 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-local
     )
     evaluate_parser.add_argument(
         "--policy", metavar="PATH", default=None,
-        help="Policy YAML path (default: $VOSCUS_POLICY_PATH or policies/default.yaml)",
+        help=(
+            "Policy YAML path (default: $VOSCUS_POLICY_PATH, else ./policies/default.yaml "
+            "if present, else the bundled default policy)"
+        ),
     )
     evaluate_parser.add_argument(
         "--json", action="store_true", help="Print the canonical result as JSON"

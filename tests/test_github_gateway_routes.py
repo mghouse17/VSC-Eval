@@ -7,6 +7,7 @@ import base64
 import pytest
 
 from voscus.agent_runtime.errors import ApprovalPendingError
+from tests.project_provisioning import provision_for_app
 from voscus.app import create_app
 from voscus.config import Config
 from voscus.domain_model.enums import ExecutionStatus
@@ -55,7 +56,9 @@ def _app(gateway):
         VOSCUS_POLICY_PATH = "policies/examples.yaml"
         VOSCUS_GITHUB_GATEWAY = gateway
 
-    return create_app(RouteConfig)
+    app = create_app(RouteConfig)
+    provision_for_app(app, project_key="project-1", agent_ids=("agent-1",))
+    return app
 
 
 @pytest.mark.parametrize(

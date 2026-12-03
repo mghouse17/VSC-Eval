@@ -51,7 +51,7 @@ def test_live_session_run_workflow_uses_authenticated_scoped_idempotent_routes()
             "completed", "2026-08-02T12:03:00+00:00",
         ))
 
-    with make_client(handler, default_project_id="project-1") as client:
+    with make_client(handler, default_project_key="project-1") as client:
         session = client.start_session(
             agent_name="codex", metadata={"repo": "x"},
             idempotency_key="session-start",
@@ -80,7 +80,7 @@ def test_live_session_run_workflow_uses_authenticated_scoped_idempotent_routes()
     assert [item[2]["idempotency-key"] for item in captured] == [
         "session-start", "run-start", "run-complete", "session-complete",
     ]
-    assert all(item[2]["x-voscus-project-id"] == "project-1" for item in captured)
+    assert all(item[2]["x-voscus-project-key"] == "project-1" for item in captured)
     assert all(item[2]["authorization"] == "Bearer super-secret-agent-key"
                for item in captured)
     assert captured[-1][3] == {
@@ -145,7 +145,7 @@ def test_decision_request_transmits_server_lifecycle_linkage_and_scope():
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured["body"] = json.loads(request.content)
-        captured["scope"] = request.headers.get("X-Voscus-Project-ID")
+        captured["scope"] = request.headers.get("X-Voscus-Project-Key")
         from tests.sdk.support import evaluation_body  # pylint: disable=import-outside-toplevel
         return httpx.Response(200, json=evaluation_body())
 

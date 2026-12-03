@@ -49,7 +49,8 @@ from voscus.db.lease_heartbeat import (
 from voscus.db.operation_ledger import normalize_project_scope
 from voscus.db.service import DatabaseService
 from voscus.db.store import append_audit_event
-from voscus.db.txn import owned_transaction, unit_of_work
+from voscus.domain_model.enums import ActionOrigin
+from voscus.db.txn import immediate_transaction, owned_transaction, unit_of_work
 from voscus.domain_model.enums import ApprovalStatus, ExecutionStatus
 from voscus.engine.orchestrator import EvaluationResult, evaluate_action
 from voscus.engine.provenance import CONNECTOR_OBSERVED
@@ -370,22 +371,34 @@ class GitHubGateway:  # pylint: disable=too-many-instance-attributes
             raise
 
         evaluation = self._evaluate(assessment)
-        action_id, decision_id, escalation_id = self._db.persist_evaluation(
-            assessment.action, evaluation, request_id
-        )
-        if session_id is not None:
-            link_action_hierarchy(
-                self._conn, action_id, project_id=lifecycle_project_id,
-                session_id=session_id, run_id=run_id,
+        # ONE durability boundary for persist + audit + link, opened BEFORE
+        # persist_evaluation rather than between it and the links: its inner
+        # unit_of_work then defers to this owner instead of committing. Without
+        # that, a crash here left a committed, audited, permanently unlinked
+        # Action — the state the absent success-side audit event would have
+        # been needed to detect (docs/phase2-scope.md 10.6 D9). The ledger
+        # update joins the same transaction, so the row's action/decision ids
+        # cannot be recorded against work that rolled back.
+        with immediate_transaction(self._conn):
+            action_id, decision_id, escalation_id = self._db.persist_evaluation(
+                assessment.action, evaluation, request_id,
+                # Structurally certain: this path only ever runs on behalf of
+                # the provider gateway acting on a repository.
+                initiated_by=ActionOrigin.CONNECTOR.value,
             )
-            link_decision_hierarchy(
-                self._conn, decision_id, project_id=lifecycle_project_id,
-                session_id=session_id, run_id=run_id,
+            if run_id is not None:
+                link_action_hierarchy(
+                    self._conn, action_id, project_id=lifecycle_project_id,
+                    session_id=session_id, run_id=run_id,
+                )
+                link_decision_hierarchy(
+                    self._conn, decision_id, project_id=lifecycle_project_id,
+                    session_id=session_id, run_id=run_id,
+                )
+            idempotency.update(
+                self._conn, identity, action_id=action_id,
+                decision_id=decision_id, expected_fencing_token=fencing_token,
             )
-        idempotency.update(
-            self._conn, identity, action_id=action_id,
-            decision_id=decision_id, expected_fencing_token=fencing_token,
-        )
         decision = evaluation.decision_result.decision
         self._audit("github_gateway_evaluated", actor, assessment,
                     {"decision": decision.value}, decision=decision.value,

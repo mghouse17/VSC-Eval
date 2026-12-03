@@ -35,7 +35,8 @@ class ClientConfig:  # pylint: disable=too-many-instance-attributes
     base_url: str
     timeout: float = 30.0
     max_retries: int = 2
-    default_project_id: str | None = None
+    default_project_key: str | None = None
+    default_project_id: str | None = None  # DEPRECATED alias for default_project_key
     user_agent: str = DEFAULT_USER_AGENT
     log_payloads: bool = False
     base_delay: float = 0.25
@@ -56,8 +57,30 @@ class ClientConfig:  # pylint: disable=too-many-instance-attributes
             raise VoscusConfigError("base_delay and max_delay must be positive")
         if self.max_delay < self.base_delay:
             raise VoscusConfigError("max_delay must be >= base_delay")
-        if self.default_project_id is not None and not isinstance(self.default_project_id, str):
-            raise VoscusConfigError("default_project_id must be a string or None")
+        # project_key vs project_id: the value sent with a request is a
+        # caller-facing LOOKUP KEY that the server resolves to a durable
+        # project_id. It has never been a project_id itself, despite the old
+        # name and the X-Voscus-Project-ID header (docs/phase2-scope.md §10.6).
+        # ``default_project_id`` remains accepted as a deprecated alias so
+        # Phase 1 callers keep working; supplying both with DIFFERENT values is
+        # refused rather than silently resolved one way.
+        for name, value in (
+            ("default_project_key", self.default_project_key),
+            ("default_project_id", self.default_project_id),
+        ):
+            if value is not None and not isinstance(value, str):
+                raise VoscusConfigError(f"{name} must be a string or None")
+        if (
+            self.default_project_key is not None
+            and self.default_project_id is not None
+            and self.default_project_key != self.default_project_id
+        ):
+            raise VoscusConfigError(
+                "default_project_key and default_project_id disagree; "
+                "default_project_id is a deprecated alias — set only one"
+            )
+        if self.default_project_key is None and self.default_project_id is not None:
+            object.__setattr__(self, "default_project_key", self.default_project_id)
 
     def has_recognized_key_prefix(self) -> bool:
         """Return True if the key uses a recognized ``vsk_*`` prefix.

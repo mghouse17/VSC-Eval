@@ -12,7 +12,7 @@ from pathlib import Path
 from voscus.db.errors import ApprovalAlreadyResolvedError, ApprovalExpiredError
 from voscus.db.service import DatabaseService
 from voscus.db.store import connect_db, initialize_db
-from tests.approvals_support import seed
+from tests.approvals_support import seed, seed_at
 
 
 def _tuned(db_path: str):
@@ -27,12 +27,16 @@ def _seed_file_db(tmp_path: Path, *, ttl: int | None = None) -> tuple[str, str]:
     conn = _tuned(db_path)
     initialize_db(conn)
     svc = DatabaseService(conn, approval_ttl_seconds=ttl)
-    eid = seed(svc, tmp_path)
-    if ttl is not None:  # push fully into the past so it is due
-        conn.execute(
-            "UPDATE escalations SET created_at='2000-01-01 00:00:00', "
-            "expires_at='2000-01-01 00:05:00' WHERE escalation_id=?",
-            (eid,),
+    if ttl is None:
+        eid = seed(svc, tmp_path)
+    else:
+        # Recorded already-overdue rather than seeded-then-rewritten: an
+        # approval's creation time is immutable (migration 041), and it is
+        # paired with expires_at, so the old idiom of pushing both into the past
+        # is refused. An approval that was raised in 2000 is one recorded in 2000.
+        eid = seed_at(
+            svc, tmp_path,
+            created_at="2000-01-01 00:00:00", expires_at="2000-01-01 00:05:00",
         )
         conn.commit()
     conn.close()

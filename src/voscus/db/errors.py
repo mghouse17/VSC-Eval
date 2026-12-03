@@ -35,6 +35,16 @@ __all__ = [
     "ExecutionLeaseFencedError",
     "ExecutionDeadlineExceededError",
     "ExecutionOutcomeUnknownError",
+    "HierarchyError",
+    "HierarchyIncompleteError",
+    "HierarchyMismatchError",
+    "HierarchyReparentError",
+    "TerminalLifecycleLinkError",
+    "RelationshipError",
+    "RelationshipConflictError",
+    "RelationshipMultiplicityError",
+    "RelationshipCycleError",
+    "RelationshipMembershipError",
 ]
 
 
@@ -186,3 +196,129 @@ class ExecutionStaleStateError(ExecutionTransitionError):
     before this is raised (see ExecutionService._handle_stale)."""
 
     code = "stale_execution_state"
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 hierarchy invariants
+# ---------------------------------------------------------------------------
+#
+# An Action (and its Decision) is either wholly outside the Session/Run
+# hierarchy or wholly inside it: (NULL, NULL, NULL) or (set, set, set), with
+# the three ids belonging to ONE hierarchy, and immutable once written.
+# See docs/phase2-scope.md 5.4 and 10.6.
+#
+# Deliberately NOT reused: LifecycleTransitionError. Lifecycle *state* (is this
+# session terminal?) and hierarchy *linkage* (do these ids form one tree?) are
+# separate invariants with separate caller fixes, so they must not share a code.
+# All three map to HTTP 409.
+
+
+class HierarchyError(Exception):
+    """Base for hierarchy-linkage failures. Carries a stable ``code``."""
+
+    code: str = "hierarchy_error"
+
+
+class HierarchyIncompleteError(HierarchyError):
+    """A partial hierarchy was supplied: some of Project/Session/Run present,
+    others missing. Session-only and run-only both land here."""
+
+    code = "incomplete_hierarchy"
+
+
+class HierarchyMismatchError(HierarchyError):
+    """Complete ids were supplied, but they do not belong to one hierarchy.
+
+    Raised ONLY once the caller is authorized for every id involved. An id the
+    caller may not access raises the non-disclosing LifecycleNotFoundError
+    instead, so this error never reveals the existence of another Project,
+    Session, or Run (docs/phase2-scope.md 10.6 D3).
+    """
+
+    code = "hierarchy_mismatch"
+
+
+class HierarchyReparentError(HierarchyError):
+    """An already-linked Action or Decision would be moved to a different
+    parent, or unlinked. Linkage is write-once; re-requesting the IDENTICAL
+    linkage is an idempotent no-op and does not raise."""
+
+    code = "hierarchy_reparenting_conflict"
+
+
+class TerminalLifecycleLinkError(Exception):
+    """A new Action or Decision would be linked into a Session that is no longer
+    ACTIVE, or a Run that is no longer RUNNING.
+
+    Deliberately **not** a :class:`HierarchyError`. That family means "these ids
+    do not form one valid tree"; this means "the tree is valid but closed". The
+    two need different fixes from the caller, which is why
+    ``routes.support.hierarchy_conflict_error`` documents lifecycle *state*
+    errors as out of its scope.
+
+    Raised by ``domain_store._link_hierarchy`` -- inside the caller's
+    transaction -- rather than only by the pre-dispatch
+    ``resolve_hierarchy(require_active=True)`` check. The route-level check
+    gives a fast client error; this one closes the window between that check and
+    the linking commit, which the guarded and gateway paths leave open because
+    they link in a LATER transaction than the one they validated in.
+
+    Carries ``code`` purely so every raise site names the surface it reached;
+    routes map it to the same ``409 invalid_lifecycle_transition`` the
+    pre-dispatch check already produces, so a caller sees one contract whether
+    or not it lost the race.
+    """
+
+    code = "invalid_lifecycle_transition"
+
+
+# ---------------------------------------------------------------------------
+# Action relationships (PARENT_OF)
+# ---------------------------------------------------------------------------
+#
+# action_relationships is the SOLE authoritative representation of Action
+# parentage; there is no actions.parent_action_id. These errors let the
+# repository refuse a bad edge deterministically, BEFORE SQLite raises a bare
+# IntegrityError -- the DB triggers are a backstop against direct SQL, not the
+# thing a caller should ever see. See docs/phase2-scope.md 10.5.
+
+
+class RelationshipError(Exception):
+    """Base for Action-relationship failures. Carries a stable ``code``."""
+
+    code: str = "relationship_error"
+
+
+class RelationshipMembershipError(RelationshipError):
+    """An edge references an Action that is not fully Phase 2 linked, or that
+    belongs to a different Project than the relationship.
+
+    Standalone (unlinked) Actions cannot participate in relationships at all:
+    they have no Project, so they cannot satisfy the membership invariant.
+    """
+
+    code = "relationship_membership_invalid"
+
+
+class RelationshipMultiplicityError(RelationshipError):
+    """A child already has a different parent. PARENT_OF permits at most one."""
+
+    code = "relationship_multiplicity_conflict"
+
+
+class RelationshipCycleError(RelationshipError):
+    """The edge would close a cycle in the PARENT_OF graph."""
+
+    code = "relationship_cycle"
+
+
+class RelationshipConflictError(RelationshipError):
+    """The same edge already exists with a materially different immutable
+    assertion -- a different ``created_by`` or different evidence.
+
+    Distinct from an idempotent replay, which succeeds silently. Re-asserting
+    an identical edge is a no-op; re-asserting it with different provenance is
+    a conflict, never a silent overwrite of the original claim.
+    """
+
+    code = "relationship_conflict"

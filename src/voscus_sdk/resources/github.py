@@ -17,12 +17,13 @@ class GitHubOperations(Resource):
         operation: GitHubOperationRequest,
         *,
         idempotency_key: str | None = None,
+        project_key: str | None = None,
         project_id: str | None = None,
         session_id: str | None = None,
         run_id: str | None = None,
     ) -> GitHubGatewayResult:
         """Submit a mutation; retry the same key after an approval is resolved."""
-        scope = project_id if project_id is not None else self._config.default_project_id
+        scope = self._project_key(project_key, project_id)
         payload = operation.to_payload()
         if session_id is not None:
             payload["session_id"] = session_id
@@ -31,6 +32,6 @@ class GitHubOperations(Resource):
         response = self._transport.request(
             "POST", "/github/operations", json=payload,
             idempotency_key=idempotency_key or generate_idempotency_key(),
-            project_id=scope,
+            project_key=scope,
         )
         return self._parse_model(GitHubGatewayResult, response)

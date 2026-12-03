@@ -19,7 +19,7 @@ from typing import Any, Callable, Mapping, TypeVar
 
 from voscus_sdk.config import ClientConfig
 from voscus_sdk.exceptions import VoscusInvalidResponseError, VoscusValidationError
-from voscus_sdk.models.common import ResponseMeta
+from voscus_sdk.models.common import Page, ResponseMeta
 from voscus_sdk.transport.http import HttpTransport, TransportResponse
 
 __all__ = ["Resource"]
@@ -35,6 +35,37 @@ class Resource:
     def __init__(self, transport: HttpTransport, config: ClientConfig) -> None:
         self._transport = transport
         self._config = config
+
+    def _project_key(
+        self, project_key: str | None = None, project_id: str | None = None,
+    ) -> str | None:
+        """Resolve the caller-facing Project LOOKUP KEY for a request.
+
+        The value sent on the wire has never been a durable ``project_id`` — the
+        server resolves it to one (docs/phase2-scope.md §10.6). ``project_id``
+        is kept as a DEPRECATED alias so Phase 1 callers keep working.
+
+        Supplying both with different values raises rather than silently
+        picking one: two competing meanings for one concept is exactly the
+        confusion this rename exists to end. Falls back to the client-wide
+        default when neither is given.
+
+        Defined once here — the four resources that each hand-rolled this
+        fallback are the reason a rename touched four files instead of one.
+        """
+        if (
+            project_key is not None
+            and project_id is not None
+            and project_key != project_id
+        ):
+            raise VoscusValidationError(
+                "project_key and project_id disagree; project_id is a deprecated "
+                "alias for project_key — pass only one"
+            )
+        explicit = project_key if project_key is not None else project_id
+        if explicit is not None:
+            return explicit
+        return self._config.default_project_key
 
     @staticmethod
     def _meta(response: TransportResponse) -> ResponseMeta:
@@ -71,6 +102,41 @@ class Resource:
         return self._parse(
             response, lambda body, meta: model.from_response(body, meta=meta)
         )
+
+    def _parse_page(
+        self, model: Any, response: TransportResponse, *, envelope: str
+    ) -> Page:
+        """Parse ``{"<envelope>": [...], "next_cursor": ...}`` into a :class:`Page`.
+
+        Goes through :meth:`_parse` like everything else -- a resource that
+        hand-rolled its own envelope handling would reintroduce the bug that seam
+        exists to remove.
+
+        A missing ``next_cursor`` key is treated as ``None`` (the traversal
+        ended), because a server predating the field genuinely has no next page
+        to offer. A present-but-non-string value RAISES: that is a malformed
+        response, not an absent one, and silently coercing it would strand the
+        caller mid-traversal with no signal.
+        """
+
+        def _parse_page_body(body: Any, meta: ResponseMeta) -> Page:
+            if not isinstance(body, Mapping):
+                raise VoscusValidationError(f"{envelope} response must be a JSON object")
+            items = body.get(envelope)
+            if not isinstance(items, list):
+                raise VoscusValidationError(
+                    f"{envelope} response must contain a {envelope!r} list"
+                )
+            cursor = body.get("next_cursor")
+            if cursor is not None and not isinstance(cursor, str):
+                raise VoscusValidationError("next_cursor must be a string or null")
+            return Page(
+                items=tuple(model.from_response(item, meta=meta) for item in items),
+                next_cursor=cursor,
+                meta=meta,
+            )
+
+        return self._parse(response, _parse_page_body)
 
     def _parse_list(
         self, model: Any, response: TransportResponse, *, envelope: str

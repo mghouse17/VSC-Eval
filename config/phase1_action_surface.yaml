@@ -152,6 +152,15 @@ routes:
   - {method: PATCH, rule: "/sessions/<session_id>",
      classification: agent_control_plane, roles: [workspace_executor],
      router_exposed: true, router_location: "^~ /sessions/"}
+  # The terminal transition with its intent in the path. Same credential, same
+  # scope and the same completion identity as PATCH /sessions/<id>, which they
+  # replay against; the router already covers them under /sessions/.
+  - {method: POST, rule: "/sessions/<session_id>/complete",
+     classification: agent_control_plane, roles: [workspace_executor],
+     router_exposed: true, router_location: "^~ /sessions/"}
+  - {method: POST, rule: "/sessions/<session_id>/cancel",
+     classification: agent_control_plane, roles: [workspace_executor],
+     router_exposed: true, router_location: "^~ /sessions/"}
   - {method: POST, rule: "/sessions/<session_id>/runs",
      classification: agent_control_plane, roles: [workspace_executor],
      router_exposed: true, router_location: "^~ /sessions/"}
@@ -162,6 +171,21 @@ routes:
      roles: [workspace_executor], router_exposed: true,
      router_location: "^~ /runs/"}
 
+  # Chunk C agent-scoped list reads. Same credential and the same agent+Project
+  # scope as the lifecycle writes above; cursor-paginated, read-only.
+  - {method: GET, rule: /sessions, classification: agent_control_plane,
+     roles: [workspace_executor], router_exposed: true,
+     router_location: "= /sessions"}
+  - {method: GET, rule: "/sessions/<session_id>/runs",
+     classification: agent_control_plane, roles: [workspace_executor],
+     router_exposed: true, router_location: "^~ /sessions/"}
+  - {method: GET, rule: /runs, classification: agent_control_plane,
+     roles: [workspace_executor], router_exposed: true,
+     router_location: "= /runs"}
+  - {method: GET, rule: /actions, classification: agent_control_plane,
+     roles: [workspace_executor], router_exposed: true,
+     router_location: "= /actions"}
+
   # --- operator-credentialed ------------------------------------------------
   # These share the router with the agent by design: the agent can reach any
   # port nginx listens on, so port separation would buy nothing. The boundary is
@@ -170,7 +194,14 @@ routes:
   - {method: GET, rule: /approvals, classification: operator_only,
      roles: [provider_gateway], router_exposed: true,
      router_location: "= /approvals"}
-  - {method: GET, rule: "/approvals/<approval_id>", classification: operator_only,
+  # Reading ONE approval is the agent's own control-plane read, so an agent can
+  # wait on the approval its ESCALATE created. The agent key gets only its OWN
+  # approvals (owning Action's agent_id; anything else is a non-disclosing 404)
+  # and only the canonical envelope; an operator key gets the full detail view.
+  # Read-only: every resolution route below stays operator_only.
+  # Contract: docs/approvals.md "Agent read access";
+  # tests/test_decisions_approval_id.py.
+  - {method: GET, rule: "/approvals/<approval_id>", classification: agent_control_plane,
      roles: [provider_gateway], router_exposed: true,
      router_location: "^~ /approvals/"}
   - {method: POST, rule: "/approvals/<approval_id>/approve",
@@ -182,6 +213,45 @@ routes:
   - {method: POST, rule: "/approvals/<approval_id>/cancel",
      classification: operator_only, roles: [provider_gateway],
      router_exposed: true, router_location: "^~ /approvals/"}
+  # Project provisioning is operator-only: an agent that could create Projects
+  # would reintroduce the implicit minting Phase 2 removes (phase2-scope §10.2).
+  - {method: POST, rule: /projects, classification: operator_only,
+     roles: [provider_gateway], router_exposed: true,
+     router_location: "= /projects"}
+  - {method: GET, rule: /projects, classification: operator_only,
+     roles: [provider_gateway], router_exposed: true,
+     router_location: "= /projects"}
+  - {method: GET, rule: "/projects/<project_id>", classification: operator_only,
+     roles: [provider_gateway], router_exposed: true,
+     router_location: "^~ /projects/"}
+  - {method: GET, rule: "/projects/<project_id>/sessions",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /projects/"}
+  # Chunk C operator list/detail reads. All under the existing /projects/
+  # prefix, so the router needs nothing new. `project_id` selects the resource,
+  # never the caller's permission -- operator authority is deployment-wide.
+  - {method: GET, rule: "/projects/<project_id>/sessions/<session_id>",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /projects/"}
+  - {method: GET, rule: "/projects/<project_id>/runs",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /projects/"}
+  - {method: GET, rule: "/projects/<project_id>/runs/<run_id>",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /projects/"}
+  - {method: GET, rule: "/projects/<project_id>/actions",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /projects/"}
+  # Descriptive metadata only; `status` is refused here. Lifecycle state moves
+  # through the archive route below, which is one auditable operation.
+  - {method: PATCH, rule: "/projects/<project_id>", classification: operator_only,
+     roles: [provider_gateway], router_exposed: true,
+     router_location: "^~ /projects/"}
+  # Archiving is retention, not deletion: nothing is removed and no historical
+  # read is revoked -- new Sessions are simply refused under the Project.
+  - {method: POST, rule: "/projects/<project_id>/archive",
+     classification: operator_only, roles: [provider_gateway],
+     router_exposed: true, router_location: "^~ /projects/"}
   - {method: GET, rule: /recovery/operations, classification: operator_only,
      roles: [provider_gateway], router_exposed: true,
      router_location: "^~ /recovery/"}

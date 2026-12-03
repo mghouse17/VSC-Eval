@@ -16,6 +16,7 @@ from voscus.agent_runtime.errors import (
     ExecutionTimedOutError,
 )
 from voscus.capabilities import ActorIdentity
+from voscus.db.errors import HierarchyError, TerminalLifecycleLinkError
 from voscus.db.lifecycle_service import (
     LifecycleNotFoundError,
     LifecycleTransitionError,
@@ -44,6 +45,8 @@ from voscus.routes.support import (
     check_agent_api_key,
     inject_request_id,
     load_json_object_request,
+    hierarchy_conflict_error,
+    read_project_key,
     request_id_error,
     resolve_header_request_id,
 )
@@ -214,7 +217,9 @@ _BUILDERS: dict[GitHubOperation, Callable[[dict[str, Any]], Any]] = {
 
 
 def _project_scope(request_id: str):
-    supplied = request.headers.get("X-Voscus-Project-ID")
+    supplied, header_error = read_project_key(request_id)
+    if header_error is not None:
+        return None, header_error
     try:
         normalized = normalize_project_scope(supplied)
     except ReservedScopeError:
@@ -229,21 +234,22 @@ def _lifecycle_linkage(data: dict[str, Any], agent_id: str, request_id: str):
     run_id = _optional_str(data, "run_id")
     if session_id is None and run_id is None:
         return (None, None, None), None
-    if session_id is None:
-        return None, request_id_error(
-            409, "invalid_lifecycle_transition", "run_id requires session_id", request_id,
-        )
     lifecycle = current_app.config.get("VOSCUS_LIFECYCLE_SERVICE")
     if lifecycle is None:
         return None, request_id_error(
             503, "lifecycle_unavailable", "Lifecycle linkage is unavailable", request_id,
         )
+    project_key, header_error = read_project_key(request_id)
+    if header_error is not None:
+        return None, header_error
     try:
         linkage = lifecycle.resolve_hierarchy(
             agent_id=agent_id,
-            project_scope=request.headers.get("X-Voscus-Project-ID"),
+            project_scope=project_key,
             session_id=session_id, run_id=run_id, require_active=True,
         )
+    except HierarchyError as exc:
+        return None, hierarchy_conflict_error(exc, request_id)
     except (LifecycleNotFoundError, LifecycleTransitionError):
         return None, request_id_error(
             409, "invalid_lifecycle_transition",
@@ -345,6 +351,17 @@ def execute_github_operation():  # pylint: disable=too-many-return-statements,to
         return request_id_error(409, exc.code, exc.message, request_id)
     except ExecutionTimedOutError as exc:
         return request_id_error(504, exc.code, exc.message, request_id)
+    # Raised from domain_store._link_hierarchy inside the gateway service's own
+    # transaction, which is a LATER transaction than the one the route's
+    # resolve_hierarchy check validated in. Neither type is a GitHubGatewayError,
+    # so without these two clauses they escape to app.py's catch-all and surface
+    # as 500 internal_error instead of the 409 they are.
+    except TerminalLifecycleLinkError as exc:
+        return request_id_error(
+            409, exc.code, "The linked lifecycle is not active", request_id,
+        )
+    except HierarchyError as exc:
+        return hierarchy_conflict_error(exc, request_id)
     except GitHubGatewayError as exc:
         return _gateway_error(exc, request_id)
     return jsonify({**result.to_dict(), "request_id": request_id}), 200

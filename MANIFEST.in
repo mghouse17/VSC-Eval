@@ -1,0 +1,6 @@
+# Source distribution for PyPI (voscus-cli). The repository is private: ship
+# only what is needed to build and install the package, plus its PyPI readme
+# and license. setuptools adds tests/ and README.md by default; drop them.
+prune tests
+exclude README.md
+global-exclude *.py[cod] __pycache__

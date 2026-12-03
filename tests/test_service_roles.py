@@ -83,9 +83,19 @@ WORKSPACE_EXECUTOR_ROUTES: frozenset[tuple[str, str]] = HEALTH_ROUTES | frozense
     ("POST", "/sessions"),
     ("GET", "/sessions/<session_id>"),
     ("PATCH", "/sessions/<session_id>"),
+    # The explicit terminal transitions: same credential and scope as the PATCH
+    # above, which they replay against.
+    ("POST", "/sessions/<session_id>/complete"),
+    ("POST", "/sessions/<session_id>/cancel"),
     ("POST", "/sessions/<session_id>/runs"),
     ("GET", "/runs/<run_id>"),
     ("PATCH", "/runs/<run_id>"),
+    # Chunk C agent-scoped list reads. Same credential and the same
+    # agent+Project scope as the lifecycle writes above.
+    ("GET", "/sessions"),
+    ("GET", "/sessions/<session_id>/runs"),
+    ("GET", "/runs"),
+    ("GET", "/actions"),
 })
 
 PROVIDER_GATEWAY_ROUTES: frozenset[tuple[str, str]] = HEALTH_ROUTES | frozenset({
@@ -96,6 +106,20 @@ PROVIDER_GATEWAY_ROUTES: frozenset[tuple[str, str]] = HEALTH_ROUTES | frozenset(
     ("POST", "/approvals/<approval_id>/approve"),
     ("POST", "/approvals/<approval_id>/reject"),
     ("POST", "/approvals/<approval_id>/cancel"),
+    ("POST", "/projects"),
+    ("GET", "/projects"),
+    ("GET", "/projects/<project_id>"),
+    ("GET", "/projects/<project_id>/sessions"),
+    # Chunk C operator list/detail reads. Project-scoped; the read class takes
+    # no agent identifier, so none of these can be widened into an agent query.
+    ("GET", "/projects/<project_id>/runs"),
+    ("GET", "/projects/<project_id>/actions"),
+    ("GET", "/projects/<project_id>/sessions/<session_id>"),
+    ("GET", "/projects/<project_id>/runs/<run_id>"),
+    # Descriptive metadata only; lifecycle state moves through the archive
+    # route, which is one auditable operation rather than a settable field.
+    ("PATCH", "/projects/<project_id>"),
+    ("POST", "/projects/<project_id>/archive"),
     ("GET", "/recovery/operations"),
     ("GET", "/recovery/operations/<reference>"),
     ("GET", "/recovery/operations/<reference>/evidence"),

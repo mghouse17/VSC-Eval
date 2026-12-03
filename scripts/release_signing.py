@@ -57,7 +57,7 @@ def load_contract(path: Path = CONTRACT_PATH) -> dict[str, Any]:  # pylint: disa
     document = _json(path)
     if not isinstance(document, dict) or document.get("schema_version") != 1:
         raise SigningContractError("release-image contract schema_version must be 1")
-    if document.get("repository") != "mghouse17/VoscusMaster":
+    if document.get("repository") != "mghouse17/VSC-Eval":
         raise SigningContractError("release-image contract names the wrong repository")
     if document.get("release_branch") != "master":
         raise SigningContractError("release-image contract names the wrong release branch")

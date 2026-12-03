@@ -25,7 +25,7 @@ from voscus.domain_model.common import (
     RelationshipError,
     compute_request_fingerprint,
 )
-from voscus.domain_model.enums import ActorType, ExecutionStatus
+from voscus.domain_model.enums import ActorType, ExecutionStatus, RunStatus
 from voscus.domain_model.execution import Execution
 from voscus.domain_model.project import Project
 from voscus.domain_model.relationships import (
@@ -57,7 +57,11 @@ def svc(conn):
 def _make_hierarchy(conn):
     project = Project(name="voscus-core")
     session = Session(project_id=project.project_id, actor=ActorRef(actor_type=ActorType.AGENT, actor_id="agent-1"), source="cli")
-    run = Run(project_id=project.project_id, session_id=session.session_id, run_type="agent_task", initiated_by="agent-1")
+    # RUNNING with started_at, matching how SessionRunLifecycleService.start_run
+    # actually creates Runs (docs/phase2-scope.md 7). A default PENDING Run here
+    # described a state no Phase 2 writer produces, and an Action cannot be
+    # linked into one that has not started.
+    run = Run(project_id=project.project_id, session_id=session.session_id, run_type="agent_task", initiated_by="agent-1", status=RunStatus.RUNNING, started_at=datetime.now(UTC))
     with conn:
         ds.insert_project(conn, project)
         ds.insert_session(conn, session)
@@ -215,9 +219,26 @@ def test_decision_action_relationship_fails_before_linking(conn, svc):
 
 
 def test_link_action_hierarchy_rejects_unknown_action_id(conn):
+    """An all-NULL call is a standalone no-op, so the unknown-id path needs a
+    real triple to reach. Phase 2's two-shapes rule makes the former legal by
+    construction rather than an error worth raising."""
+    project, session, run = _make_hierarchy(conn)
     with pytest.raises(DatabaseError):
         with conn:
-            ds.link_action_hierarchy(conn, "no-such-action", project_id=None, session_id=None, run_id=None)
+            ds.link_action_hierarchy(
+                conn, "no-such-action", project_id=project.project_id,
+                session_id=session.session_id, run_id=run.run_id,
+            )
+
+
+def test_link_action_hierarchy_ignores_an_all_null_call(conn):
+    """(NULL, NULL, NULL) means standalone: nothing to write, nothing to fail.
+
+    It returns False without touching the row, so a caller that resolved no
+    hierarchy does not need to branch before calling."""
+    assert ds.link_action_hierarchy(
+        conn, "no-such-action", project_id=None, session_id=None, run_id=None,
+    ) is False
 
 
 def test_synthetic_fixture_db_re_migrates_without_data_loss(tmp_path):
