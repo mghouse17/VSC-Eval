@@ -194,7 +194,14 @@ routes:
   - {method: GET, rule: /approvals, classification: operator_only,
      roles: [provider_gateway], router_exposed: true,
      router_location: "= /approvals"}
-  - {method: GET, rule: "/approvals/<approval_id>", classification: operator_only,
+  # Reading ONE approval is the agent's own control-plane read, so an agent can
+  # wait on the approval its ESCALATE created. The agent key gets only its OWN
+  # approvals (owning Action's agent_id; anything else is a non-disclosing 404)
+  # and only the canonical envelope; an operator key gets the full detail view.
+  # Read-only: every resolution route below stays operator_only.
+  # Contract: docs/approvals.md "Agent read access";
+  # tests/test_decisions_approval_id.py.
+  - {method: GET, rule: "/approvals/<approval_id>", classification: agent_control_plane,
      roles: [provider_gateway], router_exposed: true,
      router_location: "^~ /approvals/"}
   - {method: POST, rule: "/approvals/<approval_id>/approve",

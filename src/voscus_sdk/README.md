@@ -58,9 +58,9 @@ delegates to the canonical resource method below.
 | `runs` | `start / get / complete(…)` — also `client.start_run/complete_run` | `POST /sessions/{id}/runs`, `GET/PATCH /runs/{id}` | **Live** — authenticated child ownership and immutable terminal state |
 | `decisions` | `create(action, *, idempotency_key)` | `POST /decisions` | **Live** — evaluates + persists; caller-owned key required |
 | `decisions` | `evaluate(action)` | `POST /evaluate` | **Live** — preview, no persistence |
-| `decisions` | `request(action, *, idempotency_key, session_id=None, run_id=None, …)` — also `client.request_decision` | `POST /decisions` | **Live** — composes `create`; exposes derived `requires_approval` |
-| `approvals` | `wait(approval_id, *, timeout=300.0, poll_interval=2.0)` — also `client.wait_for_approval` | `GET /approvals/{id}` (bounded poll) | **Live** — named operator credential required |
-| `approvals` | `list / get / approve / reject(…)` | `GET`/`POST /approvals[...]` | **Live** — named operator credential required for authorizing resolution |
+| `decisions` | `request(action, *, idempotency_key, session_id=None, run_id=None, …)` — also `client.request_decision` | `POST /decisions` | **Live** — composes `create`; exposes derived `requires_approval` and, on ESCALATE, `approval_id` |
+| `approvals` | `get(approval_id)` / `wait(approval_id, *, timeout=300.0, poll_interval=2.0)` — also `client.wait_for_approval` | `GET /approvals/{id}` (bounded poll) | **Live** — the agent key reads the agent's **own** approvals (envelope only); an operator key reads any |
+| `approvals` | `list / approve / reject / cancel(…)` | `GET`/`POST /approvals[...]` | **Live** — named operator credential required (`VoscusOperatorClient`) |
 | `executions` | `report_started(*, action_id, decision_id, executor_type, executor_id, idempotency_key, …)` — also `client.report_execution_started` | create → authorize → claim → start | **Live** — caller-owned key required; returns an EXECUTING record carrying its lease |
 | `executions` | `report_result(execution_id, *, lease, status, …)` — also `client.report_execution_result` | `PATCH /executions/{id}` | **Live** — fenced terminal reporting |
 | `executions` | `claim(execution_id, lease_owner=…) / heartbeat(lease)` | `POST /executions/{id}/lease[...]` | **Live** — authenticated remote-worker ownership |
@@ -149,9 +149,9 @@ with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as 
 
     if decision.requires_approval:  # derived: decision is ESCALATE
         try:
-            # The /decisions response carries no approval_id today — supply it
-            # out-of-band. Client timeout (below) is distinct from server EXPIRED.
-            client.wait_for_approval(approval_id, timeout=300.0, poll_interval=2.0)
+            # /decisions returns the approval it created as decision.approval_id.
+            # Client timeout (below) is distinct from server EXPIRED.
+            client.wait_for_approval(decision.approval_id, timeout=300.0, poll_interval=2.0)
         except (VoscusApprovalRejectedError, VoscusApprovalExpiredError,
                 VoscusApprovalCancelledError, VoscusApprovalWaitTimeoutError) as exc:
             client.complete_run(run, status=RunStatus.CANCELLED, summary=str(exc))
@@ -160,9 +160,11 @@ with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as 
 
     # Report execution start (live) — server-confirmed EXECUTING:
     execution = client.report_execution_started(
-        action_id=action_id, decision_id=decision.request_id,
+        action_id=decision.action_id, decision_id=decision.decision_id,
+        approval_id=decision.approval_id,  # None unless the decision escalated
         executor_type="connector", executor_id="gh1",
         external_execution_id="tool-call-123",
+        idempotency_key="exec-tool-call-123",  # reuse it if you retry this call
     )
 
     # Report the terminal result (live) — status must be terminal:
@@ -289,45 +291,41 @@ authoritative response is observed. Supplying a new key after a lost response is
 not a retry; for an Execution it is rejected as `execution_attempt_conflict` when
 the Decision or retry parent already owns its attempt.
 
+## Request safety
+
+Every identifier the SDK places in a URL path (`approval_id`, `execution_id`,
+`session_id`, `run_id`, `project_id`, `operation_ref`, `action_id`) goes through
+`voscus_sdk.identifiers.path_segment`:
+
+- values that can never be an id — non-strings, empty or whitespace-only, `.`,
+  `..`, or containing non-printable characters — raise `VoscusValidationError`
+  **before any network I/O**;
+- everything else is percent-encoded as exactly one path segment, so `/`, `?`,
+  `#` and `..` inside an id cannot change which endpoint an authenticated request
+  reaches (`"../admin/reload-policy"` is sent as `..%2Fadmin%2Freload-policy`).
+
+Ids stay opaque — no format is assumed — and ordinary ids (UUIDs, `sess_…`,
+`gh_…`) are sent unchanged. This matters most when an agent passes along an id it
+read from untrusted text. The client never follows redirects (httpx's default),
+so credentials are not re-sent to a redirect target.
+
 ## Runtime dependency & packaging
 
-**Importing or using `voscus_sdk` requires the SDK dependency set, which currently
-includes `httpx`.** `httpx` is a *runtime* dependency of the SDK — it is needed to
-use the client at all, not just to develop it. The Voscus **server** runtime, by
-contrast, remains httpx-free. "Server requirements stay httpx-free" is therefore
-**not** the same statement as "the SDK has no runtime dependency."
+The SDK ships inside the **`voscus-cli`** distribution (`pip install voscus-cli`),
+together with the `voscus` server package and CLI. `httpx` is a declared runtime
+dependency of that package (`httpx>=0.28.1,<0.29`) and the `py.typed` marker is
+shipped in the wheel, so installed-package type checking works.
 
-In this monorepo the SDK dependency set is provided through
-[`requirements-dev.txt`](../../requirements-dev.txt) (which pins `httpx==0.28.1`).
-**Installing only `requirements.txt` (the server dependencies) does not install the
-SDK's dependencies** — anyone importing `voscus_sdk` must install the SDK/dev set
-as well.
-
-**Future packaging note.** When the SDK is packaged for distribution, `httpx` should
-be declared as a real runtime dependency and the `py.typed` marker shipped inside
-the built package (so *installed-package* type checking, not only source-tree
-checking, sees it). The concrete mechanism is deliberately **left open** here — an
-optional SDK extra inside a combined package vs. a standalone `voscus-sdk`
-distribution. Any snippet below is **illustrative only**; this project has **not**
-chosen between these structures:
-
-```toml
-# Illustrative — NOT a selected packaging model.
-# Combined package with an optional SDK extra:
-[project.optional-dependencies]
-sdk = ["httpx==0.28.1"]
-
-# …or a standalone voscus-sdk distribution:
-# [project]
-# dependencies = ["httpx>=0.28,<0.29"]
-
-# Either way, ship the type marker in the built package:
-[tool.setuptools.package-data]
-voscus_sdk = ["py.typed"]
-```
+The SDK's import boundary is unchanged: it imports only the standard library and
+`httpx`, never `voscus.*`. In a repository checkout, both `requirements.txt` (the
+pinned server set the Docker image installs — the server's outbound transport
+also uses `httpx`) and `requirements-dev.txt` provide it.
 
 ## Notes
 
+- On an ESCALATE decision, `decisions.create` also returns
+  `EvaluationResponse.approval_id`, the pending approval it created; pass it to
+  `approvals.wait`. It is `None` for every other outcome and on `decisions.evaluate`.
 - `decisions.create` (`POST /decisions`) returns the server-assigned
   `EvaluationResponse.action_id` and `EvaluationResponse.decision_id`, so the
   decision → execution handoff needs no out-of-band lookup: pass them straight to

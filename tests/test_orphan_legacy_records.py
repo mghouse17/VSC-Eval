@@ -199,24 +199,36 @@ def test_an_orphaned_execution_stays_readable_to_its_owning_agent(tmp_path):
     )
 
 
-def test_an_orphaned_approval_is_reachable_only_through_the_admin_paths():
-    """There is no agent Approval read path at all -- every /approvals route is
-    admin-authorized -- so an orphaned Approval's visibility is an operator
-    question, never an agent one."""
+def test_an_orphaned_approval_follows_action_ownership_like_an_orphaned_execution():
+    """The one agent Approval read path (GET /approvals/{id}, own approvals only)
+    authorizes against the owning **Action's agent_id**, exactly as
+    GET /executions/{id} does -- so, like the orphaned execution above, an
+    orphaned Approval is readable by its owning agent and by no other agent.
+    Everything else on /approvals (the listing, and every resolution) stays an
+    operator question, orphan or not. Contract: docs/approvals.md "Agent read
+    access"."""
     app = _app()
     client = app.test_client()
     conn = app.config["VOSCUS_DB_SERVICE"].connection
-    _standalone_decision(client, tag="appr", escalating=True)
+    created = _standalone_decision(client, tag="appr", escalating=True)
     approval_id = conn.execute(
         "SELECT escalation_id FROM escalations LIMIT 1"
     ).fetchone()[0]
+    assert created["approval_id"] == approval_id
 
     assert client.get(f"/approvals/{approval_id}", headers=_admin()).status_code == 200
     assert client.get("/approvals", headers=_admin()).status_code == 200
 
-    # An agent credential is not an approval credential, orphan or not.
-    for headers in (_headers("a1"), _headers("a2", key="key-2")):
-        denied = client.get(f"/approvals/{approval_id}", headers=headers)
+    owner = client.get(f"/approvals/{approval_id}", headers=_headers("a1"))
+    assert owner.status_code == 200, owner.get_json()
+    assert "history" not in owner.get_json(), "agents get the envelope, never the detail"
+
+    stranger = client.get(f"/approvals/{approval_id}", headers=_headers("a2", key="key-2"))
+    assert stranger.status_code == 404, stranger.get_json()
+
+    # The listing is not an agent read path for anyone.
+    for headers in (_headers("l1"), _headers("l2", key="key-2")):
+        denied = client.get("/approvals", headers=headers)
         assert denied.status_code in (401, 403), denied.get_json()
 
 

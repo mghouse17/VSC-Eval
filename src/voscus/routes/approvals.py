@@ -42,6 +42,7 @@ from voscus.db.store import DatabaseError
 from voscus.domain_model.common import DomainModelError, format_utc, parse_timestamp
 from voscus.routes.support import (
     authorize_admin,
+    check_agent_api_key,
     inject_request_id,
     load_json_object_request,
     request_id_error,
@@ -285,11 +286,66 @@ def list_approvals_route():  # pylint: disable=too-many-return-statements,too-ma
     return jsonify(body), 200
 
 
+def _presents_agent_credential() -> bool:
+    return bool(request.headers.get("Authorization") or request.headers.get("X-Voscus-API-Key"))
+
+
+def _get_approval_for_agent(approval_id: str, request_id: str):
+    """Agent read of ONE approval: only its own, only the canonical envelope.
+
+    Lets an agent wait on the approval its ESCALATE created (`approval_id` from
+    POST /decisions) without operator credentials. Least privilege:
+    - ownership is the approval's Action's agent (`actions.agent_id`), the same
+      link the executions routes use;
+    - non-disclosing: another agent's approval and an unknown id both answer
+      404 approval_not_found, so an agent cannot probe for other approvals;
+    - the response is the canonical approval envelope (projected `status` plus
+      the `expiration` block) -- never the operator detail view (review
+      history, human summary, risk internals).
+    Read-only: list, approve, reject and cancel stay operator-only.
+    """
+    # Deferred like _ok_approval's import of the same module.
+    # pylint: disable-next=import-outside-toplevel
+    from voscus.db.domain_store import load_approval, load_canonical_action
+
+    auth = check_agent_api_key()
+    if auth.error is not None:
+        return inject_request_id(auth.error, request_id)
+    assert auth.principal is not None
+    svc, svc_err = _service(request_id)
+    if svc_err is not None:
+        return svc_err
+    now = datetime.now(timezone.utc)
+    try:
+        approval = load_approval(svc.connection, approval_id)
+        action = (
+            load_canonical_action(svc.connection, approval.action_id)
+            if approval is not None else None
+        )
+    except (DatabaseError, DomainModelError, sqlite3.Error):
+        _log.error("voscus.approvals.get_failed", extra={"request_id": request_id})
+        return request_id_error(500, "internal_error", "An internal error occurred", request_id)
+    if approval is None or action is None or action.actor.actor_id != auth.principal.id:
+        return request_id_error(404, "approval_not_found", "Approval not found", request_id)
+    body = approval.to_dict()
+    body["status"] = effective_status(approval.status.value, approval.expires_at, now=now)
+    body["expiration"] = expiration_fields(
+        status=approval.status.value, created_at=approval.requested_at,
+        expires_at=approval.expires_at, now=now,
+    )
+    body["request_id"] = request_id
+    return jsonify(body), 200
+
+
 @approvals_blueprint.get("/approvals/<approval_id>")
 def get_approval_route(approval_id: str):  # pylint: disable=too-many-return-statements
     request_id, _present, rid_error = resolve_header_request_id()
     if rid_error is not None:
         return rid_error
+    # An operator key always takes the operator path (unchanged). Only a request
+    # carrying NO admin key but an agent credential takes the agent path.
+    if not request.headers.get("X-Voscus-Admin-Key") and _presents_agent_credential():
+        return _get_approval_for_agent(approval_id, request_id)
     _principal, auth_error = _authorize()
     if auth_error is not None:
         return inject_request_id(auth_error, request_id)

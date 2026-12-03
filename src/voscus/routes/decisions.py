@@ -443,7 +443,7 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
                     agent_id=auth_result.principal.id, project_scope=project_scope,
                     session_id=session_id, run_id=run_id, require_active=True,
                 )
-            action_id, decision_id, _escalation_id = svc.persist_evaluation(
+            action_id, decision_id, escalation_id = svc.persist_evaluation(
                 action=action,
                 evaluation=result,
                 request_id=request_id,
@@ -465,6 +465,11 @@ def create_decision():  # pylint: disable=too-many-return-statements,too-many-lo
             response_body = result.to_dict()
             response_body["action_id"] = action_id
             response_body["decision_id"] = decision_id
+            # The pending approval this ESCALATE created (None for every other
+            # outcome), straight from the same persist result -- so an agent can
+            # wait on its own approval without an out-of-band lookup. Set before
+            # the ledger stores the body, so an idempotent replay returns it too.
+            response_body["approval_id"] = escalation_id
             response_body["request_id"] = request_id
             if ledger_row is not None:
                 _finalize_ledger(

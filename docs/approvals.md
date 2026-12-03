@@ -58,7 +58,9 @@ terminal transitions; a repeat resolution is handled by the idempotency rules be
 ## Endpoints
 
 All endpoints require operator authentication via the `X-Voscus-Admin-Key` header and
-carry a `request_id` (echoing `X-Request-ID` when supplied).
+carry a `request_id` (echoing `X-Request-ID` when supplied) — with one read-only
+exception: an agent may read **its own** approval with `GET /approvals/{id}` (see
+[Agent read access](#agent-read-access)).
 
 | Method | Path | Purpose |
 | ------ | ---- | ------- |
@@ -121,6 +123,30 @@ by one page and repeated by the next.
 
 Returns the full governance detail (see below) or `404 approval_not_found`. Carries
 `approval_schema_version = 1` so future fields stay backwards-compatible.
+
+#### Agent read access
+
+So an agent can wait on the approval its `ESCALATE` created (`approval_id` in the
+`POST /decisions` response), `GET /approvals/{id}` also accepts the **agent** key
+(`Authorization: Bearer <key>` or `X-Voscus-API-Key`) when no `X-Voscus-Admin-Key` is
+sent. It is deliberately narrow:
+
+- **Own approvals only.** Ownership is the approval's Action's agent
+  (`actions.agent_id`), the same link the executions routes use.
+- **Non-disclosing.** Another agent's approval and an unknown id both return the
+  identical `404 approval_not_found`, so an agent cannot probe for approvals.
+- **Envelope, not the detail view.** The agent gets the canonical approval envelope
+  (`approval_id`, `decision_id`, `action_id`, `status` — expiry-projected —
+  `reviewer`, `review_outcome`, `reason`, `conditions`, timestamps, `metadata`) plus the
+  `expiration` block. Never the operator detail: no `history`, `human_summary`,
+  `technical_details`, `requesting_agent`, `decision_context` or `risk_dimensions`.
+- **Read-only.** Listing, approving, rejecting and cancelling stay operator-only; an
+  agent key there gets `401 missing_admin_key`. An agent can never resolve its own
+  approval.
+- If `X-Voscus-Admin-Key` is present the operator path is used, unchanged, whatever
+  else is sent. A wrong agent key is `403 invalid_api_key`.
+
+Enforced by `tests/test_decisions_approval_id.py`.
 
 ### `POST /approvals/{id}/approve|reject|cancel`
 
@@ -255,7 +281,8 @@ variable values, `payload.requested` content, or stack traces. Connector-observe
 are drawn from an explicit allowlist (the observer layer already guarantees they carry
 no secret material); repository identifiers are drawn from a conservative key allowlist;
 the agent-controlled `session_objective` is bounded and treated as untrusted display
-text. Operator authentication is required for every endpoint.
+text. Operator authentication is required for every endpoint, except the agent's
+read-only, own-approval envelope described in [Agent read access](#agent-read-access).
 
 ## SDK
 

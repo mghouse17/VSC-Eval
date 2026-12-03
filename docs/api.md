@@ -538,16 +538,20 @@ Because `/decisions` persists, its 200 response additionally carries the
 server-assigned identifiers of the stored records:
 
 ```json
-{ "decision": "ALLOW", "…": "…", "action_id": "<uuid>", "decision_id": "<uuid>",
-  "request_id": "req_…" }
+{ "decision": "ESCALATE", "…": "…", "action_id": "<uuid>", "decision_id": "<uuid>",
+  "approval_id": "<uuid>", "request_id": "req_…" }
 ```
 
-`action_id` and `decision_id` are taken directly from the persist result (never
-re-queried or fabricated) and are returned for **every** outcome
-(ALLOW/WARN/ESCALATE/BLOCK). Use them to create an execution
-(`POST /actions/{action_id}/executions`) without any out-of-band lookup.
+`action_id`, `decision_id` and `approval_id` are taken directly from the persist
+result (never re-queried or fabricated) and are returned for **every** outcome
+(ALLOW/WARN/ESCALATE/BLOCK). `approval_id` is the pending approval an
+`ESCALATE` decision created and is `null` for every other outcome — it is
+non-null **if and only if** `decision` is `ESCALATE`. Poll it with
+`GET /approvals/{approval_id}` (the SDK's `approvals.wait`) and use `action_id`
+to create an execution (`POST /actions/{action_id}/executions`) without any
+out-of-band lookup. An idempotent replay returns the same identifiers.
 `/evaluate` responses do **not** include these fields (nothing is persisted, so
-there is no `decision_id`).
+there is no `decision_id` or approval).
 
 ---
 
