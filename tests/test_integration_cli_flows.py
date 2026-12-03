@@ -90,6 +90,7 @@ def _approval_api(db_path, monkeypatch):
         VOSCUS_POLICY_PATH = INTEGRATION_POLICY_PATH
         VOSCUS_OPERATOR_KEYS = {"operator-key": "operator-alice"}
         VOSCUS_ADMIN_KEY = None
+        VOSCUS_CURSOR_SIGNING_KEY = "test-cursor-signing-key-32-bytes!"
 
     client = create_app(_Config).test_client()
 

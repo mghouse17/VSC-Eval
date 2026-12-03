@@ -16,6 +16,12 @@
     "project_id": { "type": ["string", "null"], "format": "uuid" },
     "session_id": { "type": ["string", "null"], "format": "uuid" },
     "run_id": { "type": ["string", "null"], "format": "uuid" },
+    "initiated_by": {
+      "type": ["string", "null"],
+      "enum": ["agent", "operator", "policy_system", "recovery_system",
+               "connector", "external_api", null],
+      "description": "Origin CATEGORY of the action, not actor identity (that is actor.actor_id). Optional and additive under the 1.x policy; null means origin not recorded. null is a member of the enum because to_dict() always emits the key. See docs/phase2-scope.md 10.4."
+    },
     "actor": {
       "type": "object",
       "additionalProperties": false,

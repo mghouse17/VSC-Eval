@@ -29,6 +29,8 @@ from voscus.github_gateway.auth import GitHubCredential
 from voscus.github_gateway.client import GitHubClient
 from voscus.github_gateway.recovery import GitHubEvidenceVerifier
 from tests.github_gateway_support import FakeTransport, make_config
+from tests.hierarchy_support import legacy_hierarchy_writes
+from tests.project_provisioning import provision_project
 
 
 class RecoveryConfig(Config):
@@ -301,21 +303,36 @@ def test_github_external_scope_is_distinct_from_canonical_execution_project():
     app = create_app(RecoveryConfig)
     db = app.config["VOSCUS_DB_SERVICE"]
     executions = app.config["VOSCUS_EXECUTION_SERVICE"]
-    project = Project(name="canonical-lifecycle-project")
+    # A real Session and Run: Phase 2 permits no partial linkage, and this test
+    # needs the action to carry a canonical project to contrast with the
+    # gateway's scope string.
+    conn = db.connection
+    provision_project(conn, project_key="canonical-lifecycle", agent_ids=("agent-1",))
+    lifecycle = SessionRunLifecycleService(conn)
+    with conn:
+        session, _ = lifecycle.start_session(
+            agent_id="agent-1", project_scope="canonical-lifecycle",
+            agent_name="agent", metadata={}, operation_key="external-scope-session",
+        )
+        run, _ = lifecycle.start_run(
+            session.session_id, agent_id="agent-1", project_scope="canonical-lifecycle",
+            objective="external scope", metadata={},
+            operation_key="external-scope-run",
+        )
+    project = SimpleNamespace(project_id=session.project_id)
     action = make_action(id=uuid4(), agent_id="agent-1")
     evaluation = evaluate_action(action=action, policy_set=make_policy_set())
     action_id, decision_id, _ = db.persist_evaluation(
         action, evaluation, request_id="seed-external-scope"
     )
-    with db.connection:
-        domain_store.insert_project(db.connection, project)
+    with conn:
         domain_store.link_action_hierarchy(
-            db.connection, action_id, project_id=project.project_id,
-            session_id=None, run_id=None,
+            conn, action_id, project_id=session.project_id,
+            session_id=session.session_id, run_id=run.run_id,
         )
         domain_store.link_decision_hierarchy(
-            db.connection, decision_id, project_id=project.project_id,
-            session_id=None, run_id=None,
+            conn, decision_id, project_id=session.project_id,
+            session_id=session.session_id, run_id=run.run_id,
         )
     execution = executions.create_execution(
         action_id=action_id, decision_id=decision_id,
@@ -367,6 +384,8 @@ def _seed_scoped_lifecycle(app, *, agent_id="agent-1", scope="scoped-project", k
     db = app.config["VOSCUS_DB_SERVICE"]
     executions = app.config["VOSCUS_EXECUTION_SERVICE"]
     conn = db.connection
+    # Phase 2 requires the Project to exist before the agent presents its key.
+    provision_project(conn, project_key=scope, agent_ids=(agent_id,))
     lifecycle = SessionRunLifecycleService(conn)
     with conn:
         session, _ = lifecycle.start_session(
@@ -598,7 +617,13 @@ def test_one_broken_link_hides_the_scoped_row_from_inspect_and_resolve(descripti
     conn = app.config["VOSCUS_DB_SERVICE"].connection
     with conn:
         domain_store.insert_project(conn, other)
-        _OPERATOR_NEGATIVES[description](conn, seeded, other.project_id)
+        # Migration 033 makes most of these shapes unwritable. The point of this
+        # test is unchanged and still worth proving: IF such a row exists — from
+        # a pre-033 database or out-of-band damage — the operator read path must
+        # refuse it. The write guard and the read guard are independent
+        # defenses, so the read one keeps its own coverage.
+        with legacy_hierarchy_writes(conn):
+            _OPERATOR_NEGATIVES[description](conn, seeded, other.project_id)
 
     headers = _headers(project=seeded.scope)
     reference = recovery_reference(seeded.row)
@@ -648,17 +673,35 @@ def test_legacy_uuid_valued_scope_remains_operator_recoverable():
     app = create_app(RecoveryConfig)
     db = app.config["VOSCUS_DB_SERVICE"]
     executions = app.config["VOSCUS_EXECUTION_SERVICE"]
-    project = Project(name="pre-024-lifecycle-project")
+    # Fully linked, because Phase 2 has no partial shape. What makes this row
+    # "legacy" is the gateway scope being a UUID (below), not the action's
+    # linkage, so the test's subject is untouched.
+    conn = db.connection
+    provision_project(conn, project_key="pre-024-lifecycle", agent_ids=("agent-1",))
+    lifecycle = SessionRunLifecycleService(conn)
+    with conn:
+        session, _ = lifecycle.start_session(
+            agent_id="agent-1", project_scope="pre-024-lifecycle",
+            agent_name="agent", metadata={}, operation_key="legacy-scope-session",
+        )
+        run, _ = lifecycle.start_run(
+            session.session_id, agent_id="agent-1", project_scope="pre-024-lifecycle",
+            objective="legacy scope", metadata={}, operation_key="legacy-scope-run",
+        )
+    project = SimpleNamespace(project_id=session.project_id)
     action = make_action(id=uuid4(), agent_id="agent-1")
     evaluation = evaluate_action(action=action, policy_set=make_policy_set())
     action_id, decision_id, _ = db.persist_evaluation(
         action, evaluation, request_id="seed-legacy-scope"
     )
-    with db.connection:
-        domain_store.insert_project(db.connection, project)
+    with conn:
         domain_store.link_action_hierarchy(
-            db.connection, action_id, project_id=project.project_id,
-            session_id=None, run_id=None,
+            conn, action_id, project_id=session.project_id,
+            session_id=session.session_id, run_id=run.run_id,
+        )
+        domain_store.link_decision_hierarchy(
+            conn, decision_id, project_id=session.project_id,
+            session_id=session.session_id, run_id=run.run_id,
         )
     execution = executions.create_execution(
         action_id=action_id, decision_id=decision_id,
@@ -1142,3 +1185,72 @@ def test_resolve_rolls_back_execution_if_ledger_finalization_fails(monkeypatch):
     assert conn.execute(
         "SELECT status FROM operation_ledger WHERE execution_id = ?", (row.execution_id,)
     ).fetchone()[0] == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Query cost (Chunk C)
+# ---------------------------------------------------------------------------
+
+def test_the_recovery_listing_scans_each_ledger_once(tmp_path):
+    """The re-scan is gone: one ledger listing per ledger, not one per row.
+
+    The list path used to filter results through `_candidate`, which turns an
+    opaque reference back into a row by re-running
+    `list_recovery_candidates(limit=1000)` and scanning it linearly -- so every
+    returned row triggered a full ledger scan to rediscover itself. A 100-row
+    page cost ~100 full scans.
+
+    **The narrower claim is deliberate.** This asserts the ledger scan is
+    constant, not that the whole endpoint is. Per-row link validation (action,
+    execution, and the session/run agreement it cascades into) still costs a few
+    indexed point lookups per result. Batching those means restructuring four
+    validators on a Phase 1 surface, which is out of this chunk's scope and is
+    recorded as an outstanding item rather than claimed.
+    """
+    from tests.query_count_support import count_queries  # noqa: PLC0415
+
+    app = create_app(RecoveryConfig)
+    for index in range(6):
+        _seed_unknown(app, key=f"cost-key-{index}")
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+    client = app.test_client()
+
+    def _ledger_scans(limit):
+        _response, log = count_queries(
+            conn,
+            lambda: client.get(f"/recovery/operations?limit={limit}", headers=_headers()),
+        )
+        return len([sql for sql in log if "FROM operation_ledger" in sql])
+
+    one, many = _ledger_scans(1), _ledger_scans(6)
+
+    assert one == many, (
+        f"the ledger was scanned {one} time(s) for one row and {many} for six; "
+        "the per-row re-resolution is back"
+    )
+
+
+def test_the_recovery_listing_still_returns_the_same_rows(tmp_path):
+    """Cheaper must not mean different: the visibility predicate is unchanged."""
+    app = create_app(RecoveryConfig)
+    for index in range(3):
+        _seed_unknown(app, key=f"same-key-{index}")
+
+    payload = app.test_client().get(
+        "/recovery/operations?limit=100", headers=_headers(),
+    ).get_json()
+
+    assert len(payload["operations"]) == 3
+
+
+def test_the_recovery_listing_still_hides_another_agents_rows(tmp_path):
+    """The ownership predicate survived the split."""
+    app = create_app(RecoveryConfig)
+    _seed_unknown(app, agent_id="agent-1", key="mine-key")
+    _seed_unknown(app, agent_id="agent-2", key="theirs-key")
+
+    payload = app.test_client().get(
+        "/recovery/operations?limit=100", headers=_headers(agent_key="agent-one-key"),
+    ).get_json()
+
+    assert len(payload["operations"]) == 1

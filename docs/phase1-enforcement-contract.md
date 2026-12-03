@@ -96,6 +96,13 @@ The router serves both the agent and the host operator. Port separation would bu
 the agent can reach any port nginx listens on. `tests/test_router_contract.py` therefore asserts the
 agent's key is rejected on **every** operator route, presenting it in both header positions.
 
+`GET /approvals/<approval_id>` is classified `agent_control_plane`, not `operator_only`: an agent
+reads **its own** approval there (owning Action's `agent_id`; any other id is a non-disclosing 404)
+to wait on the approval its `ESCALATE` created, and receives only the canonical envelope, while an
+operator key still receives the full detail view. Listing and every resolution route (`approve`,
+`reject`, `cancel`) remain `operator_only` and keep the rejection guarantee above, so an agent can
+never resolve an approval. See [`approvals.md`](approvals.md#agent-read-access).
+
 `tests/test_router_contract.py` also compares the config's locations against the catalog's projected
 `router_location` set in both directions, and runs nginx's own location-selection algorithm over
 every catalogued route — so a denied route cannot be reachable through some *other* location's

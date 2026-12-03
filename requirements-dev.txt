@@ -4,11 +4,8 @@ pytest==8.2.2
 pytest-cov==5.0.0
 pylint==3.2.6
 jsonschema==4.23.0
-# httpx is the RUNTIME dependency of voscus_sdk (src/voscus_sdk): it is required
-# to import or use the SDK at all, not merely to develop/test it. It lives here
-# rather than in requirements.txt because the Voscus SERVER runtime never imports
-# httpx and stays httpx-free. Consequence: installing ONLY requirements.txt does
-# NOT install the SDK's dependencies — anyone using voscus_sdk must install this
-# dev/SDK dependency set too. When the SDK is eventually packaged/distributed,
-# httpx becomes a declared runtime dependency in that package's own metadata.
+# httpx is a RUNTIME dependency of both voscus_sdk and the server's outbound
+# transport (voscus.transport), so requirements.txt (included above) already pins
+# it and the published package (pyproject.toml) declares it. Listed again here
+# only so the SDK's requirement stays visible next to the dev tooling.
 httpx==0.28.1

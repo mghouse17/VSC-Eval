@@ -9,6 +9,7 @@ from voscus_sdk.resources.executions import Executions
 from voscus_sdk.resources.github import GitHubOperations
 from voscus_sdk.resources.guarded import FilesystemOperations, GitOperations, ShellOperations
 from voscus_sdk.resources.runs import RunsResource
+from voscus_sdk.resources.projects import ProjectsResource
 from voscus_sdk.resources.recovery import RecoveryOperations
 from voscus_sdk.resources.sessions import SessionsResource
 
@@ -23,5 +24,6 @@ __all__ = [
     "GitOperations",
     "SessionsResource",
     "RunsResource",
+    "ProjectsResource",
     "RecoveryOperations",
 ]

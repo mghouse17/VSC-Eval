@@ -287,6 +287,16 @@ class Config:
     # required or GuardedShellConfig init fails closed. Never emitted.
     VOSCUS_SHELL_HMAC_KEY = _secret_from_env("VOSCUS_SHELL_HMAC_KEY")
 
+    # --- Read-model pagination --------------------------------------------------
+    # Signing key for opaque list cursors. No default, and no unsigned fallback:
+    # a cursor may carry a pinned `as_of` instant that decides whether an Approval
+    # reads as pending or expired, so an editable payload would change domain
+    # output rather than merely a scroll position. Unset makes CURSOR-MODE requests
+    # fail closed (503); legacy offset pagination is unaffected. Must be stable
+    # across restarts and workers, or in-flight cursors stop verifying. >=32 bytes,
+    # enforced in voscus.db.cursor.resolve_signing_key. Never emitted.
+    VOSCUS_CURSOR_SIGNING_KEY = _secret_from_env("VOSCUS_CURSOR_SIGNING_KEY")
+
     # --- Guarded git capability -------------------------------------------------
     # Reuses VOSCUS_WORKSPACE_ROOT. Unset workspace root => capability unavailable.
     VOSCUS_GIT_POLICY_PATH = os.getenv(

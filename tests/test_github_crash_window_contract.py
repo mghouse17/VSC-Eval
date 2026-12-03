@@ -29,6 +29,7 @@ from scripts.release_evidence_manifest import (
     GITHUB_CRASH_OPERATIONS,
     GITHUB_CRASH_WINDOWS,
 )
+from tests.hierarchy_support import legacy_hierarchy_writes
 from tests.github_crash_matrix_support import (
     AGENT_NAME,
     CASES,
@@ -834,9 +835,11 @@ def scoped_unknown(tmp_path_factory) -> _ScopedUnknown:
     try:
         life = start_lifecycle(
             server.base_url, _SCOPED_PROJECT, key_prefix=_SCOPED_KEY,
+            db_path=server.db_path,
         )
         other = start_lifecycle(
             server.base_url, _OTHER_PROJECT, key_prefix=f"{_SCOPED_KEY}-other",
+            db_path=server.db_path,
         )
         server.store.update(lose_response=True)
         with pytest.raises(VoscusError):
@@ -1178,8 +1181,14 @@ def test_one_broken_link_makes_the_scoped_row_ineligible(
     calls_before = len(store.calls())
     connection = open_db(db_path)
     try:
-        with connection:
-            _NEGATIVES[description](connection, scoped_unknown)
+        # Migration 033 makes most of these shapes unwritable. The claim under
+        # test is unchanged and still worth proving: IF such a row exists — from
+        # a pre-033 database or out-of-band damage — the reconciler must refuse
+        # it. The write guard and the read guard are independent defenses, so
+        # blocking the write must not silently retire the read one.
+        with legacy_hierarchy_writes(connection):
+            with connection:
+                _NEGATIVES[description](connection, scoped_unknown)
 
         result = _reconciler(connection, provider_root).run_once()
         assert result.evidence_scanned == 0, (description, result)

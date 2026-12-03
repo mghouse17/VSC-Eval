@@ -122,6 +122,10 @@ class EvaluationResponse:  # pylint: disable=too-many-instance-attributes
     # no persistence). Use them to create an execution without any out-of-band lookup.
     action_id: str | None = None
     decision_id: str | None = None
+    # The pending approval an ESCALATE decision created on ``POST /decisions``;
+    # ``None`` for every other outcome and on ``POST /evaluate``. Pass it to
+    # ``approvals.wait`` to block until a human resolves it.
+    approval_id: str | None = None
 
     @classmethod
     def from_response(cls, body: Any, *, meta: ResponseMeta) -> "EvaluationResponse":
@@ -148,6 +152,7 @@ class EvaluationResponse:  # pylint: disable=too-many-instance-attributes
             meta=meta,
             action_id=data.get("action_id"),
             decision_id=data.get("decision_id"),
+            approval_id=data.get("approval_id"),
         )
 
     @property
@@ -157,9 +162,9 @@ class EvaluationResponse:  # pylint: disable=too-many-instance-attributes
         A **derived, read-only convenience** accessor over the server's own decision
         — computed solely as ``decision is DecisionOutcome.ESCALATE``. It is never
         serialized, transmitted, or persisted, and is not part of the server
-        contract; the SDK never recomputes policy. Note the ``/decisions`` response
-        carries no ``approval_id``, so the caller must supply one to
-        ``wait_for_approval`` out-of-band.
+        contract; the SDK never recomputes policy. On ``/decisions`` an ESCALATE
+        response also carries the created ``approval_id`` to pass to
+        ``approvals.wait`` / ``wait_for_approval``.
         """
         return self.decision is DecisionOutcome.ESCALATE
 

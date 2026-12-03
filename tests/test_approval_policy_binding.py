@@ -58,8 +58,10 @@ def _escalate_decision():
     )
 
 
-def _escalated(conn: sqlite3.Connection, *, policy_version: str | None = _POLICY):
+def _escalated(conn: sqlite3.Connection, *, policy_version: str | None = _POLICY,
+               created_at: str | None = None, expires_at: str | None = None):
     """Persist an action/decision/escalation and approve it. Returns the ids."""
+    from tests.approvals_support import record_escalation_at  # noqa: PLC0415
     from tests.factories import make_action  # noqa: PLC0415
     from voscus.db.store import (  # noqa: PLC0415
         create_escalation, record_action, record_decision,
@@ -68,10 +70,16 @@ def _escalated(conn: sqlite3.Connection, *, policy_version: str | None = _POLICY
     with conn:
         action_id = record_action(conn, make_action())
         decision_id = record_decision(conn, action_id, _escalate_decision())
-        approval_id = create_escalation(
-            conn, decision_id, role="admin", urgency="medium",
-            policy_version=policy_version,
-        )
+        if created_at is None:
+            approval_id = create_escalation(
+                conn, decision_id, role="admin", urgency="medium",
+                policy_version=policy_version,
+            )
+        else:
+            approval_id = record_escalation_at(
+                conn, decision_id, created_at=created_at, expires_at=expires_at,
+                role="admin", urgency="medium", policy_version=policy_version,
+            )
     approve(conn, approval_id)
     return action_id, decision_id, approval_id
 
@@ -191,16 +199,26 @@ def test_expired_approval_still_refused_under_a_matching_policy(conn):
     Pinning one specific exception here would make the test fail the day the
     defence-in-depth ordering changes, without anything actually regressing.
     """
-    action_id, decision_id, approval_id = _escalated(conn)
-    # created_at must move too: the Approval model rejects expires_at earlier
-    # than requested_at, and that validation fires before consumption is reached.
+    # Recorded as raised two hours ago with a deadline an hour ago. The Approval
+    # model rejects expires_at earlier than requested_at, and migration 041 makes
+    # created_at immutable, so this has to be the row's history rather than an
+    # edit applied to a fresh one.
+    # The real sequence, in order: raised two hours ago with a deadline still
+    # ahead of it, approved while valid, and only then overtaken by its deadline.
+    # created_at is immutable (migration 041) so it is *recorded* in the past;
+    # expires_at stays writable, and moving it to an hour ago still satisfies
+    # expires_at >= created_at. Creating it already-expired would instead fail at
+    # the approve step, which is not what this test is about.
     created = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
     expired = (datetime.now(UTC) - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+    still_valid = (datetime.now(UTC) + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+    action_id, decision_id, approval_id = _escalated(
+        conn, created_at=created, expires_at=still_valid,
+    )
     with conn:
         conn.execute(
-            "UPDATE escalations SET created_at = ?, expires_at = ? "
-            "WHERE escalation_id = ?",
-            (created, expired, approval_id),
+            "UPDATE escalations SET expires_at = ? WHERE escalation_id = ?",
+            (expired, approval_id),
         )
     from voscus.approvals.authorization import (  # noqa: PLC0415
         ApprovalExpiredForAuthorizationError,

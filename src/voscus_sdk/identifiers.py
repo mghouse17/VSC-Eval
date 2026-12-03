@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import time
 import uuid
+from urllib.parse import quote
 
 from voscus_sdk.exceptions import VoscusValidationError
 
@@ -29,6 +30,7 @@ __all__ = [
     "generate_request_id",
     "generate_idempotency_key",
     "require_idempotency_key",
+    "path_segment",
     "REQUEST_ID_PREFIX",
     "IDEMPOTENCY_KEY_PREFIX",
 ]
@@ -89,3 +91,21 @@ def require_idempotency_key(value: object) -> str:
             "idempotency_key must be printable ASCII at most 256 characters"
         )
     return key
+
+
+def path_segment(value: object, *, field: str) -> str:
+    """Return a server identifier encoded as exactly ONE URL path segment.
+
+    Identifiers are opaque server-minted strings, so no format is assumed;
+    only values that can never be an identifier are refused, before any
+    network I/O: non-strings, empty/whitespace-only, ``.``/``..`` and anything
+    non-printable. Everything else is percent-encoded with no safe characters,
+    so an identifier can never add path segments, a query or a fragment — an
+    id such as ``"../admin/reload-policy"`` cannot retarget an authenticated
+    request to a different endpoint. Ordinary ids (UUIDs, ``sess_…``,
+    ``gh_…``) contain only unreserved characters and are sent unchanged.
+    """
+    if (not isinstance(value, str) or not value.strip()
+            or value in {".", ".."} or not value.isprintable()):
+        raise VoscusValidationError(f"{field} must be a non-empty identifier string")
+    return quote(value, safe="")

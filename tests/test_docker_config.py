@@ -566,7 +566,10 @@ def fixture_docker_ctx(tmp_path_factory):
         "VOSCUS_ADMIN_KEY=\n"
         f"VOSCUS_OPERATOR_KEYS={_TEST_OPERATOR_ID}={_TEST_OPERATOR_KEY}\n"
         "VOSCUS_AGENT_KEYS=\n"
-        "VOSCUS_GITHUB_WEBHOOK_SECRET=\n",
+        "VOSCUS_GITHUB_WEBHOOK_SECRET=\n"
+        # Required for cursor pagination: GET /approvals is cursor-only, so an
+        # unset key makes it 503 rather than serve a page it cannot continue.
+        "VOSCUS_CURSOR_SIGNING_KEY=docker-test-cursor-signing-key-32b\n",
         encoding="utf-8",
     )
     return {

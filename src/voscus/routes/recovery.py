@@ -33,6 +33,7 @@ from voscus.db.operation_ledger import (
     recovery_reference,
     transition,
 )
+from voscus.db.project_service import ProjectNotFoundError, ProjectService
 from voscus.db.store import append_audit_event
 from voscus.db.txn import owned_transaction
 from voscus.domain_model.enums import ExecutionStatus
@@ -43,6 +44,7 @@ from voscus.routes.support import (
     check_agent_api_key,
     inject_request_id,
     load_json_object_request,
+    read_project_key,
     request_id_error,
     resolve_header_request_id,
 )
@@ -86,7 +88,9 @@ def _services(request_id: str):
 
 
 def _project_scope(request_id: str):
-    supplied = request.headers.get("X-Voscus-Project-ID")
+    supplied, header_error = read_project_key(request_id)
+    if header_error is not None:
+        return None, header_error
     try:
         return normalize_project_scope(supplied), None
     except ReservedScopeError:
@@ -143,19 +147,13 @@ def _serialize_github(row: github_ledger.LedgerRow) -> dict[str, Any]:
 
 
 def _bridged_project(conn, principal_id: str, project_scope: str) -> str | None:
-    """The lifecycle project UUID an authenticated (agent, scope) maps to.
-
-    ``api_project_scopes`` (migration 026) is the only sanctioned crossing
-    between the two namespaces, written on the real request path by
-    ``SessionRunLifecycleService._project_id``. It is created lazily on an
-    agent's first session for a scope, so a missing row is normal.
-    """
-    row = conn.execute(
-        "SELECT project_id FROM api_project_scopes "
-        "WHERE agent_id = ? AND project_scope = ?",
-        (principal_id, project_scope),
-    ).fetchone()
-    return row[0] if row is not None else None
+    """Resolve through the same canonical repository as lifecycle requests."""
+    try:
+        return ProjectService(conn).resolve_key_for_agent(
+            project_key=project_scope, agent_id=principal_id,
+        )
+    except ProjectNotFoundError:
+        return None
 
 
 def _project_link_is_compatible(conn, principal_id, project_scope, execution) -> bool:
@@ -240,13 +238,16 @@ def _execution_link_is_valid(conn, principal_id, project_scope, row, action) -> 
     )
 
 
-def _candidate(conn, principal_id: str, project_id: str, reference: str):
-    row = find_recovery_candidate(
-        conn, principal_id=principal_id, project_id=project_id,
-        reference=reference,
-    )
-    if row is None:
-        return None
+def _candidate_is_visible(conn, principal_id: str, project_id: str, row) -> bool:
+    """Whether this ledger row may be shown to ``principal_id``.
+
+    Split out of :func:`_candidate` so the LIST path can ask it about a row it
+    already holds. Previously the list re-resolved every result through
+    :func:`find_recovery_candidate`, which re-runs
+    ``list_recovery_candidates(limit=1000)`` and scans it linearly -- so a
+    100-row page performed ~100 full ledger scans to rediscover rows it had
+    already fetched. The predicate itself is unchanged.
+    """
     action = None
     if row.action_id is not None:
         action = conn.execute(
@@ -255,12 +256,52 @@ def _candidate(conn, principal_id: str, project_id: str, reference: str):
             (row.action_id,),
         ).fetchone()
         if action is None or action[0] != principal_id:
-            return None
+            return False
     if row.execution_id is not None and not _execution_link_is_valid(
         conn, principal_id, project_id, row, action
     ):
+        return False
+    return True
+
+
+def _candidate(conn, principal_id: str, project_id: str, reference: str):
+    """Resolve an opaque reference to a row this caller may see, or None.
+
+    The detail path's entry point: it must resolve the reference, so it pays for
+    the lookup. The list path uses :func:`_candidate_is_visible` instead.
+    """
+    row = find_recovery_candidate(
+        conn, principal_id=principal_id, project_id=project_id,
+        reference=reference,
+    )
+    if row is None:
         return None
-    return row
+    return row if _candidate_is_visible(conn, principal_id, project_id, row) else None
+
+
+def _github_candidate_is_visible(conn, principal_id: str, row) -> bool:
+    """The GitHub-ledger counterpart of :func:`_candidate_is_visible`."""
+    action = None
+    if row.action_id is not None:
+        action = conn.execute(
+            "SELECT agent_id, project_id FROM actions WHERE action_id = ?",
+            (row.action_id,),
+        ).fetchone()
+        if action is None or action[0] != principal_id:
+            return False
+    if row.execution_id is not None:
+        execution = conn.execute(
+            "SELECT action_id, project_id FROM executions WHERE execution_id = ?",
+            (row.execution_id,),
+        ).fetchone()
+        if execution is None or execution[0] != row.action_id:
+            return False
+        if action is None or (
+            (execution[1] or "__default__")
+            != (action[1] or "__default__")
+        ):
+            return False
+    return True
 
 
 def _github_candidate(conn, principal_id: str, project_id: str, reference: str):
@@ -270,27 +311,7 @@ def _github_candidate(conn, principal_id: str, project_id: str, reference: str):
     )
     if row is None:
         return None
-    action = None
-    if row.action_id is not None:
-        action = conn.execute(
-            "SELECT agent_id, project_id FROM actions WHERE action_id = ?",
-            (row.action_id,),
-        ).fetchone()
-        if action is None or action[0] != principal_id:
-            return None
-    if row.execution_id is not None:
-        execution = conn.execute(
-            "SELECT action_id, project_id FROM executions WHERE execution_id = ?",
-            (row.execution_id,),
-        ).fetchone()
-        if execution is None or execution[0] != row.action_id:
-            return None
-        if action is None or (
-            (execution[1] or "__default__")
-            != (action[1] or "__default__")
-        ):
-            return None
-    return row
+    return row if _github_candidate_is_visible(conn, principal_id, row) else None
 
 
 def _find_candidate(conn, principal_id: str, project_id: str, reference: str):
@@ -544,17 +565,20 @@ def list_recovery_operations():  # pylint: disable=too-many-return-statements
         service.connection, principal_id=owner.id, project_id=project_id,
         status=status, limit=limit,
     )
-    rows = [row for row in rows if _candidate(
-        service.connection, owner.id, project_id, recovery_reference(row)
-    ) is not None]
+    # The row is already in hand; asking `_candidate` would re-resolve it from
+    # its own opaque reference, re-listing the whole ledger to do so.
+    rows = [
+        row for row in rows
+        if _candidate_is_visible(service.connection, owner.id, project_id, row)
+    ]
     github_rows = github_ledger.list_recovery_candidates(
         service.connection, principal_id=owner.id, project_id=project_id,
         status=status, limit=limit,
     )
-    github_rows = [row for row in github_rows if _github_candidate(
-        service.connection, owner.id, project_id,
-        github_ledger.recovery_reference(row)
-    ) is not None]
+    github_rows = [
+        row for row in github_rows
+        if _github_candidate_is_visible(service.connection, owner.id, row)
+    ]
     serialized = (
         [_serialize(row) for row in rows]
         + [_serialize_github(row) for row in github_rows]

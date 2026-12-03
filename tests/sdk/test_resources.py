@@ -148,11 +148,15 @@ def test_approvals_list_targets_endpoint_and_parses_mocked_body():
         }
         return httpx.Response(200, json=body)
 
-    with make_client(handler, default_project_id="proj_42") as client:
+    with make_client(handler, default_project_key="proj_42") as client:
         approvals = client.approvals.list(status="pending")
 
     assert captured["path"] == "/approvals"
-    assert captured["query"] == {"project_id": "proj_42", "status": "pending"}
+    # No project filter is sent. GET /approvals is an operator route that reads
+    # every approval in the deployment and accepts no project argument, so the
+    # project_id query param this used to send was silently discarded by the
+    # server while reading, here, like a filter that worked.
+    assert captured["query"] == {"status": "pending"}
     assert [a.approval_id for a in approvals] == ["ap_1", "ap_2"]
     assert approvals[1].status is ApprovalStatus.APPROVED
 
@@ -204,7 +208,7 @@ def test_executions_create_targets_action_scoped_endpoint():
         )
 
     req = ExecutionCreateRequest(executor_type="connector", executor_id="gh1")
-    with make_client(handler, default_project_id="proj_9") as client:
+    with make_client(handler, default_project_key="proj_9") as client:
         execution = client.executions.create(
             "act_1", req, idempotency_key="idem_execution_create"
         )
@@ -212,7 +216,11 @@ def test_executions_create_targets_action_scoped_endpoint():
     assert captured["method"] == "POST"
     assert captured["path"] == "/actions/act_1/executions"
     assert captured["body"]["executor_type"] == "connector"
-    assert captured["body"]["project_id"] == "proj_9"  # default applied
+    # The client default is a caller-facing project KEY; this body field is a
+    # durable project_id the server validates against the action's Project.
+    # Injecting the key here built a request that could only 404, so the
+    # default is deliberately NOT applied to it.
+    assert "project_id" not in captured["body"]
     assert execution.status is ExecutionStatus.PENDING
 
 

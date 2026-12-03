@@ -116,7 +116,7 @@ class HttpTransport:
         *,
         json: Any = None,
         idempotency_key: str | None = None,
-        project_id: str | None = None,
+        project_key: str | None = None,
     ) -> TransportResponse:
         """Execute a request with retries and return the decoded response.
 
@@ -133,9 +133,12 @@ class HttpTransport:
                 json=json,
                 idempotency_key=idempotency_key,
                 attempt=attempt,
+                # The correctly-named header. The server also accepts the
+                # legacy X-Voscus-Project-ID spelling, but this client only
+                # emits one so the two can never disagree on the wire.
                 headers=(
-                    {"X-Voscus-Project-ID": project_id}
-                    if project_id is not None else {}
+                    {"X-Voscus-Project-Key": project_key}
+                    if project_key is not None else {}
                 ),
             )
             for interceptor in self._interceptors:

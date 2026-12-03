@@ -53,18 +53,20 @@ delegates to the canonical resource method below.
 | Resource | Method | Intended endpoint | Status |
 |---|---|---|---|
 | `sessions` | `start / get / complete(…)` — also `client.start_session/complete_session` | `POST/GET/PATCH /sessions[...]` | **Live** — authenticated, project-scoped, persisted, idempotent mutations |
+| `sessions` | `cancel(session, *, summary)` — also `client.cancel_session` | `POST /sessions/{id}/cancel` | **Live** — `summary` required. Needs a server serving this route; `complete()` still uses `PATCH` for every status, including `cancelled`, and works against older servers |
+| `sessions` | `list(*, status, started_from/to, ended_from/to, limit, cursor)` | `GET /sessions` | **Live** — a `Page` of `SessionListItem`, each with the caller-scoped child counts and the newest open Run |
 | `runs` | `start / get / complete(…)` — also `client.start_run/complete_run` | `POST /sessions/{id}/runs`, `GET/PATCH /runs/{id}` | **Live** — authenticated child ownership and immutable terminal state |
 | `decisions` | `create(action, *, idempotency_key)` | `POST /decisions` | **Live** — evaluates + persists; caller-owned key required |
 | `decisions` | `evaluate(action)` | `POST /evaluate` | **Live** — preview, no persistence |
-| `decisions` | `request(action, *, idempotency_key, session_id=None, run_id=None, …)` — also `client.request_decision` | `POST /decisions` | **Live** — composes `create`; exposes derived `requires_approval` |
-| `approvals` | `wait(approval_id, *, timeout=300.0, poll_interval=2.0)` — also `client.wait_for_approval` | `GET /approvals/{id}` (bounded poll) | **Live** — named operator credential required |
-| `approvals` | `list / get / approve / reject(…)` | `GET`/`POST /approvals[...]` | **Live** — named operator credential required for authorizing resolution |
+| `decisions` | `request(action, *, idempotency_key, session_id=None, run_id=None, …)` — also `client.request_decision` | `POST /decisions` | **Live** — composes `create`; exposes derived `requires_approval` and, on ESCALATE, `approval_id` |
+| `approvals` | `get(approval_id)` / `wait(approval_id, *, timeout=300.0, poll_interval=2.0)` — also `client.wait_for_approval` | `GET /approvals/{id}` (bounded poll) | **Live** — the agent key reads the agent's **own** approvals (envelope only); an operator key reads any |
+| `approvals` | `list / approve / reject / cancel(…)` | `GET`/`POST /approvals[...]` | **Live** — named operator credential required (`VoscusOperatorClient`) |
 | `executions` | `report_started(*, action_id, decision_id, executor_type, executor_id, idempotency_key, …)` — also `client.report_execution_started` | create → authorize → claim → start | **Live** — caller-owned key required; returns an EXECUTING record carrying its lease |
 | `executions` | `report_result(execution_id, *, lease, status, …)` — also `client.report_execution_result` | `PATCH /executions/{id}` | **Live** — fenced terminal reporting |
 | `executions` | `claim(execution_id, lease_owner=…) / heartbeat(lease)` | `POST /executions/{id}/lease[...]` | **Live** — authenticated remote-worker ownership |
 | `executions` | `create(…, idempotency_key=…) / get / authorize / start / complete / fail / cancel / confirm_cancelled / mark_timed_out / mark_unknown` | `POST /actions/{id}/executions`, `GET`/`PATCH /executions/{id}` | **Live** — create key required |
 | `executions` | `retry(execution_id, …)` | `POST /executions/{id}/retry` | **Live**; requires an idempotency key |
-| `github` | `execute(typed_operation, idempotency_key=…, project_id=…)` | `POST /github/operations` | **Live** — all seven governed operations; server-owned credential and allowlist |
+| `github` | `execute(typed_operation, idempotency_key=…, project_key=…)` | `POST /github/operations` | **Live** — all seven governed operations; server-owned credential and allowlist |
 | `filesystem` | `execute(FilesystemRead/Write/Delete/Mkdir/Rename/Move, …)` | `POST /filesystem/operations` | **Live** — server-owned workspace and policy; bytes use base64 |
 | `shell` | `execute(ShellRun, …)` | `POST /shell/operations` | **Live** — argv-only; server-owned executable policy and process controls |
 | `git` | `execute(GitCommit/GitPush, …)` | `POST /git/operations` | **Live** — structured operations; server-owned repository, binary, and remotes |
@@ -147,9 +149,9 @@ with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as 
 
     if decision.requires_approval:  # derived: decision is ESCALATE
         try:
-            # The /decisions response carries no approval_id today — supply it
-            # out-of-band. Client timeout (below) is distinct from server EXPIRED.
-            client.wait_for_approval(approval_id, timeout=300.0, poll_interval=2.0)
+            # /decisions returns the approval it created as decision.approval_id.
+            # Client timeout (below) is distinct from server EXPIRED.
+            client.wait_for_approval(decision.approval_id, timeout=300.0, poll_interval=2.0)
         except (VoscusApprovalRejectedError, VoscusApprovalExpiredError,
                 VoscusApprovalCancelledError, VoscusApprovalWaitTimeoutError) as exc:
             client.complete_run(run, status=RunStatus.CANCELLED, summary=str(exc))
@@ -158,9 +160,11 @@ with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as 
 
     # Report execution start (live) — server-confirmed EXECUTING:
     execution = client.report_execution_started(
-        action_id=action_id, decision_id=decision.request_id,
+        action_id=decision.action_id, decision_id=decision.decision_id,
+        approval_id=decision.approval_id,  # None unless the decision escalated
         executor_type="connector", executor_id="gh1",
         external_execution_id="tool-call-123",
+        idempotency_key="exec-tool-call-123",  # reuse it if you retry this call
     )
 
     # Report the terminal result (live) — status must be terminal:
@@ -173,6 +177,29 @@ with VoscusClient(api_key="vsk_live_…", base_url="https://voscus.example") as 
     client.complete_run(run, status=RunStatus.SUCCEEDED, summary="done")
     client.complete_session(session, status=SessionStatus.COMPLETED)
 ```
+
+Listing Sessions, and abandoning one:
+
+```python
+page = client.sessions.list(status="active", limit=25)
+for item in page:                      # SessionListItem
+    print(item.session_id, item.run_count, item.active_run_count)
+    if item.active_run is not None:
+        print("  newest open run:", item.active_run.run_id)
+
+while page.has_more:                   # keep the filters identical across pages
+    page = client.sessions.list(status="active", limit=25, cursor=page.next_cursor)
+
+# A cancellation states its reason; the server requires one.
+client.cancel_session(session, summary="superseded by a newer plan")
+```
+
+The counts are **this caller's view** — another agent's Runs under a shared
+Session are not included — while `last_activity_at` covers all trusted work on
+the Session. Each count is `None` rather than `0` when the server does not
+report it, so an older deployment is distinguishable from an empty Session.
+Completing a Session fails with `409 session_has_open_executions` while any
+Execution in it is still unresolved; cancelling does not.
 
 `wait_for_approval` returns the `Approval` **only** when APPROVED; every other
 terminal state raises a typed exception (`…Rejected/…Expired/…Cancelled`), and the
@@ -264,45 +291,41 @@ authoritative response is observed. Supplying a new key after a lost response is
 not a retry; for an Execution it is rejected as `execution_attempt_conflict` when
 the Decision or retry parent already owns its attempt.
 
+## Request safety
+
+Every identifier the SDK places in a URL path (`approval_id`, `execution_id`,
+`session_id`, `run_id`, `project_id`, `operation_ref`, `action_id`) goes through
+`voscus_sdk.identifiers.path_segment`:
+
+- values that can never be an id — non-strings, empty or whitespace-only, `.`,
+  `..`, or containing non-printable characters — raise `VoscusValidationError`
+  **before any network I/O**;
+- everything else is percent-encoded as exactly one path segment, so `/`, `?`,
+  `#` and `..` inside an id cannot change which endpoint an authenticated request
+  reaches (`"../admin/reload-policy"` is sent as `..%2Fadmin%2Freload-policy`).
+
+Ids stay opaque — no format is assumed — and ordinary ids (UUIDs, `sess_…`,
+`gh_…`) are sent unchanged. This matters most when an agent passes along an id it
+read from untrusted text. The client never follows redirects (httpx's default),
+so credentials are not re-sent to a redirect target.
+
 ## Runtime dependency & packaging
 
-**Importing or using `voscus_sdk` requires the SDK dependency set, which currently
-includes `httpx`.** `httpx` is a *runtime* dependency of the SDK — it is needed to
-use the client at all, not just to develop it. The Voscus **server** runtime, by
-contrast, remains httpx-free. "Server requirements stay httpx-free" is therefore
-**not** the same statement as "the SDK has no runtime dependency."
+The SDK ships inside the **`voscus-cli`** distribution (`pip install voscus-cli`),
+together with the `voscus` server package and CLI. `httpx` is a declared runtime
+dependency of that package (`httpx>=0.28.1,<0.29`) and the `py.typed` marker is
+shipped in the wheel, so installed-package type checking works.
 
-In this monorepo the SDK dependency set is provided through
-[`requirements-dev.txt`](../../requirements-dev.txt) (which pins `httpx==0.28.1`).
-**Installing only `requirements.txt` (the server dependencies) does not install the
-SDK's dependencies** — anyone importing `voscus_sdk` must install the SDK/dev set
-as well.
-
-**Future packaging note.** When the SDK is packaged for distribution, `httpx` should
-be declared as a real runtime dependency and the `py.typed` marker shipped inside
-the built package (so *installed-package* type checking, not only source-tree
-checking, sees it). The concrete mechanism is deliberately **left open** here — an
-optional SDK extra inside a combined package vs. a standalone `voscus-sdk`
-distribution. Any snippet below is **illustrative only**; this project has **not**
-chosen between these structures:
-
-```toml
-# Illustrative — NOT a selected packaging model.
-# Combined package with an optional SDK extra:
-[project.optional-dependencies]
-sdk = ["httpx==0.28.1"]
-
-# …or a standalone voscus-sdk distribution:
-# [project]
-# dependencies = ["httpx>=0.28,<0.29"]
-
-# Either way, ship the type marker in the built package:
-[tool.setuptools.package-data]
-voscus_sdk = ["py.typed"]
-```
+The SDK's import boundary is unchanged: it imports only the standard library and
+`httpx`, never `voscus.*`. In a repository checkout, both `requirements.txt` (the
+pinned server set the Docker image installs — the server's outbound transport
+also uses `httpx`) and `requirements-dev.txt` provide it.
 
 ## Notes
 
+- On an ESCALATE decision, `decisions.create` also returns
+  `EvaluationResponse.approval_id`, the pending approval it created; pass it to
+  `approvals.wait`. It is `None` for every other outcome and on `decisions.evaluate`.
 - `decisions.create` (`POST /decisions`) returns the server-assigned
   `EvaluationResponse.action_id` and `EvaluationResponse.decision_id`, so the
   decision → execution handoff needs no out-of-band lookup: pass them straight to
@@ -311,9 +334,39 @@ voscus_sdk = ["py.typed"]
 - One Decision owns at most one root Execution, and each Execution owns at most
   one direct retry child. Create a new Decision for a genuinely new root attempt;
   do not rotate idempotency keys to retry an existing one.
-- `default_project_id` is applied to the live `executions` resource (and the
-  future `approvals` resource). It is intentionally **not** attached to
+- `default_project_key` is the client-wide project LOOKUP KEY, sent as the
+  `X-Voscus-Project-Key` header. `default_project_id` remains accepted as a
+  deprecated alias; setting both to different values raises. It is applied to
+  neither the `executions` request body (that field is a durable `project_id`
+  the server validates against the action's Project) nor the `approvals` query
+  string (that route takes no project filter). It is intentionally **not**
+  attached to
   `/decisions` or `/evaluate` payloads:
   the Phase-0 engine `Action` schema has no `project_id` field and rejects unknown
   fields, so injecting it would produce `invalid_action`.
 - This is v0.1: synchronous only. An async client is out of scope.
+
+
+## Pagination
+
+`approvals.list_page(...)` returns a `Page` — `items`, `next_cursor`, `has_more`
+— and is the form that can actually traverse. `approvals.list(...)` keeps its
+original bare-list signature and therefore stops at page one; it is retained
+unchanged for existing callers.
+
+```python
+cursor = None
+while True:
+    page = client.approvals.list_page(status="pending", limit=50, cursor=cursor)
+    for approval in page:
+        ...
+    cursor = page.next_cursor
+    if cursor is None:
+        break
+```
+
+The cursor is an **opaque server token**. Pass it back verbatim; do not parse,
+construct, or reuse one against a different query — the server binds each token
+to its query kind, scope and normalized filters and refuses a mismatch with
+`400 invalid_cursor`. Changing `limit` mid-traversal *is* allowed: page size is
+not part of the binding.

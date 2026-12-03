@@ -4,21 +4,32 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import subprocess
 import sys
+
+from tests.subprocess_support import run_isolated
 
 _ROOT = Path(__file__).resolve().parent.parent
 _HELPER = _ROOT / "scripts" / "git_askpass.py"
 
 
 def _run(prompt: str, token_file: Path | None):
+    """Invoke the helper with all three standard handles redirected.
+
+    ``capture_output`` alone leaves stdin inherited, and under pytest's capture
+    the inherited handle is not a real OS handle -- so ``subprocess`` fails
+    duplicating it with ``OSError: [WinError 6]``. Whether a given run trips
+    depends on the surrounding capture state, which is what made this look like
+    flakiness rather than the deterministic call-site defect it is. See
+    ``tests/subprocess_support``, which exists precisely so this cannot be
+    forgotten at a new call site; this one predated it.
+    """
     env = dict(os.environ)
     if token_file is None:
         env.pop("VOSCUS_GIT_HTTPS_TOKEN_FILE", None)
     else:
         env["VOSCUS_GIT_HTTPS_TOKEN_FILE"] = str(token_file.resolve())
-    return subprocess.run(
-        [sys.executable, str(_HELPER), prompt], capture_output=True, text=True,
+    return run_isolated(
+        [sys.executable, str(_HELPER), prompt],
         check=False, timeout=10, env=env,
     )
 

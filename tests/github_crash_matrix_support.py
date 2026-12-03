@@ -43,6 +43,7 @@ from scripts.release_evidence_manifest import (
     GITHUB_CRASH_OPERATIONS,
     GITHUB_CRASH_WINDOWS,
 )
+from tests.project_provisioning import provision_project
 from voscus.app import create_app
 from voscus.config import Config
 from voscus.github_gateway import GitHubCredential, GitHubGateway, GitHubGatewayConfig
@@ -858,8 +859,16 @@ class ChildServer:
         # a crashed child's traceback must remain readable after it is gone.
         self._log_path = self.tmp_path / f"child-{time.time_ns()}.log"
         self._log = self._log_path.open("wb")
+        # stdin is redirected too, not just stdout/stderr. Under pytest's
+        # capture an inherited standard handle is not a real OS handle, so
+        # Popen fails duplicating whichever one was left alone -- here p2cread,
+        # raising OSError: [WinError 6]. Redirecting two of three is what made
+        # this look intermittent: it trips only when the surrounding capture
+        # state leaves stdin invalid. See tests/subprocess_support, which makes
+        # the same guarantee for the run() call sites.
         self._process = subprocess.Popen(  # nosec B603 - fixed interpreter+module
             command, cwd=str(ROOT), env=environment,
+            stdin=subprocess.DEVNULL,
             stdout=self._log, stderr=subprocess.STDOUT,
         )
         # The child imports the application, runs every migration, and binds a
@@ -874,11 +883,21 @@ class ChildServer:
         deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
         try:
             while time.monotonic() < deadline:
-                if port_file.exists():
+                # exists() then read_text() is two syscalls, and on Windows the
+                # child can still hold the file open between them -- Windows
+                # refuses the concurrent open with PermissionError rather than
+                # letting the read through. Treat that exactly like "not written
+                # yet" and poll again: an unreadable port file is a handshake
+                # still in progress, never a crash-window result. Leaving it
+                # uncaught made this surface as a rare, parametrization-roulette
+                # failure in full-suite runs while passing standalone.
+                try:
                     text = port_file.read_text(encoding="utf-8").strip()
-                    if text:
-                        self._port = int(text)
-                        return self
+                except (FileNotFoundError, PermissionError, OSError):
+                    text = ""
+                if text:
+                    self._port = int(text)
+                    return self
                 if self._process.poll() is not None:
                     raise RuntimeError(
                         "crash-matrix child exited during startup: "
@@ -973,7 +992,9 @@ class Lifecycle:
     run_id: str
 
 
-def start_lifecycle(base_url: str, project_id: str, *, key_prefix: str) -> Lifecycle:
+def start_lifecycle(
+    base_url: str, project_id: str, *, key_prefix: str, db_path: Path | None = None,
+) -> Lifecycle:
     """Open a session and run over the authenticated lifecycle API.
 
     This is what makes a request project linked end to end:
@@ -985,6 +1006,17 @@ def start_lifecycle(base_url: str, project_id: str, *, key_prefix: str) -> Lifec
     regressions in ``tests/test_github_crash_window_contract.py``, which need a
     row whose gateway scope and lifecycle UUID genuinely differ.
     """
+    if db_path is not None:
+        # Phase 2 needs the Project provisioned before the agent presents its
+        # key. Written on a caller-thread connection for the same reason
+        # open_db exists: the server thread's connection is thread-affine.
+        provisioning = open_db(db_path)
+        try:
+            provision_project(
+                provisioning, project_key=project_id, agent_ids=(AGENT_NAME,),
+            )
+        finally:
+            provisioning.close()
     with agent_client(base_url, project_id) as client:
         session = client.sessions.start(
             agent_name=AGENT_NAME, idempotency_key=f"{key_prefix}-session",

@@ -153,16 +153,49 @@ class Env:
             "ORDER BY rowid DESC LIMIT 1"
         ).fetchone()
 
+
+    def seed_escalate_raised_at(self, raised_at, *, approve=False):
+        """An ESCALATE decision whose approval was *raised* at ``raised_at``.
+
+        Assembled from the store primitives rather than through
+        ``persist_evaluation`` for one reason: that path creates the escalation
+        itself, stamped now, and migration 041 makes an approval's created_at
+        immutable. A test that needs an approval old enough for its deadline to
+        have passed has to record it that way -- it cannot be aged after the
+        fact. ``set_expiry`` then only has to move the deadline, which stays
+        writable.
+        """
+        from tests.approvals_support import record_escalation_at  # noqa: PLC0415
+        from voscus.db.store import record_action, record_decision  # noqa: PLC0415
+
+        rule = PolicyRule(
+            id="esc", conditions={"action_type": _PERM}, reason="x", description=None
+        )
+        action = make_action(id=uuid.uuid4(), action_type=_PERM)
+        result = evaluate_action(
+            action=action, policy_set=make_policy_set(require_approval=(rule,))
+        )
+        with self.conn:
+            aid = record_action(self.conn, action)
+            did = record_decision(self.conn, aid, result.decision_result)
+            esc = record_escalation_at(
+                self.conn, did,
+                created_at=raised_at.strftime(_TS_FORMAT),
+                role="admin", urgency="medium",
+                policy_version=result.decision_result.policy_version,
+            )
+        if approve:
+            self.db.resolve_approval(
+                approval_id=esc, outcome="approved", reason="ok",
+                reviewed_by="alice", identity_source="api_authenticated",
+            )
+        return aid, did, esc
+
     def set_expiry(self, esc, when):
         with self.conn:
             self.conn.execute(
-                "UPDATE escalations SET expires_at = ?, created_at = ? "
-                "WHERE escalation_id = ?",
-                (
-                    when.strftime(_TS_FORMAT),
-                    (when - timedelta(hours=1)).strftime(_TS_FORMAT),
-                    esc,
-                ),
+                "UPDATE escalations SET expires_at = ? WHERE escalation_id = ?",
+                (when.strftime(_TS_FORMAT), esc),
             )
 
 
@@ -538,7 +571,7 @@ def test_unverifiable_conditions_fail_closed(env):
 
 
 def test_expired_approval_fails_closed(env):
-    aid, did, esc = env.seed_escalate()
+    aid, did, esc = env.seed_escalate_raised_at(NOW - timedelta(hours=2), approve=True)
     env.set_expiry(esc, NOW - timedelta(minutes=1))
     execution_id = env.create(aid, did, esc)
 

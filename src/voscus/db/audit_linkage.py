@@ -216,6 +216,28 @@ AUDIT_LINKAGE: Final[dict[str, LinkageRule]] = {
     "session_completed": _rule(),
     "run_started": _rule(),
     "run_completed": _rule(),
+
+    # --- project provisioning ---------------------------------------------
+    # Same reasoning as the session/run events above: a Project and an agent
+    # grant are not Actions. project_id/project_key/agent_id are carried in
+    # metadata_json (see migration 032).
+    "project_created": _rule(),
+    "project_grant_added": _rule(),
+
+    # --- project lifecycle mutations ---------------------------------------
+    # Same reasoning as project_created: a Project mutation is not an Action.
+    "project_updated": _rule(),
+    "project_archived": _rule(),
+
+    # --- refused hierarchy linkage -----------------------------------------
+    # Permitted, not required: the Action may not exist yet when an incomplete
+    # hierarchy is refused, and a reparent attempt names the row it protected.
+    "hierarchy_link_rejected": _rule(permitted=("action_id", "decision_id")),
+
+    # --- action relationships -----------------------------------------------
+    # action_id carries the CHILD; the parent and the relationship id ride in
+    # metadata_json, the same way the session/run events carry their ids.
+    "action_relationship_recorded": _rule(permitted=("action_id",)),
 }
 
 

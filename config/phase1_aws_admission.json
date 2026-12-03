@@ -12,10 +12,10 @@
     "max_application_containers": 1
   },
   "services": {
-    "voscus": "ghcr.io/mghouse17/voscus-backend@sha256:7f31092c05fa8bab58d7b8a71702ad1defcafe8cfba23bb1bbe27ec6873d0280",
-    "voscus-provider-gateway": "ghcr.io/mghouse17/voscus-backend@sha256:7f31092c05fa8bab58d7b8a71702ad1defcafe8cfba23bb1bbe27ec6873d0280",
-    "voscus-git-transport": "ghcr.io/mghouse17/voscus-backend@sha256:7f31092c05fa8bab58d7b8a71702ad1defcafe8cfba23bb1bbe27ec6873d0280",
-    "voscus-reconciler": "ghcr.io/mghouse17/voscus-backend@sha256:7f31092c05fa8bab58d7b8a71702ad1defcafe8cfba23bb1bbe27ec6873d0280",
+    "voscus": "ghcr.io/mghouse17/voscus-backend@sha256:f640b7b146cfdebdc3d271424066964933ea46a765e8c7082b2bdee1f30370fb",
+    "voscus-provider-gateway": "ghcr.io/mghouse17/voscus-backend@sha256:f640b7b146cfdebdc3d271424066964933ea46a765e8c7082b2bdee1f30370fb",
+    "voscus-git-transport": "ghcr.io/mghouse17/voscus-backend@sha256:f640b7b146cfdebdc3d271424066964933ea46a765e8c7082b2bdee1f30370fb",
+    "voscus-reconciler": "ghcr.io/mghouse17/voscus-backend@sha256:f640b7b146cfdebdc3d271424066964933ea46a765e8c7082b2bdee1f30370fb",
     "voscus-router": "ghcr.io/mghouse17/voscus-router@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10"
   },
   "forbidden_services": [

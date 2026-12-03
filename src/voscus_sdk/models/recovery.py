@@ -55,7 +55,12 @@ class RecoveryOperation:  # pylint: disable=too-many-instance-attributes
     operation_ref: str
     kind: str
     principal_id: str
-    project_id: str
+    # The ledger's project column holds a caller-facing project KEY, not a
+    # durable project_id — recovery.py's own _project_link_is_compatible exists
+    # precisely because the two were once compared to each other. Named for
+    # what it carries. Contrast Approval.project_id and Execution.project_id,
+    # which really are durable UUIDs and keep that name.
+    project_key: str
     operation: str
     status: str
     action_id: str | None
@@ -70,7 +75,7 @@ class RecoveryOperation:  # pylint: disable=too-many-instance-attributes
     def from_response(cls, body: Any, *, meta: ResponseMeta) -> "RecoveryOperation":
         data = as_mapping(body, field="recovery operation")
         for key in ("operation_ref", "kind", "principal_id", "project_id",
-                    "operation", "status"):
+                    "operation", "status"):  # wire name stays project_id
             if not isinstance(data.get(key), str) or not data[key]:
                 raise VoscusValidationError(f"{key} must be a non-empty string")
         evidence = data.get("external_state_evidence")
@@ -78,7 +83,7 @@ class RecoveryOperation:  # pylint: disable=too-many-instance-attributes
             raise VoscusValidationError("external_state_evidence must be an object or null")
         return cls(
             operation_ref=data["operation_ref"], kind=data["kind"],
-            principal_id=data["principal_id"], project_id=data["project_id"],
+            principal_id=data["principal_id"], project_key=data["project_id"],
             operation=data["operation"], status=data["status"],
             action_id=data.get("action_id"), decision_id=data.get("decision_id"),
             approval_id=data.get("approval_id"), execution_id=data.get("execution_id"),

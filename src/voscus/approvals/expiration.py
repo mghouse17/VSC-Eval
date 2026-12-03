@@ -12,7 +12,9 @@ import math
 from datetime import datetime, timezone
 from typing import Any
 
-__all__ = ["expiration_fields", "is_expired"]
+from voscus.domain_model.common import format_utc
+
+__all__ = ["effective_status", "expiration_fields", "is_expired"]
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -35,6 +37,28 @@ def is_expired(
     return _as_utc(now) >= _as_utc(expires_at)
 
 
+def effective_status(status: str, expires_at: datetime | None, *, now: datetime) -> str:
+    """The status a reader should SEE, which is not always the one stored.
+
+    An approval whose deadline has passed is expired whether or not a writer has
+    got round to recording it. Previously the read paths forced that agreement by
+    *writing* -- a lazy sweep on every list and detail request -- which made a GET
+    take a write transaction, append to the audit chain, and (because it re-ran per
+    page) insert rows mid-traversal at their immutable created_at position, where a
+    cursor had already passed them. The read caused its own omission.
+
+    Projecting instead of writing removes all three problems. Materialization still
+    happens, on the authorized mutation paths where it belongs:
+    ``DatabaseService.resolve_approval`` expires a due approval in its own
+    transaction before resolving, so the *write* path stays fail-closed
+    independently of anything here.
+
+    Used by the filter predicate AND the response body, so what a caller filters on
+    and what they are shown can never disagree.
+    """
+    return "expired" if is_expired(status, expires_at, now=now) else status
+
+
 def expiration_fields(
     *,
     status: str,
@@ -49,8 +73,10 @@ def expiration_fields(
         delta = (_as_utc(expires_at) - now).total_seconds()
         remaining = max(0, math.floor(delta))
     return {
-        "created_at": _as_utc(created_at).isoformat() if created_at is not None else None,
-        "expires_at": _as_utc(expires_at).isoformat() if expires_at is not None else None,
+        # format_utc, not a second private converter: _as_utc stays for the
+        # arithmetic above, but serialization has exactly one owner.
+        "created_at": format_utc(created_at),
+        "expires_at": format_utc(expires_at),
         "remaining_seconds": remaining,
         "expired": is_expired(status, expires_at, now=now),
     }

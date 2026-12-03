@@ -55,6 +55,35 @@ convention — e.g. deliberate fail-closed `broad-except` catches, or data-recor
 engine-error tuple and delivery-id validation), the remaining hits are
 deliberate per-boundary boilerplate that R0801 cannot suppress per-block.
 
+## Query budgets
+
+Distinct from the timing budgets below, and **not** excluded from the default
+run: these are deterministic assertions about how many SQL statements a read
+issues, so they carry no timing noise and belong in the ordinary suite.
+
+`tests/query_count_support.py` traces statements via `sqlite3`'s
+`set_trace_callback`, filtering transaction bookkeeping (`BEGIN`, `COMMIT`,
+`PRAGMA`) so a change to where a transaction boundary sits does not fail a test
+about fan-out.
+
+**The assertion is invariance, not a number.** `assert count == 4` fails on every
+harmless refactor while still passing if the count grows linearly for some other
+reason. What encodes the guarantee is that a one-item page and a fifty-item page
+cost the same:
+
+| Read | Guarantee |
+|---|---|
+| `GET /projects` | fixed statements per page |
+| `GET /sessions`, `GET /runs`, `GET /sessions/{id}/runs` | fixed; `last_activity_at` is derived in batch |
+| `GET /actions`, `GET /projects/{id}/actions` | fixed, including Decision and `PARENT_OF` enrichment |
+| `last_activity_for(...)` | two statements for any number of scopes |
+| `ProjectOperatorReads.project_keys_for(...)` | one statement |
+| `GET /recovery/operations` | **narrower claim** — the ledger is scanned once per ledger, not once per row. Per-row link validation is still per-row and is recorded as outstanding |
+
+Read paths are also asserted to **write nothing**: no `INSERT`, no `UPDATE`, and
+no growth in `audit_log`. That is a regression guard with a specific history —
+`GET /approvals` used to expire due approvals by writing to them on every call.
+
 ## Performance tests
 
 `tests/test_performance.py` measures three hot paths against fixed budgets. They

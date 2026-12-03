@@ -15,6 +15,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from voscus.domain_model.common import (
+    format_utc,
     CURRENT_SCHEMA_VERSION,
     MAX_METADATA_BYTES,
     DomainModelError,
@@ -136,8 +137,8 @@ class Project(JsonSerializable):
             "default_policy_version": self.default_policy_version,
             "settings": dict(self.settings),
             "metadata": dict(self.metadata),
-            "created_at": self.created_at.isoformat(),
-            "updated_at": self.updated_at.isoformat(),
+            "created_at": format_utc(self.created_at),
+            "updated_at": format_utc(self.updated_at),
             "created_by": self.created_by,
         }
 

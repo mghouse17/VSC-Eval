@@ -109,19 +109,6 @@ def resolving_waiter(
     return ApprovalWaiter(conn, sleep=sleep)
 
 
-def timeout_waiter(conn: sqlite3.Connection) -> ApprovalWaiter:
-    """Waiter that never sees a resolution and hits the deadline immediately."""
-    ticks = iter([0.0, 10.0**9])
-
-    def clock() -> float:
-        try:
-            return next(ticks)
-        except StopIteration:
-            return 10.0**9
-
-    return ApprovalWaiter(conn, clock=clock, sleep=lambda _s: None)
-
-
 def event_types(conn: sqlite3.Connection) -> list[str]:
     return [
         row[0]

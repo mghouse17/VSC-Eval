@@ -37,7 +37,7 @@ from tests.test_containment_evidence import (  # noqa: E402
 )
 
 COMMIT = "a" * 40
-REPOSITORY = {"id": 1241199640, "full_name": "mghouse17/VoscusMaster"}
+REPOSITORY = {"id": 1241199640, "full_name": "mghouse17/VSC-Eval"}
 OPERATOR = "operator@example.com"
 
 

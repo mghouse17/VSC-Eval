@@ -81,9 +81,14 @@ from voscus_sdk.models.guarded import (
 )
 from voscus_sdk.models.runs import Run, RunStatus
 from voscus_sdk.models.recovery import RecoveryEvidenceObservation, RecoveryOperation
-from voscus_sdk.models.sessions import Session, SessionStatus
+from voscus_sdk.models.sessions import (
+    ActiveRun,
+    Session,
+    SessionListItem,
+    SessionStatus,
+)
 
-__version__ = "0.2.0"
+from voscus_sdk.version import __version__
 
 __all__ = [
     "__version__",
@@ -119,6 +124,8 @@ __all__ = [
     "FilesystemRename", "FilesystemMove", "FilesystemResult", "ShellRun",
     "ShellResult", "GitStage", "GitCommit", "GitPush", "GitResult",
     "Session",
+    "SessionListItem",
+    "ActiveRun",
     "SessionStatus",
     "Run",
     "RunStatus",

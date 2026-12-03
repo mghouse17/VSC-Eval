@@ -10,27 +10,27 @@
 services:
   voscus:
     build: !reset null
-    image: ghcr.io/mghouse17/voscus-backend@sha256:7f31092c05fa8bab58d7b8a71702ad1defcafe8cfba23bb1bbe27ec6873d0280
+    image: ghcr.io/mghouse17/voscus-backend@sha256:f640b7b146cfdebdc3d271424066964933ea46a765e8c7082b2bdee1f30370fb
 
   voscus-provider-gateway:
     build: !reset null
-    image: ghcr.io/mghouse17/voscus-backend@sha256:7f31092c05fa8bab58d7b8a71702ad1defcafe8cfba23bb1bbe27ec6873d0280
+    image: ghcr.io/mghouse17/voscus-backend@sha256:f640b7b146cfdebdc3d271424066964933ea46a765e8c7082b2bdee1f30370fb
 
   voscus-git-transport:
     build: !reset null
-    image: ghcr.io/mghouse17/voscus-backend@sha256:7f31092c05fa8bab58d7b8a71702ad1defcafe8cfba23bb1bbe27ec6873d0280
+    image: ghcr.io/mghouse17/voscus-backend@sha256:f640b7b146cfdebdc3d271424066964933ea46a765e8c7082b2bdee1f30370fb
 
   voscus-reconciler:
     build: !reset null
-    image: ghcr.io/mghouse17/voscus-backend@sha256:7f31092c05fa8bab58d7b8a71702ad1defcafe8cfba23bb1bbe27ec6873d0280
+    image: ghcr.io/mghouse17/voscus-backend@sha256:f640b7b146cfdebdc3d271424066964933ea46a765e8c7082b2bdee1f30370fb
 
   voscus-router:
     image: ghcr.io/mghouse17/voscus-router@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
 
   voscus-agent-sandbox:
     build: !reset null
-    image: ghcr.io/mghouse17/voscus-agent@sha256:7ab4d4ea066dcf3583464ee50490cabbe13917bb0439553354fec2f9949d5a00
+    image: ghcr.io/mghouse17/voscus-agent@sha256:32ff116495640045a10487bede98641fd67150e52ab97eac8db5626d03144853
 
   voscus-production-agent:
     build: !reset null
-    image: ghcr.io/mghouse17/voscus-agent@sha256:7ab4d4ea066dcf3583464ee50490cabbe13917bb0439553354fec2f9949d5a00
+    image: ghcr.io/mghouse17/voscus-agent@sha256:32ff116495640045a10487bede98641fd67150e52ab97eac8db5626d03144853

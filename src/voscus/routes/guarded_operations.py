@@ -13,6 +13,7 @@ from flask import Blueprint, current_app, jsonify, request
 from voscus.approvals.authorization import ApprovalAuthorizationError
 from voscus.agent_runtime import RuntimeContext
 from voscus.capabilities import ActorIdentity
+from voscus.db.errors import HierarchyError, TerminalLifecycleLinkError
 from voscus.db.lifecycle_service import (
     LifecycleNotFoundError,
     LifecycleTransitionError,
@@ -33,6 +34,8 @@ from voscus.routes.support import (
     check_agent_api_key,
     inject_request_id,
     load_json_object_request,
+    hierarchy_conflict_error,
+    read_project_key,
     request_id_error,
     resolve_header_request_id,
 )
@@ -97,8 +100,11 @@ def _context(  # pylint: disable=too-many-return-statements
         return None, None, None, None, request_id_error(
             400, "invalid_idempotency_key", "Idempotency-Key is invalid", request_id,
         )
+    supplied_key, header_error = read_project_key(request_id)
+    if header_error is not None:
+        return None, None, None, None, header_error
     try:
-        scope = normalize_project_scope(request.headers.get("X-Voscus-Project-ID"))
+        scope = normalize_project_scope(supplied_key)
     except ReservedScopeError:
         return None, None, None, None, request_id_error(
             400, "invalid_project_scope", "Project scope is invalid", request_id,
@@ -130,22 +136,22 @@ def _runtime_context(
     run_id = _string(data, "run_id", required=False)
     if session_id is None and run_id is None:
         return RuntimeContext(actor=actor), None
-    if session_id is None:
-        return None, request_id_error(
-            409, "invalid_lifecycle_transition",
-            "run_id requires session_id", request_id,
-        )
     lifecycle = current_app.config.get("VOSCUS_LIFECYCLE_SERVICE")
     if lifecycle is None:
         return None, request_id_error(
             503, "lifecycle_unavailable", "Lifecycle linkage is unavailable", request_id,
         )
+    project_key, header_error = read_project_key(request_id)
+    if header_error is not None:
+        return None, header_error
     try:
         project_id, linked_session, linked_run = lifecycle.resolve_hierarchy(
             agent_id=actor.actor_id,
-            project_scope=request.headers.get("X-Voscus-Project-ID"),
+            project_scope=project_key,
             session_id=session_id, run_id=run_id, require_active=True,
         )
+    except HierarchyError as exc:
+        return None, hierarchy_conflict_error(exc, request_id)
     except (LifecycleNotFoundError, LifecycleTransitionError):
         return None, request_id_error(
             409, "invalid_lifecycle_transition",
@@ -157,7 +163,23 @@ def _runtime_context(
     ), None
 
 
-def _error(exc: Exception, request_id: str):
+def _error(exc: Exception, request_id: str):  # pylint: disable=too-many-return-statements
+    # Hierarchy and lifecycle-linkage failures are raised by
+    # domain_store._link_hierarchy, DEEP inside the runtime dispatch -- long
+    # after the route's own pre-dispatch resolve_hierarchy check. Neither is a
+    # ValueError, so before they were added to this function's catch tuples they
+    # escaped the route entirely and app.py's catch-all answered 500
+    # internal_error for what is an ordinary client conflict.
+    #
+    # TerminalLifecycleLinkError deliberately reuses the code the pre-dispatch
+    # check already produces, so a caller sees one contract whether or not it
+    # lost the race between validating and linking.
+    if isinstance(exc, TerminalLifecycleLinkError):
+        return request_id_error(
+            409, exc.code, "The linked lifecycle is not active", request_id,
+        )
+    if isinstance(exc, HierarchyError):
+        return hierarchy_conflict_error(exc, request_id)
     if isinstance(exc, ApprovalAuthorizationError):
         return request_id_error(
             409, exc.code, "Approval cannot authorize this operation", request_id
@@ -297,7 +319,8 @@ def execute_filesystem_operation():
                 if isinstance(content, str) else content
             )
             body["content_base64"] = base64.b64encode(raw).decode("ascii")
-    except (GuardedFilesystemError, ApprovalAuthorizationError, _BadRequest, ValueError) as exc:
+    except (GuardedFilesystemError, ApprovalAuthorizationError, TerminalLifecycleLinkError,
+            HierarchyError, _BadRequest, ValueError) as exc:
         return _error(exc, request_id)
     return jsonify({**body, "request_id": request_id}), 200
 
@@ -384,7 +407,8 @@ def execute_shell_operation():
         assert runtime_context is not None
         operation = _coerce_operation(data, ShellOperation)
         result = SHELL_DISPATCH[operation](facade, data, actor, key, runtime_context)
-    except (GuardedShellError, ApprovalAuthorizationError, _BadRequest, ValueError) as exc:
+    except (GuardedShellError, ApprovalAuthorizationError, TerminalLifecycleLinkError,
+            HierarchyError, _BadRequest, ValueError) as exc:
         return _error(exc, request_id)
     return jsonify({**result.to_dict(), "request_id": request_id}), 200
 
@@ -443,6 +467,7 @@ def execute_git_operation():
             "runtime_context": runtime_context,
         }
         result = GIT_DISPATCH[operation](facade, data, common)
-    except (GuardedGitError, ApprovalAuthorizationError, _BadRequest, ValueError) as exc:
+    except (GuardedGitError, ApprovalAuthorizationError, TerminalLifecycleLinkError,
+            HierarchyError, _BadRequest, ValueError) as exc:
         return _error(exc, request_id)
     return jsonify({**result.to_dict(), "request_id": request_id}), 200

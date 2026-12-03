@@ -20,6 +20,7 @@ from werkzeug.serving import make_server
 from scripts import production_agent_workflow as workflow
 from tests.github_gateway_support import FakeTransport, make_config, pr_json
 from tests.guarded_git_support import git, make_repo, remote_oid
+from tests.project_provisioning import provision_project
 from voscus.app import create_app
 from voscus.config import Config
 from voscus.db.lifecycle_service import SessionRunLifecycleService
@@ -106,7 +107,7 @@ class StatefulGitHubTransport(FakeTransport):
         )
 
 
-def _start_server(tmp_path: Path, work: Path, bare: Path):
+def _start_server(tmp_path: Path, work: Path, bare: Path, *, project_key: str):
     db_path = tmp_path / "production-workflow.db"
 
     class LiveConfig(Config):
@@ -183,6 +184,17 @@ def _start_server(tmp_path: Path, work: Path, bare: Path):
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     assert ready.wait(15)
+    # Phase 2 requires the Project to exist before the workflow presents its
+    # key. Written on a caller-thread connection: the server thread's
+    # connection is thread-affine.
+    provisioning = sqlite3.connect(str(db_path), timeout=30)
+    provisioning.row_factory = sqlite3.Row
+    try:
+        provision_project(
+            provisioning, project_key=project_key, agent_ids=("production-agent",),
+        )
+    finally:
+        provisioning.close()
     return holder, thread, db_path
 
 
@@ -214,7 +226,9 @@ def _approve_workflow_gates(values, monkeypatch, *, key_prefix):
 def test_complete_production_workflow_rehearsal(tmp_path, monkeypatch, capsys):
     work, bare = make_repo(tmp_path)
     git(work, "checkout", "-q", "-b", workflow.DISPOSABLE_BRANCH)
-    holder, thread, db_path = _start_server(tmp_path, work, bare)
+    holder, thread, db_path = _start_server(
+        tmp_path, work, bare, project_key="production-project",
+    )
     key_file = tmp_path / "agent-key"
     key_file.write_text(AGENT_KEY, encoding="utf-8")
     values = {
@@ -296,7 +310,9 @@ def test_rejected_production_workflow_stops_before_shell_git_or_github(
 ):
     work, bare = make_repo(tmp_path)
     git(work, "checkout", "-q", "-b", workflow.DISPOSABLE_BRANCH)
-    holder, thread, db_path = _start_server(tmp_path, work, bare)
+    holder, thread, db_path = _start_server(
+        tmp_path, work, bare, project_key="production-rejection-project",
+    )
     key_file = tmp_path / "agent-key"
     key_file.write_text(AGENT_KEY, encoding="utf-8")
     values = {
@@ -366,7 +382,9 @@ def test_post_pr_reporting_crash_is_recovered_without_redispatch(
 ):
     work, bare = make_repo(tmp_path)
     git(work, "checkout", "-q", "-b", workflow.DISPOSABLE_BRANCH)
-    holder, thread, db_path = _start_server(tmp_path, work, bare)
+    holder, thread, db_path = _start_server(
+        tmp_path, work, bare, project_key="production-crash-project",
+    )
     key_file = tmp_path / "agent-key"
     key_file.write_text(AGENT_KEY, encoding="utf-8")
     values = {
@@ -476,7 +494,9 @@ def test_github_preflight_outage_retries_without_provider_mutation(
 ):
     work, bare = make_repo(tmp_path)
     git(work, "checkout", "-q", "-b", workflow.DISPOSABLE_BRANCH)
-    holder, thread, db_path = _start_server(tmp_path, work, bare)
+    holder, thread, db_path = _start_server(
+        tmp_path, work, bare, project_key="production-outage-project",
+    )
     key_file = tmp_path / "agent-key"
     key_file.write_text(AGENT_KEY, encoding="utf-8")
     values = {
@@ -532,7 +552,9 @@ def test_database_outage_and_lost_api_response_replay_one_lifecycle(
 ):
     work, bare = make_repo(tmp_path)
     git(work, "checkout", "-q", "-b", workflow.DISPOSABLE_BRANCH)
-    holder, thread, db_path = _start_server(tmp_path, work, bare)
+    holder, thread, db_path = _start_server(
+        tmp_path, work, bare, project_key="production-database-outage-project",
+    )
     key_file = tmp_path / "agent-key"
     key_file.write_text(AGENT_KEY, encoding="utf-8")
     values = {
@@ -579,7 +601,9 @@ def test_two_inflight_workflows_share_one_mutation_pipeline(
 ):
     work, bare = make_repo(tmp_path)
     git(work, "checkout", "-q", "-b", workflow.DISPOSABLE_BRANCH)
-    holder, thread, db_path = _start_server(tmp_path, work, bare)
+    holder, thread, db_path = _start_server(
+        tmp_path, work, bare, project_key="production-inflight-project",
+    )
     key_file = tmp_path / "agent-key"
     key_file.write_text(AGENT_KEY, encoding="utf-8")
     values = {

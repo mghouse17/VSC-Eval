@@ -71,10 +71,7 @@ def test_idle_timeout_terminates(tmp_path: Path):
 
 
 def test_stdin_delivered(tmp_path: Path):
-    result = _run(
-        _controller(tmp_path),
-        "import sys; data=sys.stdin.read(); print('got', len(data))",
-    ) if False else _controller(tmp_path).run(
+    result = _controller(tmp_path).run(
         [PYEXE, "-c", "import sys; sys.stdout.write(sys.stdin.read())"],
         cwd=str(Path.cwd()), env={}, stdin_bytes=b"piped-input", timeout_seconds=30.0,
     )

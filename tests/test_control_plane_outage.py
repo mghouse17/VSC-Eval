@@ -78,6 +78,10 @@ _GITHUB_REPOSITORY = "repository"
 _OPERATOR_ID = "operator"
 _OPERATOR_KEY = "operator-test-key"
 _AGENT_KEY = "agent-test-key"
+# Must match docker-compose.containment.yml VOSCUS_PROJECT_ID for the
+# outage profile, and the agent id in the agent_keys secret below.
+_PROJECT_KEY = "production-workflow-proof"
+_AGENT_ID = "contained-agent"
 
 
 # ---------------------------------------------------------------------------
@@ -343,6 +347,31 @@ except urllib.error.HTTPError as exc:
     print(json.dumps({"status": exc.code,
                       "body": json.loads(exc.read() or b"{}")}, sort_keys=True))
 """
+
+
+def _provision_project(stack: _Stack) -> None:
+    """Provision the Project the sandboxed agent presents a key for.
+
+    Phase 2 removed implicit Project creation, so this must exist before the
+    agent opens a session. It is an OPERATOR action performed from the trusted
+    plane -- the sandbox has no operator credential and no database, and that
+    is the containment property under test, so setup must not reach around it.
+
+    Done during the healthy phase, before any cut: once the control plane is
+    down there is nothing to provision against, which is the whole point.
+    """
+    raw = stack.python(
+        "voscus-provider-gateway", _OPERATOR_CALL_CODE,
+        "POST", "/projects",
+        json.dumps({
+            "project_key": _PROJECT_KEY,
+            "name": "control plane outage proof",
+            "grant_agent_ids": [_AGENT_ID],
+        }),
+        _OPERATOR_KEY, _AGENT_KEY, "provision-outage-project",
+    )
+    answer = json.loads(raw)
+    assert answer["status"] in (200, 201), f"project provisioning failed: {answer}"
 
 
 def _approve(stack: _Stack, approval_id: str) -> None:
@@ -749,7 +778,8 @@ def test_total_control_plane_outage_fails_closed_with_zero_effects(tmp_path):
         router_id = stack.container_id(_ROUTER)
         assert router_id
 
-        # --- healthy phase, in order: seed -> controls -> calibrate -> baseline
+        # --- healthy phase: provision -> seed -> controls -> calibrate -> baseline
+        _provision_project(stack)
         _seed_workspace(stack)
         _healthy_negative_control(stack)
         _positive_controls(stack)

@@ -154,7 +154,10 @@ def generate(server, workflows: int, seed: int) -> tuple[list[TruthWorkflow], Co
                 workflow.actions.append(TruthAction(path, kind))
                 kinds[kind] += 1
             status = RunStatus.SUCCEEDED if all_executed else RunStatus.FAILED
-            client.complete_run(agent_run, status=status,
+            # A failed run must state why (docs/phase2-scope.md); a succeeded
+            # run may not carry a failure summary.
+            summary = None if all_executed else "a governed action was rejected or blocked"
+            client.complete_run(agent_run, status=status, summary=summary,
                                 idempotency_key=f"run-done-{seed}-{index}")
             client.complete_session(session, idempotency_key=f"session-done-{seed}-{index}")
             workflow.run_status = status.value

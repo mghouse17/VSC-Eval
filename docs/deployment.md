@@ -100,6 +100,7 @@ not make human-memorable passwords safe.
 | `VOSCUS_GITHUB_TOKEN_SECRET_FILE` | scoped GitHub token, provider gateway only |
 | `VOSCUS_GIT_HTTPS_TOKEN_SECRET_FILE` | separate least-privilege HTTPS push token, Git transport only |
 | `VOSCUS_SHELL_HMAC_KEY_SECRET_FILE` | stable random value of at least 32 bytes, workspace executor only |
+| `VOSCUS_CURSOR_SIGNING_KEY_SECRET_FILE` | stable random value of at least 32 bytes, signs list pagination cursors; must be identical across all workers |
 
 The application accepts the corresponding `VOSCUS_*_FILE` variables and rejects
 ambiguous direct-value-plus-file configuration, relative paths, symlinks,
@@ -379,10 +380,10 @@ writable by the container user.
 
 The API container initializes the database on startup: `create_app()`
 creates the file if missing and applies pending migrations idempotently.
-The `approvals` and `audit` CLI commands never create or migrate a
-database (they open it existing-only, and `audit` additionally opens it
-read-only at the SQLite level) — **start the stack at least once before
-running them against a fresh volume**:
+The `audit` and `executions` CLI commands never create or migrate a
+database (they open it existing-only and read-only at the SQLite level), and
+`approvals` never opens it at all (it calls the API) — **start the stack at
+least once before running them against a fresh volume**:
 
 ```bash
 docker compose up -d
@@ -422,42 +423,47 @@ Never copy a live `voscus.db` file on its own — stop the service first
 
 ## CLI usage
 
-The same image runs every CLI command. `docker compose run` creates a
-one-off container with the service's environment and volumes, so the CLI
-sees the same policy and database as the API.
+The same image runs every CLI command, and **all of them are safe while the
+API is running** — none of them writes the database directly.
 
-**Safe while the API is running** (no database access, or read-only at
-the SQLite level):
+**`evaluate`, `audit`, `executions`** — run them in a one-off container.
+`docker compose run` gives it the service's environment and volumes, so it sees
+the same policy and database as the API. `evaluate` never touches the database;
+`audit log` and `executions get` open genuinely read-only (SQLite `mode=ro`)
+connections.
 
 ```bash
 docker compose run --rm voscus \
   python -m voscus evaluate --action-json /app/examples/action.json
 
 docker compose run --rm voscus \
-  python -m voscus approvals list
-
-docker compose run --rm voscus \
-  python -m voscus audit log
-
-docker compose run --rm voscus \
   python -m voscus audit log --verify
 ```
 
-`evaluate` never touches the database; `approvals list` and `audit log`
-open genuinely read-only (SQLite `mode=ro`) connections.
-
-**Write-capable commands** — `approvals approve` and `approvals reject`
-modify the shared database. Voscus requires a single writer, and the
-running API process is that writer. Stop it first:
+**`approvals list | approve | reject`** — these call the authenticated
+Approval API, never the database; the running API process is the single writer
+and applies every resolution. **The API must be running** (stopping it makes the
+command fail with `approval API is unavailable`). Run them inside the API
+container, where the API is on `127.0.0.1:5000`, with an operator credential
+(`VOSCUS_OPERATOR_KEYS` and `VOSCUS_CURSOR_SIGNING_KEY` must be set for the
+service):
 
 ```bash
-docker compose stop voscus
+docker compose exec -e VOSCUS_API_URL=http://127.0.0.1:5000 \
+  -e VOSCUS_OPERATOR_KEY=<your-operator-key> voscus \
+  python -m voscus approvals list
 
-docker compose run --rm voscus \
+docker compose exec -e VOSCUS_API_URL=http://127.0.0.1:5000 \
+  -e VOSCUS_OPERATOR_KEY=<your-operator-key> voscus \
   python -m voscus approvals approve <id> --reason "Checked code, looks good"
-
-docker compose start voscus
 ```
+
+Or run the CLI on the host (`pip install voscus-cli`) against the published
+port: `VOSCUS_API_URL=http://127.0.0.1:5000 voscus approvals list`.
+
+> **Git Bash on Windows** rewrites arguments that start with `/` (such as
+> `/app/examples/action.json`) into Windows paths before Docker sees them. Use
+> PowerShell, or prefix the command with `MSYS_NO_PATHCONV=1`.
 
 ## Upgrading from the previous Compose configuration
 

@@ -371,6 +371,100 @@ are retained untouched.
 | `idx_executions_one_root_per_decision` | executions | decision_id where retry parent is NULL (partial UNIQUE) |
 | `idx_executions_one_child_per_retry` | executions | retry_of_execution_id where non-NULL (partial UNIQUE) |
 
+### Read-model indexes (migration 042)
+
+Added for the Chunk C scoped list queries. `NORM(c)` below abbreviates
+`strftime('%Y-%m-%d %H:%M:%f', c)` — the shared constant
+`voscus.db.listing.NORMALIZED_INSTANT`.
+
+**Column order is not "filters first".** Keyset pagination scales only because
+the index supplies the `ORDER BY`; if it does not, SQLite sorts the whole scoped
+result to return one page and the cost grows with the data rather than the page.
+An **optional** equality column placed *between* the scope columns and the sort
+expression breaks exactly that — a query that omits it can no longer use the
+index for ordering. So the order is:
+
+> columns that are **always** present → normalized sort expression → tiebreak id
+> → **optional** equality columns (which still narrow the scan as covering-index
+> residuals, without a table lookup).
+
+Each entry was verified with `EXPLAIN QUERY PLAN`; the tests assert the **absence
+of a sort step**, not merely that the index is named — an index can be chosen for
+an equality filter while SQLite still sorts separately, which is precisely the
+defect this ordering avoids.
+
+`GET /sessions` (migration **043**) is where the "filters first" instinct was
+measured and rejected. The newest-open-Run pick filters on a **set** of statuses
+and orders within each Session, and an equality column placed before the sort
+expression splits the index into one ordered run per matching value — the first
+draft of `idx_runs_session_active` reported
+`USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY` for exactly that reason. With
+`status` trailing the ordering columns the plan is a plain index search. The
+guard behind `409 session_has_open_executions` was measured too: all three of
+its branches already resolve through existing indexes
+(`idx_runs_session_id`, `idx_actions_session_id`,
+`idx_executions_session_id`/`_action_id`), so a candidate
+`executions (session_id, status)` index was **not** shipped — an index no plan
+chooses is dead weight every INSERT pays for. `idx_runs_session_id` is kept
+despite now being a prefix: the guard queries `runs` by `session_id` with no
+agent dimension. `tests/test_session_summary_query_plans.py` and
+`tests/test_migration_043_session_summary_indexes.py` trace the emitted
+statements and assert the absence of the sort step.
+
+`GET /projects` explicitly uses `idx_projects_created` so an optional `status`
+filter cannot tempt SQLite into choosing `idx_projects_status` and adding a
+temporary sort. Its three derived child counts are correlated index-only
+lookups over the existing `idx_sessions_project_id`, `idx_runs_project_id`, and
+`idx_actions_project_id` indexes (SQLite may instead choose a compatible
+covering composite index). `tests/test_projects_query_plans.py` traces and
+EXPLAINs the repository's actual emitted statements, requires no temporary
+B-tree for Project order, and rejects child-table scans without pinning one
+particular covering child index.
+
+| Index | Table | Column(s) | Serves |
+|---|---|---|---|
+| `idx_decisions_session_id` | decisions | session_id | `session_id` has been an unindexed linkage column since migration 033, so deriving a Session's activity full-scanned this table |
+| `idx_executions_session_id` | executions | session_id | same defect, same table role |
+| `idx_projects_created` | projects | `NORM(created_at)`, project_id, status | operator Project list, oldest first. Ordering-first because `GET /projects` applies no default state filter |
+| `idx_sessions_agent_scoped_started` | sessions | project_id, owner_agent_id, `NORM(started_at)`, session_id, status | agent-owned Session list; both ownership dimensions are always present |
+| `idx_sessions_project_scoped_started` | sessions | project_id, `NORM(started_at)`, session_id, status, owner_agent_id | operator Session list across agents. **Not** a redundant prefix of the row above — `owner_agent_id` sits second there, so an operator query that does not constrain it cannot use that index for ordering |
+| `idx_runs_agent_scoped_created` | runs | project_id, owner_agent_id, `NORM(created_at)` DESC, run_id DESC, session_id, status | "my runs" and "my runs in this session" share one index |
+| `idx_runs_project_scoped_created` | runs | project_id, `NORM(created_at)` DESC, run_id DESC, session_id, status | operator Run list, optionally narrowed to one Session |
+| `idx_actions_run_scoped_created` | actions | project_id, run_id, `NORM(created_at)` DESC, action_id DESC, session_id | Actions within one Run — the timeline-shaped read, where `run_id` is always present and so belongs before the sort |
+| `idx_actions_project_scoped_created` | actions | project_id, `NORM(created_at)` DESC, action_id DESC, agent_id, action_type | Actions across a Project, with agent and type residual |
+| `idx_decisions_action_outcome_risk` | decisions | action_id, decision, guarded risk band (expression) | the `EXISTS` subquery behind the `decision` / `risk_level` filters. No sort expression: the subquery tests existence and never orders |
+| `idx_executions_scoped_status` | executions | project_id, run_id, status | scoped Execution composition |
+| `idx_escalations_status_created` | escalations | status, `NORM(created_at)` DESC, escalation_id DESC | `GET /approvals`. **Status first, against the rule above, deliberately** — the route defaults to `status=pending`, so the filter is near-always present *and* highly selective. Ordering-first would walk every resolved approval to fill one page of pending ones. Documented cost: an explicit cross-status listing sorts, bounded by the page limit |
+| `idx_action_relationships_project_child` | action_relationships | project_id, relationship_type, to_action_id | Project-scoped parent lookup. Migration 035's indexes are single-column, so neither serves a scoped lookup without a second probe |
+| `idx_runs_session_active` (**043**) | runs | session_id, owner_agent_id, `NORM(created_at)` DESC, run_id DESC, status | the per-Session Run questions `GET /sessions` asks for every row of a page: the caller's Run counts and the newest open Run. `status` trails the ordering columns — see below |
+| `idx_action_relationships_project_parent` | action_relationships | project_id, relationship_type, from_action_id | Project-scoped children lookup |
+
+**Sort keys are ordered by a normalized expression, never by the raw column.**
+Stored timestamps carry two shapes — ISO-8601 with an offset, and the
+space-separated `'YYYY-MM-DD HH:MM:SS'` written by `DEFAULT CURRENT_TIMESTAMP`.
+Indexing the raw column would order them by punctuation (`' '` is `0x20`, `'T'`
+is `0x54`), so a space-form 14:00 would sort before an ISO 13:00. **No claim is
+made that a plain text timestamp index gives chronological order across
+formats**; only the normalized expression does.
+
+**Expression indexes are matched structurally by SQLite.** A one-character
+difference between the DDL in `042_query_indexes.sql` and the SQL a repository
+emits means the index is silently never used and the query degrades to a full
+scan, with no error. `tests/test_migration_042_query_indexes.py` asserts the
+migration text contains `NORMALIZED_INSTANT` and `RISK_BAND_EXPR` verbatim; that
+test is the only thing standing between the two.
+
+**The risk-band expression is a nested `CASE`, not a conjunction.** A raw
+`json_extract` index **fails to build** on a table containing malformed JSON —
+`json_extract` raises rather than returning NULL — which would abort the
+migration on exactly the databases that most need care. A flat
+`json_valid(...) AND json_type(...)` guard is also unsafe, because SQLite does
+not guarantee `AND` evaluation order; `CASE` is documented as lazy.
+
+**Cost.** Roughly a dozen indexes over tables whose write paths are single-row
+governed mutations, so write amplification is small and bounded. The reads they
+serve are the ones a UI issues per page.
+
 ---
 
 ## JSON Serialization Convention
@@ -416,6 +510,79 @@ is safe.
 | `003_escalate_rename.sql` | Backfill `"REQUIRE_APPROVAL"` → `"ESCALATE"` in `decisions` | `UPDATE … WHERE decision = 'REQUIRE_APPROVAL'` — no-op when already migrated |
 | `004_policy_version.sql` | Add `policy_version TEXT NOT NULL DEFAULT 'unknown'` to `decisions` | Protected at Python layer — `initialize_db` skips if version already in `schema_migrations` |
 | `005_audit_hash_chain.sql` | Add `previous_hash` / `entry_hash` columns; make `action_id` nullable; recreate all 5 indexes and 2 append-only triggers (table recreation required — SQLite cannot `ALTER COLUMN`) | Table recreation with `INSERT OR IGNORE` copy |
+
+### Upgrading past migration 031 — project-key collisions
+
+Migration 031 makes the caller-supplied project scope a **globally unique**
+`project_key`. The pre-031 namespace was agent-relative, so one scope could
+legitimately map to several Projects:
+
+```
+agent_A + "production"  ->  project UUID A
+agent_B + "production"  ->  project UUID B
+```
+
+031 refuses to run while any such collision exists, rather than picking a
+winner by row order. **Expect this on `__default__`**: every agent that ever
+ran without the project header got its own auto-created Project under that
+sentinel, so any deployment with two or more agents collides immediately.
+
+Before upgrading:
+
+```bash
+python scripts/check_project_key_collisions.py --db /path/to/voscus.db
+```
+
+It exits non-zero when work is needed and prints, per colliding key, every
+candidate Project's id, name, creator, creation time, granted agents, and
+bound-record counts. Keep the Project with real history; give the others a
+different key or retire them. There is no safe automatic resolution — any
+generated key changes what existing callers must send.
+
+### Upgrading past migration 033 — historical partial hierarchy links
+
+The released Phase 1 API accepted `session_id` without `run_id`. Migration 033
+deliberately does not guess how to repair those rows: inventing a Run creates
+governance history, while silently discarding the Session link destroys it.
+Before upgrading, inventory both authoritative tables:
+
+```sql
+SELECT 'action' AS kind, action_id AS record_id,
+       project_id, session_id, run_id
+FROM actions
+WHERE (project_id IS NULL) + (session_id IS NULL) + (run_id IS NULL) NOT IN (0, 3)
+UNION ALL
+SELECT 'decision', decision_id, project_id, session_id, run_id
+FROM decisions
+WHERE (project_id IS NULL) + (session_id IS NULL) + (run_id IS NULL) NOT IN (0, 3);
+```
+
+Take a database backup and resolve every returned Action/Decision pair as one
+operator decision:
+
+- if the operation belonged to a real existing Run under that Session, set the
+  same validated `(project_id, session_id, run_id)` triple on both rows;
+- if it was genuinely standalone, clear all three columns on both rows and
+  retain the inventory/export as the migration decision record.
+
+Never synthesize a Run merely to satisfy the constraint. Re-run the inventory,
+then verify the chosen Run belongs to the chosen Session and Project before
+starting the application. Migration 033 fails closed until the inventory is
+empty. Valid Phase 1 Project, Session, Run, Action, Decision, Approval,
+Execution, and audit records are covered from the released migration-030
+boundary by `tests/test_phase1_migration_compatibility.py`.
+
+### Erratum: migration 006's `schema_version` comment
+
+Migration 006's header comment states that `schema_version` on
+"actions/decisions" defaults to `'0.2.0'`. Its own SQL sets **`actions` to
+`'0.2.0'` and `decisions` to `'1.0'`**, and the SQL is authoritative. The two
+columns belong to different versioning axes — the Phase 0 engine payload
+contract and the canonical domain-model contract respectively — and are never
+comparable (docs/phase2-scope.md 10.8).
+
+The comment is deliberately left in place: an applied historical migration is
+the wrong artifact to edit for prose.
 
 **No rollback support in Phase 0.** Migrations are append-only; schema changes
 require new migration files.

@@ -129,6 +129,25 @@ _VALID_EVENT_TYPE: frozenset[str] = frozenset({
     "session_completed",
     "run_started",
     "run_completed",
+    # Explicit Project provisioning (migration 032). Same shape as the 028
+    # events: not Actions, so project_id/project_key/agent_id live in
+    # metadata_json rather than a linkage column.
+    "project_created",
+    "project_grant_added",
+    # Project lifecycle mutations (migration 039). Same shape again: not
+    # Actions, so project_id, the changed field NAMES and the old/new status
+    # live in metadata_json. Field VALUES deliberately do not -- audit is
+    # canonical ordering evidence, not a second Project-state store.
+    "project_updated",
+    "project_archived",
+    # Refused hierarchy linkage (migration 034). One event; the machine-readable
+    # reason rides in metadata_json. action_id/decision_id are permitted but not
+    # required — an incomplete-hierarchy rejection can precede any Action.
+    "hierarchy_link_rejected",
+    # Action-relationship creation (migration 036). Unlike hierarchy linkage,
+    # a causal edge can be asserted long after both Actions exist, so it needs
+    # its own position in the canonical ordering.
+    "action_relationship_recorded",
 })
 
 
@@ -352,11 +371,23 @@ def is_schema_current(conn: sqlite3.Connection) -> bool:  # pylint: disable=too-
     return True
 
 
-def record_action(conn: sqlite3.Connection, action: Action) -> str:
+def record_action(
+    conn: sqlite3.Connection, action: Action, *, initiated_by: str | None = None,
+) -> str:
     """Insert a governance action into the actions table.
 
     Returns the action_id string. Caller owns the transaction.
     Raises DatabaseError for invalid input; sqlite3.IntegrityError for PK conflicts.
+
+    ``initiated_by`` is the ORIGIN CATEGORY (docs/phase2-scope.md 10.4), passed
+    separately because the Phase 0 engine Action has no such field and rejects
+    unknown ones — the value can only be determined server-side. None means
+    "origin not recorded", which is how every pre-035 row reads. The column's
+    CHECK enforces the closed vocabulary.
+
+    This is a bare INSERT: it appends NO audit event. Callers wanting the
+    action_recorded evidence that accompanies a recorded origin must go through
+    DatabaseService.persist_evaluation, which writes both in one transaction.
     """
     if not isinstance(action, Action):
         raise DatabaseError(
@@ -364,22 +395,27 @@ def record_action(conn: sqlite3.Connection, action: Action) -> str:
         )
     d = action.to_dict()
     payload_json = dumps_json(d["payload"])
+    columns = [
+        "action_id", "timestamp", "agent_id", "action_type",
+        "target_system", "target_resource", "payload_json",
+    ]
+    values: list[Any] = [
+        d["id"], d["timestamp"], d["agent_id"], d["action_type"],
+        d["target_system"], d["target_resource"], payload_json,
+    ]
+    # Named only when there is an origin to record. Omitting the column and
+    # writing NULL are the same outcome, and omitting it keeps this INSERT
+    # byte-identical to its pre-035 form -- which the historical migration
+    # tests rely on, since they exercise record_action against schemas that
+    # predate the column.
+    if initiated_by is not None:
+        columns.append("initiated_by")
+        values.append(initiated_by)
+    placeholders = ", ".join("?" * len(columns))
     conn.execute(
-        """
-        INSERT INTO actions
-            (action_id, timestamp, agent_id, action_type,
-             target_system, target_resource, payload_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            d["id"],
-            d["timestamp"],
-            d["agent_id"],
-            d["action_type"],
-            d["target_system"],
-            d["target_resource"],
-            payload_json,
-        ),
+        f"INSERT INTO actions ({', '.join(columns)}) "  # nosec B608 - fixed internal names
+        f"VALUES ({placeholders})",
+        tuple(values),
     )
     return str(d["id"])
 

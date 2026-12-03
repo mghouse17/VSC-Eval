@@ -15,7 +15,7 @@ the first attempt and retain it until the authoritative response is observed.
 
 Note on ``project_id``: the HTTP evaluation endpoints validate the Phase-0 engine
 Action, whose field set does not include ``project_id`` (an unknown action field
-is rejected as ``invalid_action``). ``default_project_id`` is therefore *not*
+is rejected as ``invalid_action``). ``default_project_key`` is therefore *not*
 attached to decision payloads — it is reserved for the future canonical
 approvals/executions routes. Passing a ``project_id`` inside ``action`` would be
 rejected by the server, by design.
@@ -44,6 +44,7 @@ class Decisions(Resource):
         session_id: str | None = None,
         run_id: str | None = None,
         idempotency_key: str,
+        project_key: str | None = None,
         project_id: str | None = None,
     ) -> EvaluationResponse:
         """High-level decision request — composes :meth:`create` (``POST /decisions``).
@@ -56,7 +57,8 @@ class Decisions(Resource):
         """
         response = self.create(
             action, session_id=session_id, run_id=run_id,
-            idempotency_key=idempotency_key, project_id=project_id,
+            idempotency_key=idempotency_key,
+            project_key=project_key, project_id=project_id,
         )
         logger.info(
             "voscus_sdk.decision_requested",
@@ -77,6 +79,7 @@ class Decisions(Resource):
         session_id: str | None = None,
         run_id: str | None = None,
         idempotency_key: str,
+        project_key: str | None = None,
         project_id: str | None = None,
     ) -> EvaluationResponse:
         """Evaluate and **persist** an audited decision via ``POST /decisions``.
@@ -94,9 +97,7 @@ class Decisions(Resource):
         response = self._transport.request(
             "POST", "/decisions", json=payload,
             idempotency_key=require_idempotency_key(idempotency_key),
-            project_id=(
-                project_id if project_id is not None else self._config.default_project_id
-            ),
+            project_key=self._project_key(project_key, project_id),
         )
         return self._parse_model(EvaluationResponse, response)
 

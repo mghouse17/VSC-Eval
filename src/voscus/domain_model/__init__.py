@@ -34,6 +34,7 @@ from voscus.domain_model.common import (
 )
 from voscus.domain_model.decision import Decision, DecisionValidationError, risk_level_for_score
 from voscus.domain_model.enums import (
+    ActionOrigin,
     ActionType,
     ActorType,
     ApprovalStatus,
@@ -87,6 +88,7 @@ __all__ = [
     "compute_request_fingerprint",
     # enums
     "ActionType",
+    "ActionOrigin",
     "ActorType",
     "ApprovalStatus",
     "AuthorizationDisposition",
