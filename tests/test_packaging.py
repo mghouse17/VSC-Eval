@@ -77,3 +77,25 @@ def test_project_urls_point_at_the_public_repository():
     urls = _PYPROJECT["project"]["urls"]
     assert set(urls) >= {"Homepage", "Repository", "Issues", "Documentation"}
     assert all(u.startswith("https://github.com/mghouse17/VSC-Eval") for u in urls.values())
+
+
+def test_pypi_publishing_uses_trusted_publishing_without_stored_tokens():
+    """PyPI's pending publisher trusts `.github/workflows/publish.yml` by name,
+    so the file name is part of the contract. Only the publish job may mint the
+    short-lived OIDC credential; the build job never can; no stored secret is
+    used at all (docs: CONTRIBUTING.md "Releasing")."""
+    import yaml  # pylint: disable=import-outside-toplevel
+
+    path = _REPO_ROOT / ".github" / "workflows" / "publish.yml"
+    text = path.read_text(encoding="utf-8")
+    workflow = yaml.safe_load(text)
+
+    assert "secrets." not in text
+    assert workflow["permissions"] == {}
+    jobs = workflow["jobs"]
+    assert jobs["build"]["permissions"] == {"contents": "read"}
+    assert jobs["publish"]["permissions"] == {"id-token": "write"}
+    assert jobs["publish"]["needs"] == "build"
+    assert "environment" not in jobs["publish"]  # the pending publisher has none
+    steps = [step.get("uses", "") for step in jobs["publish"]["steps"]]
+    assert "pypa/gh-action-pypi-publish@release/v1" in steps
