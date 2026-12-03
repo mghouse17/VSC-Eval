@@ -14,9 +14,11 @@ edited** (a guardrail hook blocks it). Every change is a new file.
 - First line declares the mode (`migration_runner.py` reads it):
   - `-- voscus:atomic` — additive change (new table, column, index). One
     `BEGIN IMMEDIATE`; any error rolls the whole file back.
-  - `-- voscus:atomic:rebuild` — table recreate. Required to change a `CHECK`
-    constraint, because SQLite cannot `ALTER` one. Runs with foreign keys off and
-    a `foreign_key_check` before commit.
+  - `-- voscus:atomic:rebuild` — table recreate. Required to change an existing
+    `CHECK` or other constraint. Newer SQLite (3.53+) can alter some in place, but
+    don't rely on it: deployed runtimes may be older and unnamed constraints can't
+    be dropped by name. Runs with foreign keys off and a `foreign_key_check`
+    before commit. Name new constraints (`CONSTRAINT ck_<table>_<column>`).
 - Then a comment block: what changes, why, and why the mode was chosen.
 
 ## 2. Rebuilds
@@ -25,6 +27,8 @@ Copy the shape of `028_audit_session_run_events.sql`: create `<table>_new` with 
 full new definition, `INSERT INTO <table>_new SELECT ...` with an explicit column
 list, drop the old table, rename, then recreate **every** index and trigger the old
 table had (`grep -n "<table>" src/voscus/db/migrations/*.sql` to find them all).
+Also recreate any view or other table's trigger that references it. Never rename
+the old table first. If two branches picked the same number, renumber the unmerged one.
 For `audit_log`, the append-only triggers from `002_audit_triggers.sql` and the
 hash-chain columns must survive unchanged.
 

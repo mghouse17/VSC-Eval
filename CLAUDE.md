@@ -15,7 +15,7 @@ Python 3.12 (CI), Flask, SQLite (WAL), single gunicorn worker by design.
   hook asks before a full-suite or directory run.
 - Verify with the `test-runner` agent and review with `code-reviewer` (plus
   `security-reviewer` for authority-boundary paths), passing them the changed file
-  list. Use the `ship` skill to finish work.
+  list. Use the `/finish` skill to finish work.
 - Explore with `Grep` / `Glob` and read line ranges. Do not read whole large files:
   `docs/audits/*.md` (thousands of lines), `docs/domain-model.md`,
   `docs/archive/phase2-spec-snapshot.md`.

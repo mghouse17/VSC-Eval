@@ -273,7 +273,7 @@ p95 7.1 ms over 10,000 evaluations.
   invariants, the strongest model does adversarial security review only when
   authority-boundary paths change. I first capped tests at five files and backed off:
   158 test files import `db/store.py`, and five of them can't prove a change to it;
-- a short `CLAUDE.md` with the invariants, plus skills (`ship`, `add-migration`) that
+- a short `CLAUDE.md` with the invariants, plus skills (`finish`, `add-migration`) that
   load only when needed.
 **Why.** It's the same idea as Voscus itself: decide before acting, and keep humans in
 the loop where judgment matters. Deny vs ask follows D2. The developer hook fails

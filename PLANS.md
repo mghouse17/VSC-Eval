@@ -44,7 +44,7 @@ claude/dreamy-franklin-4e1i7a (dev)  ──PR──▶  staging  ──PR (CI ga
 tokens in proportion to the change.
 
 - [x] `CLAUDE.md`, hooks (`pre_tool_use.py`, `post_edit_lint.py`), agents
-      (`test-runner`, `code-reviewer`, `security-reviewer`), skills (`ship`,
+      (`test-runner`, `code-reviewer`, `security-reviewer`), skills (`finish`,
       `add-migration`), `DESIGN_DECISIONS.md`.
 - [x] Tiered testing instead of a fixed five-file cap.
 - [x] Keep `.claude/` tracked (master had started ignoring it), only
