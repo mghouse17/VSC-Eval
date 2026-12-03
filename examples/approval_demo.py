@@ -139,7 +139,8 @@ def main() -> int:  # pylint: disable=too-many-locals,too-many-statements
 
         class Cfg(Config):  # pylint: disable=too-few-public-methods,missing-class-docstring
             VOSCUS_DB_PATH = db_path
-            VOSCUS_ADMIN_KEY = _ADMIN_KEY
+            VOSCUS_OPERATOR_KEYS = {_ADMIN_KEY: "demo-operator"}
+            VOSCUS_CURSOR_SIGNING_KEY = "demo-cursor-signing-key-0123456789abcdef"
 
         app = create_app(Cfg)  # operator side: the real HTTP API
         _tune(app.config["VOSCUS_DB_SERVICE"].connection)
