@@ -26,9 +26,10 @@ dist/
 .env.*
 !.env.example
 
-# IDEs and OS files
+# IDEs, assistants, and OS files
 .idea/
 .vscode/
+.claude/
 .DS_Store
 Thumbs.db
 
