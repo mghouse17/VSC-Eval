@@ -1,3 +1,48 @@
+[build-system]
+# >=77 for PEP 639 SPDX `license` / `license-files`.
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voscus-cli"
+dynamic = ["version"]
+description = "Runtime trust infrastructure for autonomous agents: policy decisions, human approvals, and a tamper-evident audit trail."
+readme = "PYPI_README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+# Compatible ranges, not the exact deployment pins: requirements.txt remains the
+# pinned set the Docker image installs. httpx is capped below 0.29 because its
+# 0.x API is not stable across minor releases.
+dependencies = [
+  "Flask>=3.0.3,<4",
+  "PyYAML>=6.0.2,<7",
+  "httpx>=0.28.1,<0.29",
+]
+
+[project.optional-dependencies]
+# Production WSGI server (Linux/macOS only; the Docker image installs it from
+# requirements.txt). Not needed for the CLI or the local development server.
+server = ["gunicorn>=22.0.0,<23"]
+
+[project.scripts]
+voscus = "voscus.cli:main"
+
+[tool.setuptools.dynamic]
+# Single source of truth: the distribution ships voscus and voscus_sdk together,
+# so it carries the SDK's version string.
+version = { attr = "voscus_sdk.version.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["voscus", "voscus.*", "voscus_sdk", "voscus_sdk.*"]
+
+[tool.setuptools.package-data]
+# Runtime data files: the schema migrations are applied by connect/initialize,
+# the bundled policy is the CLI's fallback default, py.typed marks the SDK typed.
+voscus = ["db/migrations/*.sql", "bundled_policies/*.yaml"]
+voscus_sdk = ["py.typed"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # -m "not performance": timing-budget tests are release-gate/local checks and
