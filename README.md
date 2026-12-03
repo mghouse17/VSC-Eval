@@ -128,6 +128,77 @@ python examples/guarded_git_demo.py       # a force push to a protected branch i
 python examples/github_gateway_demo.py    # seven governed GitHub scenarios
 ```
 
+## Results
+
+Each result below is reproducible from `benchmarks/` against the real Flask
+server, SQLite database and `voscus_sdk` client. Local measurements on a 4-core
+Linux VM (Python 3.13, single worker), not production numbers.
+
+### 1. No retry runs an action twice
+
+`python -m benchmarks.replay_harness --actions 1000`
+
+The REST API and SDK use idempotency keys, a durable operation ledger and
+fenced leases. The harness sends every request through a fault-injecting
+transport, so the SDK retries and the simulated agent re-submits; every action
+is then replayed sequentially and from several threads at once. A server-side
+counter records how many times the executor actually performed each action.
+
+| Measured | Result |
+|---|---|
+| HTTP requests (replay, concurrency and retries) | **12,668** |
+| Injected failures | **5,668** (2,554 lost responses after the server finished, 1,219 connect timeouts, 1,895 × 503) |
+| Actions run more than once | **0 of 1,000** |
+| Replies naming a different operation for the same key | 0 |
+| Audit hash chain | valid (19,554 events) |
+
+Also verified separately: 5,000 simultaneous duplicate requests over HTTP to
+gunicorn (100 keys × 50) produced exactly 100 decisions.
+
+### 2. Every filesystem, shell and Git action is checked before it runs
+
+A deterministic policy, risk and blast-radius pipeline decides ALLOW, WARN,
+ESCALATE or BLOCK before any side effect. Each `/decisions` call also persists
+the action, decision, audit events and ledger row in one transaction.
+
+| Measured (10,000 mixed action evaluations) | Result |
+|---|---|
+| Latency over HTTP | p50 3.4 ms · **p95 7.1 ms** · p99 9.0 ms (budget: p95 < 150 ms) |
+| Outcome mix | 33% ALLOW · 24% WARN · 36% ESCALATE · 7% BLOCK |
+| Credential scanner, 3,000 planted secrets (6 types) | 3,000 detected; 0 false positives across 177 source files |
+| Audit tampering, 100 single-row edits | 100 detected; direct `UPDATE`/`DELETE` refused |
+
+### 3. Six-layer provenance: every action is traceable end to end
+
+`python -m benchmarks.provenance_reconstruction --workflows 5000`
+
+Every agent action sits in one chain, under a Project:
+
+**Session → Run → Action → Decision → Approval → Execution**
+
+The harness generates workflows that cover every outcome (WARN writes, ESCALATE
+approved by a named operator, ESCALATE rejected, BLOCKed credential writes), then
+ignores its own ground truth and rebuilds each workflow from the database alone:
+the hash-chained audit log supplies all six layers and the final outcome, and
+the `actions` table supplies the one link the audit snapshot does not carry
+(which Run an Action belongs to). A workflow counts only if every layer matches,
+including that approved work ran exactly once and rejected or blocked work never
+ran. Small-scale runs reconstruct 100% of workflows; the 5,000-workflow result
+is recorded here once that run is captured.
+
+## Roadmap
+
+1. **Claude Code integration.** A `voscus hook` PreToolUse adapter and `voscus init`
+   so Claude Code's shell, edit and write actions go through the policy engine
+   locally, with no server to run, plus a default policy pack.
+2. **Approval inbox.** Approve or reject escalations from Slack or a web page
+   instead of the CLI/API.
+3. **Session/Run in the audit snapshot.** Record an action's Session and Run in
+   its hash-chained audit event, so provenance needs no relational lookup.
+4. **Phase 2 lineage** from the [Phase 2 spec snapshot](docs/archive/phase2-spec-snapshot.md): `parent_action_id`,
+   `action_relationships`, and session timeline routes.
+5. **Benchmarks in CI** so these results are re-measured on every release.
+
 ## Documentation
 
 Everything is indexed in **[docs/](docs/README.md)**: the
@@ -144,6 +215,7 @@ config/              machine-readable enforcement contract (checked by tests)
 containment/         default-deny router for the containment deployment
 schemas/             JSON schemas for the canonical records
 examples/            runnable end-to-end demos
+benchmarks/          reproducible replay, latency and provenance benchmarks
 docs/                user, API and design documentation
 tests/               unit, integration, contract and Docker tests
 scripts/             test runners, release evidence and deployment verification
