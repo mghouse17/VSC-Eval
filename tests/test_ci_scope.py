@@ -40,6 +40,15 @@ def test_a_local_source_change_runs_its_direct_and_importing_tests(repo):
     assert result.tests == ("tests/test_alpha.py", "tests/test_user_of_alpha.py")
 
 
+def test_source_that_no_test_reaches_goes_full(repo):
+    assert _scope(repo, "src/voscus/other/gamma.py").level == "full"
+
+
+def test_a_package_level_import_counts_as_a_dependent_test(repo):
+    (repo / "tests" / "test_pkg_api.py").write_text("from voscus.pkg import run\n")
+    assert "tests/test_pkg_api.py" in _scope(repo, "src/voscus/pkg/gamma.py").tests
+
+
 def test_prefixed_test_names_are_found(repo):
     assert "tests/test_pkg_beta.py" in _scope(repo, "src/voscus/pkg/beta.py").tests
 
@@ -81,6 +90,30 @@ def test_too_many_dependent_tests_means_full(repo, monkeypatch):
 def test_full_flag_forces_everything_even_for_docs(repo):
     result = _scope(repo, "README.md", full=True)
     assert (result.level, result.lint, result.docker) == ("full", True, True)
+
+
+@pytest.mark.parametrize("path", ["src/voscus/db/store.py", "pyproject.toml", "Makefile"])
+def test_a_full_run_always_includes_the_docker_proof(repo, path):
+    assert _scope(repo, path).docker is True
+
+
+def test_shards_partition_every_test_file_exactly_once(repo):
+    parts = [ci_scope.shard(repo, i, 3) for i in (1, 2, 3)]
+    flat = [f for part in parts for f in part]
+    assert sorted(flat) == sorted(set(flat)) and len(flat) == 5
+    assert parts == [ci_scope.shard(repo, i, 3) for i in (1, 2, 3)]  # deterministic
+
+
+@pytest.mark.parametrize("index,count", [(0, 3), (4, 3), (1, 0)])
+def test_shard_rejects_a_bad_index(repo, index, count):
+    with pytest.raises(ValueError):
+        ci_scope.shard(repo, index, count)
+
+
+def test_cli_shard_prints_one_line_of_files(repo, capsys, monkeypatch):
+    monkeypatch.chdir(repo)
+    assert ci_scope.main(["--shard", "1/2"]) == 0
+    assert capsys.readouterr().out.count("\n") == 1
 
 
 @pytest.mark.parametrize("path,docker", [

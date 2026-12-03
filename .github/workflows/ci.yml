@@ -10,6 +10,7 @@ on:
     branches:
       - main
       - master
+      - staging
   workflow_dispatch:
     inputs:
       voscus_correlation_id:
@@ -17,10 +18,48 @@ on:
         required: true
         type: string
 
-jobs:
-  lint-test-build:
-    runs-on: ubuntu-latest
+# A new push to a pull request supersedes its older run. Pushes to main/master and
+# manual dispatches key on the commit, so a release candidate is never cancelled.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+jobs:
+  # Decides how much CI this change needs (scripts/ci_scope.py). Only pull requests
+  # into `staging` run the scoped path; main/master pushes and PRs, which includes
+  # the staging promotion, always run everything. The base branch name is compared
+  # in the shell, never interpolated into a command.
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      level: ${{ steps.scope.outputs.level }}
+      lint: ${{ steps.scope.outputs.lint }}
+      docker: ${{ steps.scope.outputs.docker }}
+      tests: ${{ steps.scope.outputs.tests }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decide the CI scope
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT" = "pull_request" ] && [ "$BASE_REF" = "staging" ]; then
+            python3 scripts/ci_scope.py --base origin/staging | tee -a "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci_scope.py --full | tee -a "$GITHUB_OUTPUT"
+          fi
+
+  lint:
+    needs: scope
+    if: needs.scope.outputs.lint == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -39,8 +78,98 @@ jobs:
       - name: Lint
         run: pylint src/
 
-      - name: Test
-        run: pytest -m "not performance and not docker" --cov=src/
+  # Full runs split the test files over four runners (balanced by file size, same
+  # split every time). Each runner runs its files exactly as before, one after
+  # another, so no test sees a new kind of interference. Scoped runs use one runner
+  # and only the files the scope script selected.
+  test:
+    needs: scope
+    if: needs.scope.outputs.level == 'full' || (needs.scope.outputs.level == 'scoped' && needs.scope.outputs.tests != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.scope.outputs.level == 'full' && '[1,2,3,4]' || '[1]') }}
+    env:
+      COVERAGE_FILE: cov-shard-${{ matrix.shard }}
+      LEVEL: ${{ needs.scope.outputs.level }}
+      SCOPED_TESTS: ${{ needs.scope.outputs.tests }}
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Test (this runner's share)
+        run: |
+          if [ "$LEVEL" = "full" ]; then
+            FILES=$(python scripts/ci_scope.py --shard "$SHARD/4")
+            pytest -m "not performance and not docker" --cov=src/ --durations=15 $FILES
+          else
+            pytest -m "not performance and not docker" --durations=15 $SCOPED_TESTS
+          fi
+
+      - name: Keep this runner's coverage data
+        if: ${{ env.LEVEL == 'full' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-shard-${{ matrix.shard }}
+          path: cov-shard-${{ matrix.shard }}
+          if-no-files-found: error
+          retention-days: 1
+
+  # Coverage is measured per runner, so the 80% gate (pyproject fail_under) has to
+  # be applied to the merged data, or it would judge a quarter of the suite.
+  coverage:
+    needs: [scope, test]
+    if: needs.scope.outputs.level == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Download every runner's coverage data
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-shard-*
+          merge-multiple: true
+
+      - name: Merge and enforce the coverage gate
+        run: |
+          coverage combine cov-shard-*
+          coverage report
+
+  docker-build:
+    needs: scope
+    if: needs.scope.outputs.level == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Build Docker image
         run: docker build -t voscus-core:ci .
@@ -58,10 +187,30 @@ jobs:
             voscus-core:ci \
             python /app/scripts/container_smoke.py
 
+  # The stable required-check name. It is the one place that says whether the
+  # lint, test, coverage and image jobs above passed: a job skipped by the scope
+  # counts as passed, a failed or cancelled one does not.
+  lint-test-build:
+    needs: [scope, lint, test, coverage, docker-build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to have passed or been skipped by scope
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "$RESULTS"
+          if echo "$RESULTS" | grep -Eq 'failure|cancelled'; then
+            exit 1
+          fi
+
   # This is a separate mandatory release-boundary job. The ordinary unit job
   # excludes Docker tests, so an unavailable daemon cannot turn containment
   # proof into a successful skip.
   docker-containment:
+    needs: scope
+    if: needs.scope.outputs.docker == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -177,8 +326,13 @@ jobs:
   phase1-release-evidence:
     runs-on: ubuntu-latest
     needs:
+      - scope
       - lint-test-build
       - docker-containment
+    if: >-
+      ${{ always() && needs.scope.outputs.level == 'full'
+      && needs.lint-test-build.result == 'success'
+      && needs.docker-containment.result == 'success' }}
     permissions:
       contents: read
     timeout-minutes: 30

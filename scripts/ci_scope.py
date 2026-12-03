@@ -89,7 +89,11 @@ def _importers(path: str, repo: Path, tests: list[str]) -> set[str]:
     if not path.endswith(".py") or path.startswith(("tests/", "scripts/")):
         return set()
     dotted = path.removeprefix("src/").removesuffix(".py").replace("/", ".")
-    needle = re.compile(rf"\b{re.escape(dotted)}\b")
+    names = [dotted]
+    parent = dotted.rsplit(".", 1)[0]
+    if "." in parent:  # a package import (re-exports) counts; the top-level one is too broad
+        names.append(parent)
+    needle = re.compile("|".join(rf"\b{re.escape(n)}\b" for n in names))
     found = set()
     for test in tests:
         try:
@@ -100,30 +104,56 @@ def _importers(path: str, repo: Path, tests: list[str]) -> set[str]:
     return found
 
 
+_FULL = Scope("full", lint=True, docker=True)
+
+
+def _unknown(path: str, direct: set[str]) -> bool:
+    """A path we have no rule for: unknown Python, or a file type we don't recognise."""
+    unknown_python = path.endswith(".py") and not direct and not path.startswith(
+        ("src/", "tests/", "scripts/", "benchmarks/", "examples/", ".claude/"))
+    unknown_type = not path.endswith((".py", ".md")) and not path.startswith(("docs/", ".claude/"))
+    return unknown_python or unknown_type
+
+
 def scope(paths: Sequence[str], repo: Path, *, full: bool = False) -> Scope:
     """Return the CI scope for these changed paths (relative to ``repo``)."""
-    docker = full or any(p.startswith(DOCKER_PREFIXES) or _name(p).startswith(FULL_STARTS)
-                         for p in paths)
+    docker = any(p.startswith(DOCKER_PREFIXES) or _name(p).startswith(FULL_STARTS)
+                 for p in paths)
     if full or any(_is_full(p) for p in paths):
-        return Scope("full", lint=True, docker=docker)
+        return _FULL  # the release job binds the Docker evidence, so full implies it
     code = [p for p in paths if not _is_docs(p)]
     if not code:
         return Scope("docs", docker=docker)
     tests = sorted(str(t.relative_to(repo)) for t in (repo / "tests").rglob("test_*.py"))
     selected: set[str] = set()
+    unknown = False
     for path in code:
         direct = _direct_tests(path, tests)
         importers = set() if path.startswith("tests/") else _importers(path, repo, tests)
         selected |= direct | importers
-        if not direct and path.endswith(".py") and not path.startswith(
-                ("src/", "tests/", "scripts/", "benchmarks/", "examples/", ".claude/")):
-            return Scope("full", lint=True, docker=docker)  # unknown python: don't guess
-        if not path.endswith((".py", ".md")) and not path.startswith(("docs/", ".claude/")):
-            return Scope("full", lint=True, docker=docker)  # unknown file type
-    if len(selected) > MAX_SCOPED_TEST_FILES:
-        return Scope("full", lint=True, docker=docker)
-    return Scope("scoped", tuple(sorted(selected)), lint=any(
-        p.startswith("src/") for p in code), docker=docker)
+        unknown = unknown or _unknown(path, direct)
+    touches_src = any(p.startswith("src/") for p in code)
+    if (unknown or len(selected) > MAX_SCOPED_TEST_FILES
+            or (touches_src and not selected)):  # source nothing tests can't be scoped
+        return _FULL
+    return Scope("scoped", tuple(sorted(selected)), lint=touches_src, docker=docker)
+
+
+def shard(repo: Path, index: int, count: int) -> list[str]:
+    """Test files for runner ``index`` of ``count`` (1-based).
+
+    Greedy by file size so the runners finish at about the same time; ties break by
+    name so the split is the same on every runner and every run.
+    """
+    if not 1 <= index <= count:
+        raise ValueError("shard index must be between 1 and the shard count")
+    files = sorted(str(t.relative_to(repo)) for t in (repo / "tests").rglob("test_*.py"))
+    size = {f: (repo / f).stat().st_size for f in files}
+    bins: list[tuple[int, list[str]]] = [(0, []) for _ in range(count)]
+    for name in sorted(files, key=lambda f: (-size[f], f)):
+        lightest = min(range(count), key=lambda i: (bins[i][0], i))
+        bins[lightest] = (bins[lightest][0] + size[name], bins[lightest][1] + [name])
+    return sorted(bins[index - 1][1])
 
 
 def _changed(base: str) -> list[str]:
@@ -137,8 +167,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--base", help="git ref to diff against (changed paths)")
     parser.add_argument("--full", action="store_true", help="force the full run")
+    parser.add_argument("--shard", metavar="K/N", help="print the test files for runner K of N")
     parser.add_argument("paths", nargs="*", help="explicit paths instead of --base")
     args = parser.parse_args(argv)
+    if args.shard:
+        index, _, count = args.shard.partition("/")
+        print(" ".join(shard(Path.cwd(), int(index), int(count))))
+        return 0
     if not args.paths and not args.base and not args.full:
         parser.error("give --base, --full or paths")
     paths = args.paths or (_changed(args.base) if args.base else [])
