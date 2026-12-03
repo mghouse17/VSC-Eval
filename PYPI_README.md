@@ -30,8 +30,22 @@ voscus --help
 | `voscus approvals list / approve / reject` | Review and resolve pending human approvals | a running server |
 | `voscus audit log` | Read (and `--verify`) the audit trail. Read-only. | the server's database file |
 | `voscus executions get <ID>` | Show one execution record. Read-only. | the server's database file |
+| `voscus demo` | Watch Voscus stop a rogue coding agent, end to end. | Git |
 
 Each command has `--help` and supports `--json`.
+
+## See it in 60 seconds
+
+```bash
+voscus demo
+```
+
+A coding agent commits normal work, tries to commit a hard-coded AWS key, then
+drops a teammate's commit and force-pushes `main`. Voscus allows the first,
+blocks the key before Git runs, and pauses the force push until **you** approve
+or reject it. Everything runs for real in a temporary folder: a Git repository,
+the policy engine, a local Voscus server and the audit trail. Needs Git on your
+`PATH`; add `--auto` to have the human decisions made for you.
 
 ## Quickstart
 

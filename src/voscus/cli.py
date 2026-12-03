@@ -799,7 +799,28 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-local
     )
     get_parser.set_defaults(func=_cmd_executions_get)
 
+    demo_parser = subparsers.add_parser(
+        "demo", help="Watch Voscus stop a rogue coding agent (runs locally, needs Git)",
+    )
+    demo_parser.add_argument(
+        "--auto", action="store_true",
+        help="Make the human decisions automatically (for recordings and CI)",
+    )
+    demo_parser.set_defaults(func=_cmd_demo)
+
     return parser
+
+
+def _cmd_demo(args: argparse.Namespace) -> int:
+    # Imported lazily: the demo pulls in the server, runtime and guarded Git,
+    # which the other commands do not need.
+    from voscus import demo  # pylint: disable=import-outside-toplevel  # see above
+
+    try:
+        return demo.run_demo(auto=args.auto or not sys.stdin.isatty(), operator_cli=main)
+    except demo.DemoError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ENGINE_ERROR
 
 
 def main(argv: list[str] | None = None) -> int:
