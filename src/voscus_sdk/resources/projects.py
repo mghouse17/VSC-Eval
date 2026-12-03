@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import Any, Mapping, Sequence
 
 from voscus_sdk.exceptions import VoscusValidationError
-from voscus_sdk.identifiers import generate_idempotency_key
+from voscus_sdk.identifiers import generate_idempotency_key, path_segment
 from voscus_sdk.models.projects import Project
 from voscus_sdk.resources.base import Resource
 
@@ -123,7 +123,7 @@ class ProjectsResource(Resource):
                 "update requires at least one of name, description or metadata"
             )
         response = self._transport.request(
-            "PATCH", f"/projects/{project_id}", json=payload,
+            "PATCH", f"/projects/{path_segment(project_id, field='project_id')}", json=payload,
         )
         return self._parse_model(Project, response)
 
@@ -139,13 +139,15 @@ class ProjectsResource(Resource):
         no idempotency key is required.
         """
         response = self._transport.request(
-            "POST", f"/projects/{project_id}/archive",
+            "POST", f"/projects/{path_segment(project_id, field='project_id')}/archive",
         )
         return self._parse_model(Project, response)
 
     def get(self, project_id: str) -> Project:
         """Fetch one Project by its durable id — ``GET /projects/{project_id}``."""
-        response = self._transport.request("GET", f"/projects/{project_id}")
+        response = self._transport.request(
+            "GET", f"/projects/{path_segment(project_id, field='project_id')}",
+        )
         return self._parse_model(Project, response)
 
     def list(self, *, limit: int | None = None, offset: int | None = None) -> list[Project]:

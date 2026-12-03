@@ -6,7 +6,7 @@ from typing import Any, Mapping
 from urllib.parse import urlencode
 
 from voscus_sdk.exceptions import VoscusValidationError
-from voscus_sdk.identifiers import generate_idempotency_key
+from voscus_sdk.identifiers import generate_idempotency_key, path_segment
 from voscus_sdk.models.common import Page
 from voscus_sdk.models.sessions import (
     TERMINAL_SESSION_STATUSES,
@@ -42,7 +42,7 @@ class SessionsResource(Resource):
     def get(self, session_id: str, *, project_key: str | None = None,
             project_id: str | None = None) -> Session:
         response = self._transport.request(
-            "GET", f"/sessions/{session_id}",
+            "GET", f"/sessions/{path_segment(session_id, field='session_id')}",
             project_key=self._project_key(project_key, project_id),
         )
         return self._parse_model(Session, response)
@@ -61,7 +61,7 @@ class SessionsResource(Resource):
         if summary is not None:
             body["summary"] = summary
         response = self._transport.request(
-            "PATCH", f"/sessions/{session.session_id}", json=body,
+            "PATCH", f"/sessions/{path_segment(session.session_id, field='session_id')}", json=body,
             idempotency_key=idempotency_key or generate_idempotency_key(),
             project_key=self._project_key(project_key, project_id),
         )
@@ -98,7 +98,7 @@ class SessionsResource(Resource):
                 f"summary must not exceed {_MAX_SUMMARY} characters"
             )
         response = self._transport.request(
-            "POST", f"/sessions/{session.session_id}/cancel",
+            "POST", f"/sessions/{path_segment(session.session_id, field='session_id')}/cancel",
             # The caller's exact bytes: the server fingerprints what it stores,
             # so stripping here would make an idempotent retry a conflict.
             json={"summary": summary},

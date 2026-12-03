@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from voscus_sdk.exceptions import VoscusValidationError
-from voscus_sdk.identifiers import generate_idempotency_key
+from voscus_sdk.identifiers import generate_idempotency_key, path_segment
 from voscus_sdk.models.runs import TERMINAL_RUN_STATUSES, Run, RunStatus
 from voscus_sdk.models.sessions import Session
 from voscus_sdk.resources.base import Resource
@@ -34,7 +34,7 @@ class RunsResource(Resource):
         if not isinstance(objective, str) or not objective.strip():
             raise VoscusValidationError("objective must be a non-empty string")
         response = self._transport.request(
-            "POST", f"/sessions/{session.session_id}/runs",
+            "POST", f"/sessions/{path_segment(session.session_id, field='session_id')}/runs",
             json={"objective": objective, "metadata": self._with_sdk_version(metadata)},
             idempotency_key=idempotency_key or generate_idempotency_key(),
             project_key=self._project_key(project_key, project_id),
@@ -65,7 +65,8 @@ class RunsResource(Resource):
     def get(self, run_id: str, *, project_key: str | None = None,
             project_id: str | None = None) -> Run:
         response = self._transport.request(
-            "GET", f"/runs/{run_id}", project_key=self._project_key(project_key, project_id),
+            "GET", f"/runs/{path_segment(run_id, field='run_id')}",
+            project_key=self._project_key(project_key, project_id),
         )
         return self._parse_model(Run, response)
 
@@ -82,7 +83,7 @@ class RunsResource(Resource):
         if summary is not None:
             body["summary"] = summary
         response = self._transport.request(
-            "PATCH", f"/runs/{run.run_id}", json=body,
+            "PATCH", f"/runs/{path_segment(run.run_id, field='run_id')}", json=body,
             idempotency_key=idempotency_key or generate_idempotency_key(),
             project_key=self._project_key(project_key, project_id),
         )

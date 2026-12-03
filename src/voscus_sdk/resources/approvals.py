@@ -22,7 +22,7 @@ from voscus_sdk.exceptions import (
     VoscusApprovalWaitTimeoutError,
     VoscusConfigError,
 )
-from voscus_sdk.identifiers import generate_idempotency_key
+from voscus_sdk.identifiers import generate_idempotency_key, path_segment
 from voscus_sdk.models.approvals import Approval, ApprovalStatus
 from voscus_sdk.models.common import Page
 from voscus_sdk.resources.base import Resource
@@ -141,7 +141,9 @@ class Approvals(Resource):
 
     def get(self, approval_id: str) -> Approval:
         """Fetch one approval — ``GET /approvals/{id}`` (future server route)."""
-        response = self._transport.request("GET", f"/approvals/{approval_id}")
+        response = self._transport.request(
+            "GET", f"/approvals/{path_segment(approval_id, field='approval_id')}",
+        )
         return self._parse_model(Approval, response)
 
     def wait(
@@ -263,7 +265,7 @@ class Approvals(Resource):
             payload["conditions"] = dict(conditions)
         response = self._transport.request(
             "POST",
-            f"/approvals/{approval_id}/{action}",
+            f"/approvals/{path_segment(approval_id, field='approval_id')}/{action}",
             json=payload,
             idempotency_key=idempotency_key or generate_idempotency_key(),
         )

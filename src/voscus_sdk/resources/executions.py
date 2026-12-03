@@ -34,7 +34,11 @@ from dataclasses import replace
 from typing import Any, Mapping
 
 from voscus_sdk.exceptions import VoscusValidationError
-from voscus_sdk.identifiers import generate_idempotency_key, require_idempotency_key
+from voscus_sdk.identifiers import (
+    generate_idempotency_key,
+    path_segment,
+    require_idempotency_key,
+)
 from voscus_sdk.models.executions import (
     REPORTABLE_EXECUTION_STATUSES,
     Execution,
@@ -105,7 +109,7 @@ class Executions(Resource):
         # caller who wants to set it passes a real project_id on the request.
         response = self._transport.request(
             "POST",
-            f"/actions/{action_id}/executions",
+            f"/actions/{path_segment(action_id, field='action_id')}/executions",
             json=payload,
             idempotency_key=require_idempotency_key(idempotency_key),
         )
@@ -113,7 +117,9 @@ class Executions(Resource):
 
     def get(self, execution_id: str) -> Execution:
         """Fetch an Execution — ``GET /executions/{id}`` (live route)."""
-        response = self._transport.request("GET", f"/executions/{execution_id}")
+        response = self._transport.request(
+            "GET", f"/executions/{path_segment(execution_id, field='execution_id')}",
+        )
         return self._parse_model(Execution, response)
 
     def authorize(self, execution_id: str, *, idempotency_key: str | None = None) -> Execution:
@@ -123,14 +129,17 @@ class Executions(Resource):
     def claim(self, execution_id: str, *, lease_owner: str) -> ExecutionLease:
         """Claim an AUTHORIZED execution for one remote worker."""
         response = self._transport.request(
-            "POST", f"/executions/{execution_id}/lease", json={"lease_owner": lease_owner},
+            "POST", f"/executions/{path_segment(execution_id, field='execution_id')}/lease",
+            json={"lease_owner": lease_owner},
         )
         return self._parse_model(ExecutionLease, response)
 
     def heartbeat(self, lease: ExecutionLease) -> ExecutionLease:
         """Renew a live lease without changing its fencing token."""
         response = self._transport.request(
-            "POST", f"/executions/{lease.execution_id}/lease/heartbeat",
+            "POST",
+            f"/executions/{path_segment(lease.execution_id, field='execution_id')}"
+            "/lease/heartbeat",
             json={"lease": lease.to_reference()},
         )
         return self._parse_model(ExecutionLease, response)
@@ -325,7 +334,7 @@ class Executions(Resource):
         """Seed a new Execution from a FAILED/CANCELLED one (live server route)."""
         response = self._transport.request(
             "POST",
-            f"/executions/{execution_id}/retry",
+            f"/executions/{path_segment(execution_id, field='execution_id')}/retry",
             json={},
             idempotency_key=require_idempotency_key(idempotency_key),
         )
@@ -348,7 +357,7 @@ class Executions(Resource):
             payload["lease"] = lease.to_reference()
         response = self._transport.request(
             "PATCH",
-            f"/executions/{execution_id}",
+            f"/executions/{path_segment(execution_id, field='execution_id')}",
             json=payload,
             idempotency_key=idempotency_key or generate_idempotency_key(),
         )
