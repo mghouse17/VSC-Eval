@@ -266,11 +266,13 @@ p95 7.1 ms over 10,000 evaluations.
   what is sometimes right (full test suite, pushing to master, changing policies, CI
   or containment). Everything else falls through;
 - a post-edit hook that lints only the edited file and stays silent when it's clean;
-- three agents tiered by cost: a cheap model runs only the changed files' direct
-  tests (at most five, named individually), a mid-tier model reviews just that change
-  against our invariants, the strongest model does adversarial security review only
-  when authority-boundary paths change. No agent ever runs the full suite, a whole
-  test directory or `pylint src/`; that's what CI is for;
+- three agents tiered by cost: a cheap model runs tests in proportion to the
+  change (direct tests for a local change, every dependent test file for shared code
+  like the DB layer or engine, the full suite only for global changes or when CI
+  can't cover a merge), a mid-tier model reviews just that change against our
+  invariants, the strongest model does adversarial security review only when
+  authority-boundary paths change. I first capped tests at five files and backed off:
+  158 test files import `db/store.py`, and five of them can't prove a change to it;
 - a short `CLAUDE.md` with the invariants, plus skills (`ship`, `add-migration`) that
   load only when needed.
 **Why.** It's the same idea as Voscus itself: decide before acting, and keep humans in

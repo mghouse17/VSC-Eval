@@ -7,10 +7,12 @@ Python 3.12 (CI), Flask, SQLite (WAL), single gunicorn worker by design.
 
 ## Token budget (read this first)
 
-- **Test and review one change at a time.** Only the changed files and their direct
-  test files (max 5), named individually. Never the full suite, a test directory,
-  `pylint src/`, a whole package or a full benchmark; CI runs all ~4,500 tests and
-  full lint on every push. The hook asks before anything broader runs.
+- **Test in proportion to the change.** Tier 1: a local change runs its direct test
+  files. Tier 2: a change to shared code (db, engine, domain model, config, errors,
+  a public signature) runs every test file that imports it. Tier 3: the full suite
+  (~4,500 tests) only when the change is global, CI can't cover it before a merge,
+  or I ask. CI runs everything on every push, so don't repeat it after a fix. The
+  hook asks before a full-suite or directory run.
 - Verify with the `test-runner` agent and review with `code-reviewer` (plus
   `security-reviewer` for authority-boundary paths), passing them the changed file
   list. Use the `ship` skill to finish work.
