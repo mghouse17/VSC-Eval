@@ -1,5 +1,10 @@
 # Voscus
 
+[![CI](https://github.com/mghouse17/VSC-Eval/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/mghouse17/VSC-Eval/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/voscus-cli)](https://pypi.org/project/voscus-cli/)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)](https://pypi.org/project/voscus-cli/)
+[![License: Apache-2.0](https://img.shields.io/github/license/mghouse17/VSC-Eval)](LICENSE)
+
 **Runtime guardrails for AI agents.** Voscus checks what an autonomous agent is
 about to do *before* it happens, and decides **ALLOW**, **WARN**, **ESCALATE**
 (wait for a human) or **BLOCK**. Every decision, approval and execution is written
