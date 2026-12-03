@@ -70,3 +70,10 @@ def test_distribution_name_and_pypi_readme_is_self_contained():
     text = (_REPO_ROOT / readme_name).read_text(encoding="utf-8")
     assert "](" not in text, "PyPI readme must not contain markdown links"
     assert "github.com" not in text
+
+
+def test_project_urls_point_at_the_public_repository():
+    # PyPI metadata is immutable per version: the links must be right before upload.
+    urls = _PYPROJECT["project"]["urls"]
+    assert set(urls) >= {"Homepage", "Repository", "Issues", "Documentation"}
+    assert all(u.startswith("https://github.com/mghouse17/VSC-Eval") for u in urls.values())

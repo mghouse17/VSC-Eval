@@ -25,6 +25,12 @@ dependencies = [
 # requirements.txt). Not needed for the CLI or the local development server.
 server = ["gunicorn>=22.0.0,<23"]
 
+[project.urls]
+Homepage = "https://github.com/mghouse17/VSC-Eval"
+Documentation = "https://github.com/mghouse17/VSC-Eval/tree/master/docs"
+Repository = "https://github.com/mghouse17/VSC-Eval"
+Issues = "https://github.com/mghouse17/VSC-Eval/issues"
+
 [project.scripts]
 voscus = "voscus.cli:main"
 
