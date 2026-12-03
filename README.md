@@ -55,6 +55,7 @@ The [CLI quickstart](docs/cli.md#quickstart) goes from install to a resolved
 approval in a verified audit trail in about five minutes. The short version:
 
 ```bash
+voscus demo                                    # watch Voscus stop a rogue coding agent (needs Git)
 voscus evaluate --action-json action.json      # preview a decision, no server needed
 voscus approvals list                          # what is waiting for a human?
 voscus approvals approve <ID> --reason "..."   # resolve it
