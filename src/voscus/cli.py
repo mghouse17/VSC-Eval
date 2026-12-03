@@ -800,6 +800,14 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-local
     get_parser.set_defaults(func=_cmd_executions_get)
 
     _add_local_parsers(subparsers)
+    demo_parser = subparsers.add_parser(
+        "demo", help="Watch Voscus stop a rogue coding agent (runs locally, needs Git)",
+    )
+    demo_parser.add_argument(
+        "--auto", action="store_true",
+        help="Make the human decisions automatically (for recordings and CI)",
+    )
+    demo_parser.set_defaults(func=_cmd_demo)
 
     return parser
 
