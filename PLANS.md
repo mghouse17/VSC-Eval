@@ -28,7 +28,7 @@ claude/dreamy-franklin-4e1i7a (dev)  ──PR──▶  staging  ──PR (CI ga
 | # | Plan | Status |
 |---|---|---|
 | 0 | Dev setup: guardrails, agents, staging branch | in progress |
-| 1 | Docs truth pass (provenance gap, roadmap) | not started |
+| 1 | Docs truth pass (provenance gap, roadmap) | done, on staging |
 | 2 | Claude Code integration (`voscus hook`, `voscus init`) | not started |
 | 3 | Fix the stale demos | not started |
 | 4 | Lineage read surface (timeline route, CLI) | not started |
@@ -74,13 +74,13 @@ event as a to-do. Master has since shipped a different, better answer
 So the "gap" is closed by design, and our docs contradict the spec.
 
 **Changes**
-- [ ] README "Results §3": explain that the Run link comes from the write-once
+- [x] README "Results §3": explain that the Run link comes from the write-once
       `actions` row committed atomically with the audit event, not a gap.
-- [ ] README roadmap: replace item 3 with what actually remains (timeline route and
+- [x] README roadmap: replace item 3 with what actually remains (timeline route and
       CLI, plan 4).
-- [ ] D17: replace "Known gap" with the shipped decision and why a success event
+- [x] D17: replace "Known gap" with the shipped decision and why a success event
       would be redundant; remove the `action_linked` line from "What we'd revisit".
-- [ ] Check every path the README and design doc cite still exists (master moved
+- [x] Check every path the README and design doc cite still exists (master moved
       `reports/` to `docs/audits/` and the Phase 2 spec to `docs/archive/`).
 
 **Tests.** Docs only; no test tier. **Done when** no doc promises an event the spec

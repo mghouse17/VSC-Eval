@@ -193,9 +193,13 @@ status CHECK. For growing vocabularies, a lookup table is better.
 Session → Run → Action → Decision → Approval → Execution.
 **Why.** "What caused this change?" needs a single traversal, from the agent session
 down to the exact execution and its outcome.
-**Known gap.** An action's audit event is written before it's attached to its run, so
-the run link lives in `actions.run_id` rather than in the hash chain. The fix is an
-`action_linked` audit event; it's on the roadmap.
+**Linkage without a success event.** I'd first planned an `action_linked` audit event
+so the Run link would live in the hash chain. We went the other way: linkage is
+write-once and trigger-enforced (migration 033), and all three creation paths commit
+persist + audit + link in one transaction, proven by a fault-injection test. A
+success event would only duplicate state the row already holds. Refused links are
+audited (`hierarchy_link_rejected`) after the rollback, since that row is their only
+trace. Details in `docs/phase2-scope.md` §5.4.
 **Where.** `docs/domain-model.md`, `benchmarks/provenance_reconstruction.py`.
 
 ### D18. Boundaries over DRY
@@ -296,6 +300,5 @@ gap between the two modes is a natural free-to-paid line.
 
 - **SQLite → Postgres** once one team outgrows a single writer (D14).
 - **Lookup tables instead of CHECK vocabularies** for anything that will grow (D16).
-- **`action_linked` audit event** so provenance lives entirely in the hash chain (D17).
 - **Correlation trailers in PR bodies and merge commits** to make two more GitHub
   operations automatically recoverable (D7).
