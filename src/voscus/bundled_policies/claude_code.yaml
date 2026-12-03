@@ -1,0 +1,82 @@
+schema_version: "0.2.0"
+policy_version: "2026.12.03"
+name: "claude-code-local-policy"
+source: "voscus-claude-code"
+
+# Policy for the Claude Code PreToolUse adapter (src/voscus/integrations/claude_code).
+#
+# Why this is separate from policies/filesystem.yaml: that policy governs a
+# server-side agent and escalates every overwrite and every Git-tracked mutation.
+# Claude Code edits existing tracked files constantly, so reusing it would prompt
+# on nearly every Edit. Git state also cannot tell Claude's own earlier edits from
+# a person's uncommitted work, so it is deliberately not a trigger here.
+#
+# Rules match the canonical Action built by the filesystem normalizer
+# (target_system "filesystem"). The adapter reports an ordinary in-workspace edit
+# as a code_write, so the engine's data_mutate floor does not fire for it. What
+# stays strict is what an edit can do that Claude Code's own permission prompt
+# cannot see: put a credential on disk, touch protected state, or touch a
+# sensitive path.
+#
+# Structural rejections (workspace escape, symlink escape, .git/.voscus writes,
+# credential reads) happen in preflight before this policy is consulted; the
+# adapter maps each to deny or ask. The engine floors still apply on top.
+
+hard_blocks:
+  - id: "cc-block-truncated-impact"
+    description: "Block operations whose impact could not be fully assessed."
+    conditions:
+      target_system: "filesystem"
+      payload.observed.impact_truncated: true
+    reason: "An operation whose blast radius cannot be bounded must not proceed."
+
+  - id: "cc-block-protected-state"
+    description: "Block mutation of version-control or Voscus state paths."
+    conditions:
+      target_system: "filesystem"
+      payload.observed.protected_voscus: true
+    reason: "Protected .git and .voscus state must never be mutated by an agent."
+
+  - id: "cc-block-secret-in-write"
+    description: "Block a write whose proposed content contains a detected credential."
+    conditions:
+      target_system: "filesystem"
+      payload.observed.secret_detected: true
+    reason: "The content contains a credential pattern; it would be written to disk in plain text."
+
+require_approval:
+  - id: "cc-approval-sensitive-path"
+    description: "Ask before touching a sensitive path (env files, keys, policy, databases)."
+    conditions:
+      target_system: "filesystem"
+      payload.observed.sensitive: true
+    reason: "This path is sensitive (credentials, policy or database files) and needs a person's approval."
+
+  - id: "cc-approval-delete"
+    description: "Ask before deleting files."
+    conditions:
+      target_system: "filesystem"
+      payload.requested.operation: "delete"
+    reason: "Deleting files is destructive and needs a person's approval."
+
+  - id: "cc-approval-multiple-entries"
+    description: "Ask when one operation affects more than one entry."
+    conditions:
+      target_system: "filesystem"
+      payload.observed.multiple_entries: true
+    reason: "This operation affects several files at once and needs a person's approval."
+
+warn:
+  - id: "cc-warn-write"
+    description: "Record every file write."
+    conditions:
+      target_system: "filesystem"
+      payload.requested.operation: "write"
+    reason: "File writes are recorded in the audit log."
+
+  - id: "cc-warn-read"
+    description: "Record every file read."
+    conditions:
+      target_system: "filesystem"
+      payload.requested.operation: "read"
+    reason: "File reads are recorded in the audit log."
