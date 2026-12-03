@@ -1,10 +1,11 @@
 # CLI Reference
 
-Voscus Core ships three command-line tools: `evaluate`, a local preview
+Voscus Core ships four command-line tools: `evaluate`, a local preview
 evaluator that runs a caller-supplied `Action` through the exact same
 canonical engine path as `POST /evaluate`; `approvals`, for reviewing and
-resolving pending human approvals recorded by earlier evaluations; and
-`audit`, a strictly read-only inspector for the audit trail.
+resolving pending human approvals recorded by earlier evaluations; `audit`, a
+strictly read-only inspector for the audit trail; and `executions`, a read-only
+viewer for one execution record.
 
 > **`voscus evaluate` performs local preview evaluation of caller-supplied
 > actions. It does not authenticate connector observations and always uses
@@ -12,26 +13,141 @@ resolving pending human approvals recorded by earlier evaluations; and
 
 ---
 
-## Invoking the command
+## Installing
 
-This project is not currently packaged for installation (no `[project]` /
-`[build-system]` table in `pyproject.toml`), so there is no literal `voscus`
-executable yet. Invoke the module directly:
+Requires Python 3.12 or newer. The PyPI package is `voscus-cli`; it installs the
+`voscus` command plus the `voscus` server package and the `voscus_sdk` client.
 
 ```bash
-python -m voscus evaluate --action-json action.json
+python -m venv .venv
+# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
+pip install voscus-cli
+voscus --help
 ```
 
-A real `voscus` console script would require adding standard Python
-packaging to this repository — out of scope for this task, and not needed for
-local use.
+From a repository checkout, `pip install .` installs the same thing.
+`python -m voscus ...` is always equivalent to `voscus ...`, and works from a
+checkout without installing (with `src` on `PYTHONPATH`).
 
-**Working directory note:** the default `--policy` path
-(`policies/default.yaml`, used when neither `--policy` nor
-`VOSCUS_POLICY_PATH` is set) is resolved **relative to the current working
-directory**, not the repository root or the package location. Either run the
-command from the repository root, or pass an explicit `--policy
-path/to/policy.yaml`.
+The production server extra (`pip install "voscus-cli[server]"`) adds
+gunicorn, which runs on Linux/macOS only. Neither the CLI nor the local
+development server needs it.
+
+---
+
+## Quickstart
+
+Five minutes from install to a resolved approval in a verified audit trail.
+`evaluate` needs no server; `approvals` needs a running Voscus API; `audit`
+and `executions` read the server's database file directly.
+
+### 1. Preview a decision (no server)
+
+```bash
+voscus evaluate --action-json action.json
+```
+
+Use the example `action.json` from [`evaluate`](#evaluate) below. With no
+`--policy` this uses the bundled default policy (see
+[Policy resolution](#policy-resolution)). Nothing is saved.
+
+### 2. Start a local server
+
+The server reads its settings from environment variables. These are the ones
+the CLI flows need; every value below is a **local example — generate your own
+random secrets** (at least 32 characters) for anything beyond a laptop.
+
+| Variable | Who reads it | Purpose |
+|---|---|---|
+| `VOSCUS_DB_PATH` | server, `audit`, `executions` | SQLite file (default `data/voscus.db`) |
+| `VOSCUS_AGENT_KEYS` | server | `agent_id=key` pairs agents authenticate with |
+| `VOSCUS_OPERATOR_KEYS` | server | `operator_id=key` pairs humans use to resolve approvals |
+| `VOSCUS_CURSOR_SIGNING_KEY` | server | ≥32-byte secret; **required** for `approvals list` (else `503 cursor_signing_unavailable`) |
+| `VOSCUS_API_URL` | `approvals` | Server URL, e.g. `http://127.0.0.1:5000` |
+| `VOSCUS_OPERATOR_KEY` | `approvals` | The key half of one `VOSCUS_OPERATOR_KEYS` entry |
+
+```bash
+# macOS/Linux (PowerShell: $env:NAME = "value")
+export VOSCUS_DB_PATH=data/voscus.db
+export VOSCUS_AGENT_KEYS="agent-1=local-agent-key-change-me-0000000000"
+export VOSCUS_OPERATOR_KEYS="alice=local-operator-key-change-me-00000000"
+export VOSCUS_CURSOR_SIGNING_KEY="local-cursor-key-change-me-000000000000"
+
+flask --app voscus.app:create_app run --port 5000 --without-threads
+```
+
+**`--without-threads` is required.** The server holds one SQLite connection per
+process; Flask's threaded development server would run requests on other
+threads, which SQLite rejects, and every database route would return `500`.
+(The Docker image runs gunicorn with one non-threaded worker and is not affected.)
+
+The server uses `policies/default.yaml` relative to its working directory unless
+`VOSCUS_POLICY_PATH` is set. From a repository checkout that just works. After a
+plain `pip install`, point it at the default policy shipped in the package
+(the server has no automatic fallback):
+
+```bash
+export VOSCUS_POLICY_PATH="$(python -c "import pathlib, voscus; print(pathlib.Path(voscus.__file__).parent / 'bundled_policies' / 'default.yaml')")"
+```
+
+### 3. Create an approval
+
+`POST /evaluate` is a preview and saves nothing. An agent records a decision
+with `POST /decisions`; an `ESCALATE` result creates a pending approval. A
+production config change escalates under the default policy:
+
+```bash
+curl -X POST http://127.0.0.1:5000/decisions \
+  -H "Authorization: Bearer local-agent-key-change-me-0000000000" \
+  -H "Idempotency-Key: quickstart-1" \
+  -H "Content-Type: application/json" \
+  -d '{"action": {"agent_id": "agent-1", "action_type": "config_change",
+       "execution_scope": "production", "target_system": "kubernetes",
+       "target_resource": "cluster:prod",
+       "context": {"goal": "Change config", "plan": null, "environment": "production"},
+       "permissions": {"roles": ["engineer"], "can_override": false, "requires_approval": false},
+       "reversibility": {"is_reversible": true, "difficulty": "easy", "time_estimate": null},
+       "payload": {}}}'
+```
+
+(Agents normally do this through the `voscus_sdk` client rather than curl.)
+
+### 4. Resolve it and check the audit trail
+
+In a second terminal (the operator):
+
+```bash
+export VOSCUS_API_URL=http://127.0.0.1:5000
+export VOSCUS_OPERATOR_KEY=local-operator-key-change-me-00000000
+export VOSCUS_DB_PATH=data/voscus.db   # same file the server uses
+
+voscus approvals list
+voscus approvals approve <ID> --reason "Reviewed the change"
+voscus audit log --verify
+```
+
+`approvals list` prints the pending approval's `ID`; after `approve`,
+`audit log` shows `escalation_resolved` with review `approved`, and
+`--verify` reports `Audit chain: valid`.
+
+---
+
+## Policy resolution
+
+`evaluate` picks its policy in this order:
+
+1. `--policy PATH`
+2. `$VOSCUS_POLICY_PATH` (if set — even to an empty value)
+3. `./policies/default.yaml`, **if it exists** in the current working directory
+4. the default policy bundled inside the package (a byte-identical copy of the
+   repository's `policies/default.yaml`)
+
+The bundled policy is a fallback for "no policy chosen", never a recovery path:
+if the path chosen by steps 1–3 is missing, unreadable, or invalid, the command
+fails with `error: policy could not be loaded` (exit `1`) instead of silently
+evaluating against a different policy. `--verbose` logs `policy_source=bundled`
+to stderr when the bundled fallback is used. The output's `Policy Version` line always
+shows which policy version decided.
 
 ---
 
@@ -42,7 +158,7 @@ path/to/policy.yaml`.
 | Flag | Required | Default | Meaning |
 |---|---|---|---|
 | `--action-json PATH` | yes | — | Path to a JSON file containing the Action to evaluate |
-| `--policy PATH` | no | `$VOSCUS_POLICY_PATH` or `policies/default.yaml` | Policy YAML file to evaluate against |
+| `--policy PATH` | no | see [Policy resolution](#policy-resolution) | Policy YAML file to evaluate against |
 | `--json` | no | off | Print the canonical result as JSON instead of a human-readable summary |
 | `--verbose` / `-v` | no | off | Emit one metadata-only log line to stderr per run |
 
@@ -253,6 +369,27 @@ python -m voscus approvals reject  <ID> --reason "..." [--api-url URL] [--json]
 
 Only the server applies the compare-and-swap transition and audit write. The
 request body contains `reason` only; reviewer identity is never caller supplied.
+
+### Request safety
+
+Every approval request carries the operator credential, so the CLI controls
+exactly where it goes:
+
+- **The ID is always one path segment.** `<ID>` is percent-encoded with no
+  safe characters, so `/`, `?`, `#` and `..` inside it cannot add path
+  segments, a query or a fragment. An ID like `../admin/reload-policy#` is
+  sent as `/approvals/..%2Fadmin%2Freload-policy%23/approve`, never as a request
+  to another endpoint. IDs are otherwise treated as opaque strings; ordinary
+  IDs are sent unchanged.
+- **Impossible IDs are refused locally** (exit `2`, `error: invalid approval
+  id`, no request): empty or whitespace-only, `.`, `..`, or containing
+  non-printable characters.
+- **Redirects are never followed.** A `3xx` from the API fails with exit `1`
+  (`approval API redirected (302); redirects are not followed …`) instead of
+  re-sending the credential to the redirect target. Point `VOSCUS_API_URL` at
+  the final URL (for example the `https://` one).
+- `VOSCUS_OPERATOR_KEY` must be printable ASCII; anything else is a
+  configuration error (exit `1`) before any request is made.
 
 > Approving or rejecting an escalation records human feedback. It does not
 > rewrite the original engine decision or risk assessment.
