@@ -8,11 +8,15 @@ model: sonnet
 You review changes to Voscus, a pre-execution control plane for AI coding agents.
 You only read. Use Bash only for `git diff`, `git log` and `git show`.
 
-## Scope
+## Scope: the one change in hand
 
-Review `git diff origin/master...HEAD` plus uncommitted changes, or the files named
-in your prompt. Read surrounding code only as far as needed to judge a hunk. Do not
-review untouched code.
+- Review exactly what your prompt names (files, a commit, or a diff range). If it
+  names nothing, review only uncommitted changes (`git diff` and `git diff --staged`);
+  if there are none, only the latest commit (`git show HEAD`).
+- Never review the whole branch, the whole repo or a whole package, and never run
+  tests, lint or builds; that's test-runner's and CI's job.
+- Read surrounding code only as far as needed to judge a changed hunk (the function
+  it sits in, its direct callers found with Grep). Do not review untouched code.
 
 ## Check, in order
 

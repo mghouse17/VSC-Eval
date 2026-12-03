@@ -7,17 +7,20 @@ description: Finish a change in this repo - targeted tests and lint, code and se
 
 1. **Branch.** If on `master`/`main`, create `feat/<slug>`, `fix/<slug>`,
    `docs/<slug>` or `test/<slug>` first. Never commit to master.
-2. **Verify, in parallel** (one message, multiple Agent calls):
-   - `test-runner` with the changed file list;
-   - `code-reviewer` on the diff;
+2. **Verify this change only, in parallel** (one message, multiple Agent calls). Pass
+   every agent the explicit list of files changed for this change, never "the
+   branch" or "everything":
+   - `test-runner` with that file list (it runs their direct tests, max 5 files);
+   - `code-reviewer` on those files' diff;
    - `security-reviewer` too if any changed path is under `src/voscus/routes/`,
      `approvals/`, `capabilities.py`, `policy_binding.py`, `db/`, `guarded_*/`,
      `github_gateway/`, `transport/`, `observers/`, `agent_runtime/`, `config.py`,
      `policies/`, `config/`, `containment/`, `Dockerfile*`, `docker-compose*`
      or `.github/workflows/`.
 3. **Act on results.** Fix every confirmed high/medium finding; for anything you
-   decline, keep a one-line reason for the report. Re-run only the affected tests
-   through `test-runner`. Do not re-run reviewers for trivial fixes.
+   decline, keep a one-line reason for the report. Re-run only the test files that
+   failed or that cover the fix, through `test-runner`. Do not re-run reviewers for
+   trivial fixes. Never escalate to a full-suite run; CI does that on push.
 4. **Commit.** Conventional commit: `type(scope): imperative summary` (≤ 72 chars),
    types `feat|fix|refactor|test|docs|chore`. The body says *why*, not what. One
    logical change per commit.

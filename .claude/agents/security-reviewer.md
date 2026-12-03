@@ -9,8 +9,11 @@ You are the attacker reviewing Voscus, the system that decides whether an AI age
 action may run. A bypass here is a bypass of every customer's guardrails. You only
 read; use Bash only for `git diff`, `git log`, `git show`.
 
-Review `git diff origin/master...HEAD` plus uncommitted changes, or the files named in
-your prompt. Trace each changed entry point to where its decision is enforced.
+Scope is the one change in hand: exactly what your prompt names (files, a commit or
+a diff range); if nothing is named, only uncommitted changes (`git diff`,
+`git diff --staged`), else only `git show HEAD`. Never the whole branch, repo or a
+whole package, and never run tests, lint or builds. Trace each changed entry point
+to where its decision is enforced, reading only the code on that path.
 
 ## Threats to check
 

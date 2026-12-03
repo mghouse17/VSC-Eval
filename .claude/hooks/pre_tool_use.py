@@ -64,11 +64,7 @@ def _segments(command: str) -> list[list[str]]:
 
 def _pytest_start(args: list[str]) -> int | None:
     """Index just past `pytest` when this command runs pytest, else None."""
-    for index, arg in enumerate(args):
-        name = arg.replace("\\", "/").rsplit("/", 1)[-1]
-        if name in ("pytest", "py.test") and (index == 0 or args[index - 1] == "-m"):
-            return index + 1
-    return None
+    return _program_start(args, ("pytest", "py.test"))
 
 
 def _check_git(args: list[str]) -> dict | None:  # pylint: disable=too-many-return-statements  # one early return per rule
@@ -97,21 +93,43 @@ def _check_git(args: list[str]) -> dict | None:  # pylint: disable=too-many-retu
     return None
 
 
+def _program_start(args: list[str], names: tuple[str, ...]) -> int | None:
+    """Index just past the program when this command runs one of ``names``."""
+    for index, arg in enumerate(args):
+        name = arg.replace("\\", "/").rsplit("/", 1)[-1]
+        if name in names and (index == 0 or args[index - 1] == "-m"):
+            return index + 1
+    return None
+
+
+def _is_single_file(target: str) -> bool:
+    """`tests/test_x.py` or `tests/test_x.py::test_y`, never a directory."""
+    return target.split("::", 1)[0].endswith(".py")
+
+
 def _check_tests(args: list[str], command: str) -> dict | None:
+    """Agents verify one change at a time: named test files, never whole components."""
     if any(script in command for script in FULL_SUITE_SCRIPTS):
         return _decision("ask", "This runs the full quality gate. CI already runs it on "
                                 "every push; ask the user before spending the time.")
+    if re.search(r"-m\s+benchmarks\.", command):
+        return _decision("ask", "Full benchmark runs take minutes. Ask the user first; "
+                                "tests/test_benchmarks.py covers them at small scale.")
     start = _pytest_start(args)
-    if start is None:
+    if start is not None:
+        targets = [a.replace("\\", "/") for a in args[start:] if not a.startswith("-")
+                   and a.replace("\\", "/").startswith(("tests", "benchmarks"))]
+        if not targets or not all(_is_single_file(t) for t in targets):
+            return _decision("ask", "Name individual test files (pytest tests/test_x.py), "
+                                    "not the whole suite or a test directory. CI runs "
+                                    "everything on push.")
         return None
-    targets = [a.replace("\\", "/") for a in args[start:]
-               if a.replace("\\", "/").startswith(("tests/", "tests", "benchmarks/"))]
-    whole_suite = any(t.rstrip("/") == "tests" for t in targets)
-    if not targets or whole_suite:
-        return _decision("ask", "No test files named: this runs the full suite (~4,500 "
-                                "tests, several minutes). Run only the affected files "
-                                "(e.g. pytest tests/test_x.py) unless the user asked "
-                                "for a full run; CI runs everything on push.")
+    start = _program_start(args, ("pylint",))
+    if start is not None:
+        targets = [a for a in args[start:] if not a.startswith("-")]
+        if not targets or not all(t.endswith(".py") for t in targets):
+            return _decision("ask", "Lint only the files you changed (pylint path/to/x.py). "
+                                    "CI lints all of src/.")
     return None
 
 

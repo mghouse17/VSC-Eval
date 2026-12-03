@@ -7,12 +7,13 @@ Python 3.12 (CI), Flask, SQLite (WAL), single gunicorn worker by design.
 
 ## Token budget (read this first)
 
-- **Never run the full suite** (`pytest` with no file args, `scripts/quality.*`,
-  `scripts/test.*`) unless I ask. CI runs all ~4,500 tests on every push. A hook
-  will ask before it runs.
-- Verify with the `test-runner` agent (targeted files only). Review with
-  `code-reviewer`, plus `security-reviewer` for authority-boundary paths. Use the
-  `ship` skill to finish work.
+- **Test and review one change at a time.** Only the changed files and their direct
+  test files (max 5), named individually. Never the full suite, a test directory,
+  `pylint src/`, a whole package or a full benchmark; CI runs all ~4,500 tests and
+  full lint on every push. The hook asks before anything broader runs.
+- Verify with the `test-runner` agent and review with `code-reviewer` (plus
+  `security-reviewer` for authority-boundary paths), passing them the changed file
+  list. Use the `ship` skill to finish work.
 - Explore with `Grep` / `Glob` and read line ranges. Do not read whole large files:
   `reports/*.md` (thousands of lines), `docs/domain-model.md`, `PHASE2_SPEC.md`.
 - For a subsystem, read its doc in `docs/` before its code (table below).
@@ -21,10 +22,9 @@ Python 3.12 (CI), Flask, SQLite (WAL), single gunicorn worker by design.
 ## Commands
 
 ```
-python -m pytest tests/test_<area>.py -q          # targeted tests (pythonpath=src via pyproject)
-python -m pylint src/                              # lint gate: must stay 10.00/10
+python -m pytest tests/test_<module>.py -q        # one change's direct tests (pythonpath=src)
+python -m pylint src/voscus/<pkg>/<module>.py      # changed files only; CI enforces 10.00/10 on src/
 python -m voscus evaluate --action-json examples/action.json
-python -m benchmarks.replay_harness --actions 1000 # README results (minutes; ask first)
 ```
 
 Windows: `scripts\test.cmd`. Running as root breaks 6 tests in
