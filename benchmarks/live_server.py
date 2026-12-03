@@ -18,6 +18,7 @@ from werkzeug.serving import make_server
 
 from voscus.app import create_app
 from voscus.config import Config
+from voscus.db.project_service import ProjectService
 
 AGENT_KEY = "benchmark-agent-key-0123456789"
 AGENT_ID = "benchmark-agent"
@@ -42,6 +43,21 @@ class LiveServer:
         self.app.config["VOSCUS_DB_SERVICE"].close()
 
 
+def _provision_project(app) -> None:
+    """Create the benchmark Project and grant the benchmark agent.
+
+    Projects are provisioned explicitly by an operator; an agent cannot create
+    one by presenting an unknown key (docs/phase2-scope.md §10.2). This runs in
+    the server thread because the app's SQLite connection belongs to it.
+    """
+    conn = app.config["VOSCUS_DB_SERVICE"].connection
+    ProjectService(conn).create_project(
+        project_key=PROJECT, name="benchmark project", owner=OPERATOR_ID,
+        grant_agent_ids=(AGENT_ID,), operation_key=f"provision:{PROJECT}",
+    )
+    conn.commit()
+
+
 def start(root: Path | None = None) -> LiveServer:
     """Start a fresh server with an empty database and workspace under ``root``."""
     root = Path(root or tempfile.mkdtemp(prefix="voscus-bench-"))
@@ -64,6 +80,7 @@ def start(root: Path | None = None) -> LiveServer:
     def serve() -> None:
         try:
             holder["app"] = create_app(BenchmarkConfig)
+            _provision_project(holder["app"])
             holder["server"] = make_server("127.0.0.1", 0, holder["app"])
         except Exception as exc:  # pylint: disable=broad-exception-caught  # re-raised below
             holder["error"] = exc
