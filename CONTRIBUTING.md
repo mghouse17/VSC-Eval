@@ -89,12 +89,17 @@ external gate, not as complete.
 
 ## Releasing
 
-The package is published to PyPI as `voscus-cli`. The version lives in
-`src/voscus_sdk/version.py`.
+The package is published to PyPI as `voscus-cli` by
+[`.github/workflows/publish.yml`](.github/workflows/publish.yml), using PyPI
+Trusted Publishing: no PyPI token exists anywhere, and every file is uploaded
+with an attestation proving which commit and workflow built it.
 
-```powershell
-python -m pip install build twine
-python -m build
-python -m twine check dist/*
-python -m twine upload dist/*
-```
+1. Bump `__version__` in `src/voscus_sdk/version.py` and merge to `master`.
+2. Create a GitHub release whose tag equals that version (for example `0.3.0`).
+   Publishing the release builds and uploads the package. The workflow refuses
+   a tag that does not match the package version.
+3. To publish a release that already exists, run **Publish to PyPI** from the
+   Actions tab with the tag as input.
+
+Do not upload with `twine` from a workstation; files without an attestation
+cannot be traced back to this repository.
