@@ -18,11 +18,11 @@ OVERLAY = ROOT / docker_support.RELEASE_IMAGES_FILE
 
 BACKEND = (
     "ghcr.io/mghouse17/voscus-backend@"
-    "sha256:7f31092c05fa8bab58d7b8a71702ad1defcafe8cfba23bb1bbe27ec6873d0280"
+    "sha256:17de557d1ed2c2bdbcf18c9aa3f250a451e7baee1fb8a4a4852909d1a249ae8a"
 )
 AGENT = (
     "ghcr.io/mghouse17/voscus-agent@"
-    "sha256:7ab4d4ea066dcf3583464ee50490cabbe13917bb0439553354fec2f9949d5a00"
+    "sha256:32ff116495640045a10487bede98641fd67150e52ab97eac8db5626d03144853"
 )
 ROUTER = (
     "ghcr.io/mghouse17/voscus-router@"
