@@ -185,8 +185,9 @@ The harness generates workflows that cover every outcome (WARN writes, ESCALATE
 approved by a named operator, ESCALATE rejected, BLOCKed credential writes), then
 ignores its own ground truth and rebuilds each workflow from the database alone:
 the hash-chained audit log supplies all six layers and the final outcome, and
-the `actions` table supplies the one link the audit snapshot does not carry
-(which Run an Action belongs to). A workflow counts only if every layer matches,
+the `actions` row supplies which Run an Action belongs to. That link is
+write-once (database triggers refuse any re-parenting) and is committed in the
+same transaction as the Action's audit event, so it can't drift from the chain. A workflow counts only if every layer matches,
 including that approved work ran exactly once and rejected or blocked work never
 ran. Small-scale runs reconstruct 100% of workflows; the 5,000-workflow result
 is recorded here once that run is captured.
@@ -198,11 +199,12 @@ is recorded here once that run is captured.
    locally, with no server to run, plus a default policy pack.
 2. **Approval inbox.** Approve or reject escalations from Slack or a web page
    instead of the CLI/API.
-3. **Session/Run in the audit snapshot.** Record an action's Session and Run in
-   its hash-chained audit event, so provenance needs no relational lookup.
-4. **Phase 2 lineage** from the [Phase 2 spec snapshot](docs/archive/phase2-spec-snapshot.md): `parent_action_id`,
-   `action_relationships`, and session timeline routes.
-5. **Benchmarks in CI** so these results are re-measured on every release.
+3. **Session timeline.** `GET /sessions/{id}/timeline` and `voscus sessions` /
+   `runs` / `projects` CLI commands on top of the lineage that already exists
+   (hierarchy enforcement, `action_relationships`).
+4. **Benchmarks in CI** so these results are re-measured on every release.
+
+The detailed, checked-off version of this list is [PLANS.md](PLANS.md).
 
 ## Documentation
 
