@@ -924,7 +924,7 @@ def test_legacy_corruption_can_still_be_simulated_for_read_side_tests(env):
             )
     assert _hierarchy_of(env, "actions", "action_id", action_id)[2] is None
     # Guards are back.
-    other, _ = _action_and_decision(env if False else db, request_id="after")
+    other, _ = _action_and_decision(db, request_id="after")
     with pytest.raises(sqlite3.IntegrityError):
         with env:
             env.execute(

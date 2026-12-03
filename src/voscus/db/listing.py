@@ -194,10 +194,6 @@ class DateRange:
         if self.start is not None and self.end is not None and self.start > self.end:
             raise QueryValidationError("range start must not be after range end")
 
-    @property
-    def is_empty(self) -> bool:
-        return self.start is None and self.end is None
-
     def clauses(self, expression: str) -> tuple[list[str], list[Any]]:
         """Predicates and parameters bounding ``expression``.
 

@@ -870,17 +870,6 @@ class AgentRuntime:  # pylint: disable=too-many-instance-attributes
                 lease=execution_lease,
             )
 
-    def _safe_report(  # pylint: disable=too-many-arguments
-        self, report: Callable[[], Any], execution_id: str, reason: str, *,
-        actor: ActorIdentity, request_id: str,
-    ) -> None:
-        try:
-            report()
-        except Exception:  # pylint: disable=broad-except
-            self._persist_unknown(
-                execution_id, reason, actor=actor, request_id=request_id,
-            )
-
     def _persist_unknown(  # pylint: disable=too-many-arguments
         self, execution_id: str, reason: str, *,
         actor: ActorIdentity, request_id: str, ledger: LedgerRow | None = None,

@@ -262,14 +262,6 @@ def validate_optional_string(
     return value
 
 
-def validate_bool(
-    name: str, value: Any, error_type: type[DomainModelError] = DomainModelError
-) -> bool:
-    if not isinstance(value, bool):
-        raise error_type(f"{name} must be a bool")
-    return value
-
-
 # Size limits for open-ended JSON fields. These are new Phase 1 safeguards —
 # Phase 0's engine.action_schema.Action.payload has no byte-size limit of its
 # own, so this does not change Phase 0 behavior; it only bounds the NEW

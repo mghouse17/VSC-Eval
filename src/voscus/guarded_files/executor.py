@@ -156,11 +156,6 @@ class _MutationProgress:
     was_new_file: bool = False
     source_moved: tuple[Path, Path] | None = None  # (now_at, original_src)
 
-    @property
-    def retry_safe(self) -> bool:
-        """True only when no target state changed and no artifact remains."""
-        return self.phase is MutationPhase.NOT_STARTED and not self.op_dirs
-
 
 # Errors already typed/sanitized that should propagate unchanged.
 _PASSTHROUGH_ERRORS = (

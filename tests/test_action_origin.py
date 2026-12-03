@@ -286,13 +286,6 @@ def test_the_full_chain_preserves_absence(env):
 # --- one authority (D5b truth table) -----------------------------------------
 
 
-def _corrupt_column(conn, action_id, value):
-    with conn:
-        conn.execute(
-            "UPDATE actions SET initiated_by = ? WHERE action_id = ?", (value, action_id)
-        )
-
-
 def _corrupt_snapshot(conn, action_id, *, value, drop=False):
     row = _snapshot_row(conn, action_id)
     metadata = json.loads(row["metadata_json"])
