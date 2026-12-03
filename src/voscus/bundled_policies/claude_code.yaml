@@ -6,7 +6,8 @@ source: "voscus-claude-code"
 # Voscus policy for Claude Code tool calls (`voscus hook`).
 #
 # Rules match the canonical Action built for each Bash, PowerShell, Write, Edit,
-# MultiEdit or NotebookEdit call Claude Code is about to make:
+# MultiEdit, NotebookEdit or MCP (mcp__<server>__<tool>) call Claude Code is
+# about to make:
 #   target_system == "claude_code"
 #   payload.requested.<field>  -> what Claude asked for (untrusted)
 #   payload.observed.<field>   -> facts Voscus derived from the actual input
@@ -106,6 +107,13 @@ require_approval:
       payload.observed.agent_settings_touched: true
     reason: "This changes Claude Code's settings, which could disable these checks."
 
+  - id: "cc-approval-mcp-high-impact"
+    description: "Ask before a high-impact MCP tool (merge, push, deploy, delete, publish, grant...)."
+    conditions:
+      target_system: "claude_code"
+      payload.observed.mcp_high_impact: true
+    reason: "This MCP tool makes a high-impact change in another system (for example merging, pushing, deploying, deleting or granting access)."
+
 warn:
   - id: "cc-warn-shell-unparsed"
     description: "Warn when part of a shell command could not be fully analysed."
@@ -113,3 +121,10 @@ warn:
       target_system: "claude_code"
       payload.observed.shell_unparsed: true
     reason: "Part of this command (command substitution, here-doc or similar) could not be fully analysed."
+
+  - id: "cc-warn-mcp-write"
+    description: "Note MCP tools that change something in another system."
+    conditions:
+      target_system: "claude_code"
+      payload.observed.mcp_writes: true
+    reason: "This MCP tool changes something in another system."

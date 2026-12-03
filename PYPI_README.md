@@ -51,17 +51,20 @@ the policy engine, a local Voscus server and the audit trail. Needs Git on your
 
 ```bash
 cd your-project
-voscus init
+voscus init          # this project, just you
+voscus init --user   # or: every project you open in Claude Code
 ```
 
-Restart Claude Code in that project. Before every Bash, PowerShell, Write and
-Edit call, Voscus checks what the call would actually do:
+Start a new Claude Code session. Before every Bash, PowerShell, Write, Edit and
+MCP tool call, Voscus checks what the call would actually do:
 
 - **Blocked:** writing a credential into a file or command, `rm -rf /` or `~`,
   touching Voscus's own policy and audit trail.
 - **Asks you first:** recursive deletes, `git reset --hard`, force pushes,
   history rewrites, `sudo`, `curl ... | sh`, writes outside the project or to
   `.env`, keys, CI config and Claude Code's own settings.
+- **MCP tools:** high-impact ones (merge, push, deploy, delete, publish, grant...)
+  ask you first; a credential in their arguments is blocked.
 - **Everything else** runs under Claude Code's normal permissions: Voscus never
   auto-approves anything.
 

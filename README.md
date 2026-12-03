@@ -62,8 +62,9 @@ voscus approvals approve <ID> --reason "..."   # resolve it
 voscus audit log --verify                      # prove the trail is intact
 ```
 
-**Using Claude Code?** Run `voscus init` in your project and restart Claude Code.
-Every Bash, Write and Edit call is then checked before it runs: credentials and
+**Using Claude Code?** Run `voscus init` in your project (or `voscus init --user`
+for every project) and start a new session. Every Bash, Write, Edit and MCP tool
+call is then checked before it runs: credentials and
 `rm -rf /` are blocked, force pushes and `curl | sh` ask you first, and every
 decision lands in a local audit trail. See [Claude Code](docs/claude-code.md).
 

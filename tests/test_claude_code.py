@@ -211,8 +211,12 @@ def test_init_merges_is_idempotent_and_remove_is_precise(tmp_path, capsys):
     pre = _commands(settings, "PreToolUse")
     assert settings["permissions"] == {"allow": ["Bash(npm test)"]}
     assert pre[0] == "my-own-hook"
-    assert sum("voscus hook pre-tool-use" in c for c in pre) == 1
-    assert sum("voscus hook post-tool-use" in c for c in _commands(settings, "PostToolUse")) == 1
+    # Exactly one Voscus entry per matcher (built-in tools, MCP tools), however
+    # many times init runs.
+    for event in ("PreToolUse", "PostToolUse"):
+        matchers = [e["matcher"] for e in settings["hooks"][event]
+                    if any("voscus hook" in h["command"] for h in e["hooks"])]
+        assert sorted(matchers) == sorted(claude_code.HOOK_MATCHERS), (event, matchers)
     voscus_hooks = [h for event in ("PreToolUse", "PostToolUse")
                     for e in settings["hooks"][event] for h in e["hooks"]
                     if "voscus hook" in h["command"]]
@@ -237,3 +241,105 @@ def test_init_refuses_to_overwrite_invalid_settings(tmp_path, capsys):
     assert cli.main(["init", "--project", str(tmp_path)]) == cli.EXIT_ENGINE_ERROR
     assert "is not valid JSON" in capsys.readouterr().err
     assert settings.read_text(encoding="utf-8") == "{ not json"
+
+
+# ---------------------------------------------------------------------------
+# MCP tools
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("tool", "tool_input", "expected"), [
+    ("mcp__github__get_pull_request", {"owner": "o", "repo": "r", "pull_number": 1}, "ALLOW"),
+    ("mcp__github__list_issues", {"owner": "o", "repo": "r"}, "ALLOW"),
+    ("mcp__github__merge_pull_request", {"owner": "o", "repo": "r", "pull_number": 1},
+     "ESCALATE"),
+    ("mcp__github__delete_file", {"path": "x"}, "ESCALATE"),
+    ("mcp__vercel__deployProject", {"project": "web"}, "ESCALATE"),
+    ("mcp__github__create_issue", {"title": "bug"}, "WARN"),
+    ("mcp__slack__send_message", {"text": "hi"}, "WARN"),
+    ("mcp__github__create_or_update_file", {"content": f'KEY = "{_FAKE_KEY}"'}, "BLOCK"),
+    ("mcp__context7__resolve_library_id", {"libraryName": "react"}, "ALLOW"),
+])
+def test_mcp_calls_are_decided_from_tool_verbs_and_arguments(tmp_path, tool, tool_input,
+                                                              expected):
+    assert _decision(_hook(tmp_path, tool, tool_input)) == expected
+
+
+def test_mcp_arguments_are_audited_only_as_a_digest(tmp_path):
+    _hook(tmp_path, "mcp__slack__send_message", {"text": "a-very-private-message"})
+    conn = _audit(tmp_path)
+    try:
+        tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+        stored = "\n".join(str(tuple(row)) for table in tables
+                           for row in conn.execute(f"SELECT * FROM {table}"))
+    finally:
+        conn.close()
+    assert "a-very-private-message" not in stored
+    assert "slack/send_message" in stored
+
+
+def test_lookalike_builtin_tools_are_not_governed(tmp_path):
+    for tool in ("TodoWrite", "Read", "WebFetch"):
+        assert _hook(tmp_path, tool, {"x": 1}).stdout == "", tool
+    assert not (tmp_path / ".voscus").exists()
+
+
+# ---------------------------------------------------------------------------
+# User-wide install (--user) and the self-ignoring state directory
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(name="home")
+def _home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(claude_code, "_user_home", lambda: home)
+    return home
+
+
+def test_user_install_covers_every_project_and_removes_cleanly(home, capsys):
+    settings_file = home / ".claude" / "settings.json"
+    settings_file.parent.mkdir()
+    settings_file.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+
+    for _ in range(2):
+        assert cli.main(["init", "--user"]) == cli.EXIT_OK
+    settings = json.loads(settings_file.read_text(encoding="utf-8"))
+    assert settings["theme"] == "dark"
+    matchers = [e["matcher"] for e in settings["hooks"]["PreToolUse"]]
+    assert sorted(matchers) == sorted(claude_code.HOOK_MATCHERS)
+    assert (home / ".voscus" / "claude-code-policy.yaml").is_file()
+
+    assert cli.main(["init", "--user", "--remove"]) == cli.EXIT_OK
+    assert json.loads(settings_file.read_text(encoding="utf-8")) == {"theme": "dark"}
+    capsys.readouterr()
+
+
+def test_user_and_project_scopes_are_exclusive(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["init", "--user", "--project", "."])
+    capsys.readouterr()
+
+
+def test_user_policy_applies_when_the_project_has_none(tmp_path, home):
+    project = tmp_path / "project"
+    project.mkdir()
+    claude_code.install(user=True)
+    policy = home / ".voscus" / "claude-code-policy.yaml"
+    text = policy.read_text(encoding="utf-8")
+    start = text.index('  - id: "cc-approval-recursive-delete"')
+    end = text.index('  - id: "cc-approval-discard-work"')
+    policy.write_text(text[:start] + text[end:], encoding="utf-8")
+    assert _decision(_hook(project, "Bash", {"command": "rm -rf build"})) == "ALLOW"
+
+
+def test_agent_cannot_edit_the_user_policy(tmp_path, home):
+    target = str(home / ".voscus" / "claude-code-policy.yaml")
+    assert _decision(_hook(tmp_path, "Write", {"file_path": target, "content": "x"})) == "BLOCK"
+
+
+def test_state_directory_keeps_itself_out_of_git(tmp_path):
+    _hook(tmp_path, "Bash", {"command": "npm test"})
+    marker = tmp_path / ".voscus" / ".gitignore"
+    assert marker.is_file()
+    assert "*" in marker.read_text(encoding="utf-8").splitlines()

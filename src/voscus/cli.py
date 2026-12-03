@@ -821,20 +821,20 @@ def _cmd_hook(args: argparse.Namespace) -> int:
 def _cmd_init(args: argparse.Namespace) -> int:
     from voscus import claude_code  # pylint: disable=import-outside-toplevel  # lazy import
 
-    project = Path(args.project).resolve()
-    if not project.is_dir():
+    project = None if args.user else Path(args.project).resolve()
+    if project is not None and not project.is_dir():
         print(f"error: {project} is not a directory", file=sys.stderr)
         return EXIT_USAGE_ERROR
     try:
-        report = (claude_code.uninstall(project) if args.remove
-                  else claude_code.install(project))
+        report = (claude_code.uninstall(project, user=args.user) if args.remove
+                  else claude_code.install(project, user=args.user))
     except claude_code.HookError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ENGINE_ERROR
     for line in report:
         print(line)
     if not args.remove:
-        print("Restart Claude Code in this project to load the hooks.")
+        print("Start a new Claude Code session to load the hooks.")
     return EXIT_OK
 
 
@@ -856,10 +856,15 @@ def _add_local_parsers(subparsers) -> None:
     hook_parser.set_defaults(func=_cmd_hook)
 
     init_parser = subparsers.add_parser(
-        "init", help="Add Voscus to Claude Code for this project (just you)",
+        "init", help="Add Voscus to Claude Code (this project, or --user for all)",
     )
-    init_parser.add_argument(
+    scope = init_parser.add_mutually_exclusive_group()
+    scope.add_argument(
         "--project", metavar="DIR", default=".", help="Project directory (default: current)",
+    )
+    scope.add_argument(
+        "--user", action="store_true",
+        help="Install for every project you open in Claude Code (~/.claude/settings.json)",
     )
     init_parser.add_argument(
         "--remove", action="store_true", help="Remove the Voscus hooks again",

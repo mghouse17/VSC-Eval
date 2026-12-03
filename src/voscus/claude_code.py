@@ -1,8 +1,9 @@
 """Claude Code integration: `voscus hook` and `voscus init`.
 
 Claude Code runs `voscus hook pre-tool-use` before every Bash, PowerShell, Write,
-Edit, MultiEdit or NotebookEdit call. The hook turns the call into a canonical
-Action with facts Voscus observed in the actual input (never Claude's claims),
+Edit, MultiEdit, NotebookEdit and MCP (``mcp__<server>__<tool>``) call. The hook
+turns the call into a canonical Action with facts Voscus observed in the actual
+input (never Claude's claims),
 lets the policy engine decide, records the decision in the project's local
 tamper-evident audit trail, and answers Claude Code:
 
@@ -54,12 +55,16 @@ from voscus.observers.models import ObserverLimits
 from voscus.observers.sensitive_paths import classify_paths
 from voscus.observers.shell_analysis import analyze_command
 
-__all__ = ["HookResult", "ToolFacts", "observe", "run_hook", "install", "uninstall"]
+__all__ = ["HookResult", "ToolFacts", "is_governed", "observe", "run_hook", "install",
+           "uninstall"]
 
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})
 WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 GOVERNED_TOOLS = SHELL_TOOLS | WRITE_TOOLS
-HOOK_MATCHER = "Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit"
+MCP_PREFIX = "mcp__"
+# Two matchers: an exact tool list, and a regex for every MCP tool. Kept apart
+# because one regex would also match look-alikes such as "TodoWrite".
+HOOK_MATCHERS = ("Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit", "mcp__.*")
 
 STATE_DIR = ".voscus"
 POLICY_FILE = "claude-code-policy.yaml"
@@ -70,6 +75,23 @@ _AGENT_ID = "claude-code"
 _LOCAL_REVIEWER = "claude-code-user"
 _HOOK_MARKER = "voscus hook"
 _LIMITS = ObserverLimits()
+
+# MCP tools are classified by the verbs in their name. High impact asks you;
+# other writes are noted; reads and anything unclassified fall through to
+# Claude Code's own permission rules (which prompt for MCP tools by default).
+_MCP_HIGH_IMPACT = frozenset({
+    "merge", "push", "deploy", "delete", "remove", "drop", "destroy", "publish", "release",
+    "revoke", "grant", "transfer", "terminate", "force", "reset", "purge", "wipe", "truncate",
+    "rotate", "kill", "uninstall", "approve", "close", "archive", "disable",
+})
+_MCP_WRITES = frozenset({
+    "create", "update", "write", "edit", "send", "post", "put", "patch", "set", "add",
+    "insert", "upload", "commit", "comment", "reply", "assign", "invite", "rename", "move",
+    "modify", "apply", "trigger", "dispatch", "run", "execute", "exec", "start", "stop",
+    "restart", "fork", "enable", "schedule", "submit", "save", "replace", "upsert", "label",
+    "tag", "lock", "unlock", "subscribe", "navigate", "click", "type", "fill", "press",
+    "select", "evaluate", "upgrade", "install", "migrate",
+})
 
 EXIT_OK = 0
 EXIT_BLOCK = 2  # Claude Code treats exit 2 from PreToolUse as "block this call"
@@ -112,11 +134,13 @@ class ToolFacts:  # pylint: disable=too-many-instance-attributes  # one flag per
     sensitive_path: bool = False
     agent_settings_touched: bool = False
     shell_unparsed: bool = False
+    mcp_high_impact: bool = False
+    mcp_writes: bool = False
 
     @property
     def irreversible(self) -> bool:
         return (self.deletes_protected_root or self.recursive_delete or self.discards_work
-                or self.force_push or self.history_rewrite)
+                or self.force_push or self.history_rewrite or self.mcp_high_impact)
 
 
 def _basename(token: str) -> str:
@@ -295,9 +319,41 @@ def _observe_write(tool_name: str, tool_input: dict[str, Any], cwd: Path,
     return facts, str(relative)
 
 
+def _mcp_parts(tool_name: str) -> tuple[str, str]:
+    """``mcp__<server>__<tool>`` -> (server, tool)."""
+    _, _, rest = tool_name.partition(MCP_PREFIX)
+    server, _, tool = rest.partition("__")
+    return server, tool or server
+
+
+def _verbs(name: str) -> set[str]:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
+    return {word for word in re.split(r"[^a-z0-9]+", spaced.lower()) if word}
+
+
+def _observe_mcp(tool_name: str, tool_input: dict[str, Any]) -> tuple[ToolFacts, str]:
+    server, tool = _mcp_parts(tool_name)
+    verbs = _verbs(tool)
+    high_impact = bool(verbs & _MCP_HIGH_IMPACT)
+    arguments = json.dumps(tool_input, sort_keys=True, default=str)
+    facts = ToolFacts(
+        secret_detected=scan_text(arguments, _LIMITS).secret_detected,
+        mcp_high_impact=high_impact,
+        mcp_writes=not high_impact and bool(verbs & _MCP_WRITES),
+    )
+    return facts, f"{server}/{tool}"
+
+
+def is_governed(tool_name: object) -> bool:
+    return isinstance(tool_name, str) and (
+        tool_name in GOVERNED_TOOLS or tool_name.startswith(MCP_PREFIX))
+
+
 def observe(tool_name: str, tool_input: dict[str, Any], *, cwd: Path,
             project_dir: Path) -> tuple[ToolFacts, str]:
     """Derive facts from a governed tool call. Returns (facts, target description)."""
+    if tool_name.startswith(MCP_PREFIX):
+        return _observe_mcp(tool_name, tool_input)
     if tool_name in SHELL_TOOLS:
         command = tool_input.get("command")
         if not isinstance(command, str):
@@ -315,7 +371,12 @@ def observe(tool_name: str, tool_input: dict[str, Any], *, cwd: Path,
 def _build_action(tool_name: str, tool_input: dict[str, Any], tool_use_id: str,
                   facts: ToolFacts, target: str) -> tuple[Action, ConnectorObservation]:
     requested: dict[str, Any] = {"tool": tool_name, "tool_use_id": tool_use_id}
-    if tool_name in SHELL_TOOLS:
+    if tool_name.startswith(MCP_PREFIX):
+        # Never the arguments themselves: they may carry data or secrets.
+        requested["mcp_tool"] = target
+        requested["input_sha256"] = hashlib.sha256(json.dumps(
+            tool_input, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    elif tool_name in SHELL_TOOLS:
         # Never the command text itself: it may carry a secret.
         requested["command_sha256"] = hashlib.sha256(
             str(tool_input.get("command", "")).encode("utf-8")).hexdigest()
@@ -344,14 +405,35 @@ def _build_action(tool_name: str, tool_input: dict[str, Any], tool_use_id: str,
     return action, observation
 
 
+def _user_home() -> Path:
+    return Path.home()
+
+
 def _policy_path(project_dir: Path) -> Path:
-    local = project_dir / STATE_DIR / POLICY_FILE
-    return local if local.is_file() else _BUNDLED_POLICY
+    """The project's policy, else the user's, else the bundled default."""
+    for candidate in (project_dir / STATE_DIR / POLICY_FILE,
+                      _user_home() / STATE_DIR / POLICY_FILE):
+        if candidate.is_file():
+            return candidate
+    return _BUNDLED_POLICY
+
+
+def _ensure_state_dir(directory: Path) -> Path:
+    """Create a .voscus directory that Git ignores on its own.
+
+    With a user-wide install `voscus init` never runs in each project, so the
+    directory keeps itself out of commits instead of relying on .gitignore.
+    """
+    state = directory / STATE_DIR
+    state.mkdir(parents=True, exist_ok=True)
+    marker = state / ".gitignore"
+    if not marker.exists():
+        marker.write_text("# Voscus policy and audit trail: local only.\n*\n", encoding="utf-8")
+    return state
 
 
 def _open_audit(project_dir: Path):
-    state = project_dir / STATE_DIR
-    state.mkdir(parents=True, exist_ok=True)
+    state = _ensure_state_dir(project_dir)
     conn = connect_db(str(state / AUDIT_DB))
     initialize_db(conn)
     return conn
@@ -410,7 +492,7 @@ def _project_dir(payload: dict[str, Any], env: dict[str, str]) -> Path:
 
 def _pre_tool_use(payload: dict[str, Any], env: dict[str, str]) -> HookResult:
     tool_name = payload.get("tool_name")
-    if tool_name not in GOVERNED_TOOLS:
+    if not is_governed(tool_name):
         return HookResult(EXIT_OK)
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
@@ -482,7 +564,10 @@ def _hook_command(event: str) -> str:
     return f'"{python}" -m voscus hook {event}'
 
 
-def _settings_path(project_dir: Path) -> Path:
+def _settings_path(project_dir: Path | None, user: bool) -> Path:
+    if user:
+        return _user_home() / ".claude" / "settings.json"
+    assert project_dir is not None
     return project_dir / ".claude" / "settings.local.json"
 
 
@@ -508,6 +593,15 @@ def _without_voscus(entries: list[Any]) -> list[Any]:
     return kept
 
 
+def _voscus_entries(event: str) -> list[dict[str, Any]]:
+    # onFailure=block: if the hook cannot even start (say its virtual
+    # environment was deleted), Claude Code blocks the call instead of
+    # running it unchecked. Verified against Claude Code 2.1.335.
+    return [{"matcher": matcher, "hooks": [
+        {"type": "command", "command": _hook_command(event), "timeout": 30,
+         "onFailure": "block"}]} for matcher in HOOK_MATCHERS]
+
+
 def _ensure_gitignored(project_dir: Path, lines: tuple[str, ...]) -> list[str]:
     gitignore = project_dir / ".gitignore"
     if not gitignore.exists() and not (project_dir / ".git").exists():
@@ -521,43 +615,42 @@ def _ensure_gitignored(project_dir: Path, lines: tuple[str, ...]) -> list[str]:
     return missing
 
 
-def install(project_dir: Path) -> list[str]:
-    """Wire both hooks into .claude/settings.local.json. Idempotent. Returns a report."""
-    settings_path = _settings_path(project_dir)
+def install(project_dir: Path | None = None, *, user: bool = False) -> list[str]:
+    """Wire both hooks into Claude Code settings. Idempotent. Returns a report.
+
+    Project scope (default) writes .claude/settings.local.json in ``project_dir``;
+    ``user=True`` writes ~/.claude/settings.json, covering every project. Each
+    project still keeps its own audit trail in its .voscus/ directory.
+    """
+    settings_path = _settings_path(project_dir, user)
     settings = _read_settings(settings_path)
     hooks = settings.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         raise HookError(f"{settings_path}: 'hooks' is not an object")
     for event, name in (("PreToolUse", "pre-tool-use"), ("PostToolUse", "post-tool-use")):
-        entries = _without_voscus(list(hooks.get(event) or []))
-        # onFailure=block: if the hook cannot even start (say its virtual
-        # environment was deleted), Claude Code blocks the call instead of
-        # running it unchecked. Verified against Claude Code 2.1.335.
-        entries.append({"matcher": HOOK_MATCHER, "hooks": [
-            {"type": "command", "command": _hook_command(name), "timeout": 30,
-             "onFailure": "block"}]})
-        hooks[event] = entries
+        hooks[event] = _without_voscus(list(hooks.get(event) or [])) + _voscus_entries(name)
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
 
-    report = [f"Hooks added to {settings_path}"]
-    state = project_dir / STATE_DIR
-    state.mkdir(parents=True, exist_ok=True)
+    scope = "every project you open in Claude Code" if user else "this project, just you"
+    report = [f"Hooks added to {settings_path} ({scope})"]
+    state = _ensure_state_dir(_user_home() if user else project_dir)
     policy = state / POLICY_FILE
     if not policy.exists():
         shutil.copyfile(_BUNDLED_POLICY, policy)
         report.append(f"Policy copied to {policy} (edit it to change the rules)")
     else:
         report.append(f"Kept your existing policy at {policy}")
-    ignored = _ensure_gitignored(project_dir, (f"{STATE_DIR}/", ".claude/settings.local.json"))
-    if ignored:
-        report.append("Added to .gitignore: " + ", ".join(ignored))
+    if not user:
+        ignored = _ensure_gitignored(project_dir, (f"{STATE_DIR}/", ".claude/settings.local.json"))
+        if ignored:
+            report.append("Added to .gitignore: " + ", ".join(ignored))
     return report
 
 
-def uninstall(project_dir: Path) -> list[str]:
-    """Remove Voscus's hooks from .claude/settings.local.json; keep .voscus/ intact."""
-    settings_path = _settings_path(project_dir)
+def uninstall(project_dir: Path | None = None, *, user: bool = False) -> list[str]:
+    """Remove Voscus's hooks from the chosen settings file; keep .voscus/ intact."""
+    settings_path = _settings_path(project_dir, user)
     settings = _read_settings(settings_path)
     hooks = settings.get("hooks")
     if not isinstance(hooks, dict):
@@ -572,5 +665,6 @@ def uninstall(project_dir: Path) -> list[str]:
     if not hooks:
         del settings["hooks"]
     settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    where = _user_home() if user else project_dir
     return [f"Hooks removed from {settings_path}",
-            f"Your audit trail and policy are still in {project_dir / STATE_DIR}"]
+            f"Your policy and audit trail are still in {where / STATE_DIR}"]
