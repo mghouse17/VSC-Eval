@@ -92,7 +92,7 @@ def test_ruleset_summaries_are_expanded_and_repository_identity_is_bound():
         return detail
 
     export = rules._expand_ruleset_summaries(  # pylint: disable=protected-access
-        "mghouse17/VoscusMaster",
+        "mghouse17/VSC-Eval",
         {
             "id": CONTRACT["repository"]["id"],
             "full_name": CONTRACT["repository"]["full_name"],
@@ -101,7 +101,7 @@ def test_ruleset_summaries_are_expanded_and_repository_identity_is_bound():
         fetch_detail,
     )
 
-    assert endpoints == ["repos/mghouse17/VoscusMaster/rulesets/41"]
+    assert endpoints == ["repos/mghouse17/VSC-Eval/rulesets/41"]
     assert export["repository"] == CONTRACT["repository"]
     assert export["rulesets"] == [detail]
     assert verify(export) == ([], [])
@@ -118,7 +118,7 @@ def test_ruleset_summaries_are_expanded_and_repository_identity_is_bound():
 def test_ruleset_summary_expansion_rejects_untrustworthy_records(summaries, detail):
     with pytest.raises(rules.RulesUnavailableError):
         rules._expand_ruleset_summaries(  # pylint: disable=protected-access
-            "mghouse17/VoscusMaster",
+            "mghouse17/VSC-Eval",
             {
                 "id": CONTRACT["repository"]["id"],
                 "full_name": CONTRACT["repository"]["full_name"],
@@ -140,7 +140,7 @@ def test_the_contract_targets_the_branch_that_actually_exists():
 def test_the_contract_binds_the_immutable_repository_id():
     """A rename changes full_name; the numeric id is the real identity."""
     assert isinstance(CONTRACT["repository"]["id"], int)
-    assert CONTRACT["repository"]["full_name"] == "mghouse17/VoscusMaster"
+    assert CONTRACT["repository"]["full_name"] == "mghouse17/VSC-Eval"
 
 
 # ---------------------------------------------------------------------------
@@ -346,7 +346,7 @@ def test_a_different_repository_id_is_rejected():
 
 def test_a_renamed_repository_is_rejected():
     export = conforming_export()
-    export["repository"]["full_name"] = "someone-else/VoscusMaster"
+    export["repository"]["full_name"] = "someone-else/VSC-Eval"
     failures, _ = verify(export)
     assert any("repository is" in failure for failure in failures)
 

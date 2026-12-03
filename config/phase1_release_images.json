@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "repository": "mghouse17/VoscusMaster",
+  "repository": "mghouse17/VSC-Eval",
   "release_branch": "master",
   "signing": {
     "method": "sigstore-keyless",
     "issuer": "https://token.actions.githubusercontent.com",
-    "certificate_identity": "https://github.com/mghouse17/VoscusMaster/.github/workflows/sign-release-images.yml@refs/heads/master"
+    "certificate_identity": "https://github.com/mghouse17/VSC-Eval/.github/workflows/sign-release-images.yml@refs/heads/master"
   },
   "images": [
     {

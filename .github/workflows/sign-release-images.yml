@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   sign-and-verify:
-    if: github.repository == 'mghouse17/VoscusMaster' && github.ref == 'refs/heads/master'
+    if: github.repository == 'mghouse17/VSC-Eval' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     environment: phase1-signing
     permissions:
@@ -54,7 +54,7 @@ jobs:
 
       - name: Sign every release digest and verify the signing identity
         env:
-          CERTIFICATE_IDENTITY: https://github.com/mghouse17/VoscusMaster/.github/workflows/sign-release-images.yml@refs/heads/master
+          CERTIFICATE_IDENTITY: https://github.com/mghouse17/VSC-Eval/.github/workflows/sign-release-images.yml@refs/heads/master
           OIDC_ISSUER: https://token.actions.githubusercontent.com
         shell: bash
         run: |

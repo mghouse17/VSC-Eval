@@ -16,7 +16,7 @@ repository:
   # The immutable numeric id is the real identity. A rename changes full_name
   # and would silently re-point a name-only contract at a different repository.
   id: 1241199640
-  full_name: mghouse17/VoscusMaster
+  full_name: mghouse17/VSC-Eval
 
 # The branch Phase 1 releases are cut from. `master` is the repository's actual
 # default; there is no `main` branch, which PR4's documentation wrongly assumed.
