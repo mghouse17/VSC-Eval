@@ -47,6 +47,29 @@ or reject it. Everything runs for real in a temporary folder: a Git repository,
 the policy engine, a local Voscus server and the audit trail. Needs Git on your
 `PATH`; add `--auto` to have the human decisions made for you.
 
+## Use it with Claude Code
+
+```bash
+cd your-project
+voscus init
+```
+
+Restart Claude Code in that project. Before every Bash, PowerShell, Write and
+Edit call, Voscus checks what the call would actually do:
+
+- **Blocked:** writing a credential into a file or command, `rm -rf /` or `~`,
+  touching Voscus's own policy and audit trail.
+- **Asks you first:** recursive deletes, `git reset --hard`, force pushes,
+  history rewrites, `sudo`, `curl ... | sh`, writes outside the project or to
+  `.env`, keys, CI config and Claude Code's own settings.
+- **Everything else** runs under Claude Code's normal permissions: Voscus never
+  auto-approves anything.
+
+Every decision is recorded in `.voscus/audit.db`
+(`voscus audit log --db .voscus/audit.db --verify`). The rules are in
+`.voscus/claude-code-policy.yaml`; edit them to suit your project.
+`voscus init --remove` takes the hooks out again.
+
 ## Quickstart
 
 ### 1. Preview a decision (no server)

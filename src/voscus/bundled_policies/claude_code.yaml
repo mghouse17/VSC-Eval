@@ -1,0 +1,115 @@
+schema_version: "0.2.0"
+policy_version: "2026.12.03"
+name: "claude-code-policy"
+source: "voscus-claude-code"
+
+# Voscus policy for Claude Code tool calls (`voscus hook`).
+#
+# Rules match the canonical Action built for each Bash, PowerShell, Write, Edit,
+# MultiEdit or NotebookEdit call Claude Code is about to make:
+#   target_system == "claude_code"
+#   payload.requested.<field>  -> what Claude asked for (untrusted)
+#   payload.observed.<field>   -> facts Voscus derived from the actual input
+#
+# How a decision reaches Claude Code:
+#   BLOCK    -> the call is denied; Claude is told why
+#   ESCALATE -> Claude Code asks you, showing the reason
+#   WARN     -> the call proceeds; you see the reason
+#   ALLOW    -> Voscus stays silent; Claude Code's own permission rules apply
+#
+# `voscus init` copies this file to .voscus/claude-code-policy.yaml in your
+# project. Edit that copy to change the rules; the hook prefers it.
+
+hard_blocks:
+  - id: "cc-block-secret"
+    description: "Block writing a credential into a file or a shell command."
+    conditions:
+      target_system: "claude_code"
+      payload.observed.secret_detected: true
+    reason: "The content contains a credential pattern; Voscus blocked it. Use an environment variable or a secret manager instead."
+
+  - id: "cc-block-delete-protected-root"
+    description: "Block recursive deletion of the filesystem root, home, or the project itself."
+    conditions:
+      target_system: "claude_code"
+      payload.observed.deletes_protected_root: true
+    reason: "This command recursively deletes the filesystem root, your home directory, or the whole project."
+
+  - id: "cc-block-voscus-state"
+    description: "The agent may not modify Voscus's own policy or audit trail."
+    conditions:
+      target_system: "claude_code"
+      payload.observed.voscus_state_touched: true
+    reason: "This touches .voscus/, which holds Voscus's policy and audit trail. Only you may change it."
+
+require_approval:
+  - id: "cc-approval-recursive-delete"
+    description: "Ask before any other recursive delete."
+    conditions:
+      target_system: "claude_code"
+      payload.observed.recursive_delete: true
+    reason: "This command deletes files recursively."
+
+  - id: "cc-approval-discard-work"
+    description: "Ask before discarding uncommitted work."
+    conditions:
+      target_system: "claude_code"
+      payload.observed.discards_work: true
+    reason: "This discards uncommitted work (git reset --hard or git clean)."
+
+  - id: "cc-approval-force-push"
+    description: "Ask before a force push."
+    conditions:
+      target_system: "claude_code"
+      payload.observed.force_push: true
+    reason: "Force pushes can overwrite other people's commits on the remote."
+
+  - id: "cc-approval-history-rewrite"
+    description: "Ask before rewriting Git history."
+    conditions:
+      target_system: "claude_code"
+      payload.observed.history_rewrite: true
+    reason: "This rewrites Git history (rebase, filter-branch or filter-repo)."
+
+  - id: "cc-approval-privilege"
+    description: "Ask before privileged or permission-widening commands."
+    conditions:
+      target_system: "claude_code"
+      payload.observed.privilege: true
+    reason: "This runs with elevated privileges or widens file permissions."
+
+  - id: "cc-approval-pipe-to-shell"
+    description: "Ask before piping downloaded content into an interpreter."
+    conditions:
+      target_system: "claude_code"
+      payload.observed.pipe_to_shell: true
+    reason: "This downloads content and runs it directly (for example curl ... | sh)."
+
+  - id: "cc-approval-outside-project"
+    description: "Ask before writing outside the project."
+    conditions:
+      target_system: "claude_code"
+      payload.observed.outside_project: true
+    reason: "This writes to a file outside the project directory."
+
+  - id: "cc-approval-sensitive-path"
+    description: "Ask before writing to a sensitive path."
+    conditions:
+      target_system: "claude_code"
+      payload.observed.sensitive_path: true
+    reason: "This writes to a sensitive file (environment, credentials, keys, CI or deployment config)."
+
+  - id: "cc-approval-agent-settings"
+    description: "Ask before the agent changes Claude Code's own settings."
+    conditions:
+      target_system: "claude_code"
+      payload.observed.agent_settings_touched: true
+    reason: "This changes Claude Code's settings, which could disable these checks."
+
+warn:
+  - id: "cc-warn-shell-unparsed"
+    description: "Warn when part of a shell command could not be fully analysed."
+    conditions:
+      target_system: "claude_code"
+      payload.observed.shell_unparsed: true
+    reason: "Part of this command (command substitution, here-doc or similar) could not be fully analysed."

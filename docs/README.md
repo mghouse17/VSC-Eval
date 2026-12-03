@@ -7,6 +7,7 @@ Documents marked *normative* define contracts that tests enforce.
 
 | Document | What it covers |
 |---|---|
+| [Claude Code](claude-code.md) | Check every Claude Code action before it runs: `voscus init`, the rules, the audit trail |
 | [CLI reference](cli.md) | Install, the 5-minute quickstart, every `voscus` command, flag and exit code |
 | [HTTP API reference](api.md) | Every route, its authentication, request and response shapes, and errors |
 | [Deployment](deployment.md) | Docker and Docker Compose, configuration, volumes, backup, and upgrades |

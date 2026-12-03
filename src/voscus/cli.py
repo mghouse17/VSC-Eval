@@ -799,6 +799,47 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-local
     )
     get_parser.set_defaults(func=_cmd_executions_get)
 
+    _add_local_parsers(subparsers)
+
+    return parser
+
+
+def _cmd_hook(args: argparse.Namespace) -> int:
+    # Imported lazily so the hook never loads the web server.
+    from voscus import claude_code  # pylint: disable=import-outside-toplevel  # see above
+
+    # Raw bytes as UTF-8: the console's default encoding would mangle file content.
+    stdin_text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+    result = claude_code.run_hook(args.event, stdin_text, dict(os.environ))
+    if result.stdout:
+        sys.stdout.write(result.stdout + "\n")
+    if result.stderr:
+        sys.stderr.write(result.stderr + "\n")
+    return result.exit_code
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    from voscus import claude_code  # pylint: disable=import-outside-toplevel  # lazy import
+
+    project = Path(args.project).resolve()
+    if not project.is_dir():
+        print(f"error: {project} is not a directory", file=sys.stderr)
+        return EXIT_USAGE_ERROR
+    try:
+        report = (claude_code.uninstall(project) if args.remove
+                  else claude_code.install(project))
+    except claude_code.HookError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ENGINE_ERROR
+    for line in report:
+        print(line)
+    if not args.remove:
+        print("Restart Claude Code in this project to load the hooks.")
+    return EXIT_OK
+
+
+def _add_local_parsers(subparsers) -> None:
+    """Commands that run entirely on this machine: the demo and Claude Code setup."""
     demo_parser = subparsers.add_parser(
         "demo", help="Watch Voscus stop a rogue coding agent (runs locally, needs Git)",
     )
@@ -808,7 +849,22 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-local
     )
     demo_parser.set_defaults(func=_cmd_demo)
 
-    return parser
+    hook_parser = subparsers.add_parser(
+        "hook", help="Claude Code hook entry point (configured by `voscus init`)",
+    )
+    hook_parser.add_argument("event", choices=("pre-tool-use", "post-tool-use"))
+    hook_parser.set_defaults(func=_cmd_hook)
+
+    init_parser = subparsers.add_parser(
+        "init", help="Add Voscus to Claude Code for this project (just you)",
+    )
+    init_parser.add_argument(
+        "--project", metavar="DIR", default=".", help="Project directory (default: current)",
+    )
+    init_parser.add_argument(
+        "--remove", action="store_true", help="Remove the Voscus hooks again",
+    )
+    init_parser.set_defaults(func=_cmd_init)
 
 
 def _cmd_demo(args: argparse.Namespace) -> int:
