@@ -12,6 +12,11 @@
 __pycache__
 *.py[cod]
 .pytest_cache
+# Local pytest --basetemp scratch directories (mirrors .gitignore). They can hold
+# gigabytes of test databases and workspaces and must never enter the context.
+.pytest-*
+.pytest_*
+pytest-*
 .coverage
 htmlcov
 coverage.xml
