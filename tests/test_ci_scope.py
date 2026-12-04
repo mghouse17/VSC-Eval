@@ -78,6 +78,20 @@ def test_unknown_paths_go_full_instead_of_being_guessed(repo, path):
     assert _scope(repo, path).level == "full"
 
 
+@pytest.mark.parametrize("path", [
+    "tests/agent_runtime_support.py", "tests/__init__.py", "tests/factories.py",
+    "src/voscus/anything/errors.py", "src/voscus_sdk/models/runs.py",
+    "scripts/container_smoke.py",
+])
+def test_helpers_shared_names_and_untested_scripts_go_full(repo, path):
+    assert _scope(repo, path).level == "full"
+
+
+def test_a_script_with_its_own_test_stays_scoped(repo):
+    (repo / "tests" / "test_review_scope.py").write_text("x = 1\n")
+    assert _scope(repo, "scripts/review_scope.py").tests == ("tests/test_review_scope.py",)
+
+
 def test_one_shared_path_makes_a_mixed_change_full(repo):
     assert _scope(repo, "README.md", "src/voscus/db/store.py").level == "full"
 

@@ -32,7 +32,7 @@ FULL_PREFIXES = (
     ".github/", "containment/",
 )
 FULL_NAMES = {"conftest.py", "pyproject.toml", "gunicorn.conf.py", ".dockerignore",
-              "retry_safe.py", "config.py"}
+              "retry_safe.py", "config.py", "errors.py", "models.py"}
 FULL_STARTS = ("requirements", "Dockerfile", "docker-compose")
 DOCKER_PREFIXES = ("containment/", ".github/", "scripts/containment_",
                    "scripts/validate_phase1_containment", "tests/docker_support",
@@ -63,7 +63,10 @@ def _is_docs(path: str) -> bool:
 
 def _is_full(path: str) -> bool:
     name = _name(path)
-    return (path.startswith(FULL_PREFIXES) or name in FULL_NAMES
+    # A test helper (tests/*_support.py, factories, __init__) is imported by tests we
+    # can't find by name, so it is treated like shared code.
+    helper = path.startswith("tests/") and not name.startswith("test_")
+    return (helper or path.startswith(FULL_PREFIXES) or name in FULL_NAMES
             or name.startswith(FULL_STARTS) or path == "src/voscus/routes/support.py")
 
 
@@ -110,7 +113,7 @@ _FULL = Scope("full", lint=True, docker=True)
 def _unknown(path: str, direct: set[str]) -> bool:
     """A path we have no rule for: unknown Python, or a file type we don't recognise."""
     unknown_python = path.endswith(".py") and not direct and not path.startswith(
-        ("src/", "tests/", "scripts/", "benchmarks/", "examples/", ".claude/"))
+        ("src/", "tests/", "benchmarks/", "examples/", ".claude/"))
     unknown_type = not path.endswith((".py", ".md")) and not path.startswith(("docs/", ".claude/"))
     return unknown_python or unknown_type
 

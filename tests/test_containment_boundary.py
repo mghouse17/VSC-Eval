@@ -278,8 +278,10 @@ def test_ci_requires_a_separate_non_skippable_docker_boundary_job():
     ordinary_steps = workflow["jobs"]["test"]["steps"]
     ordinary_test = next(step for step in ordinary_steps if step["name"].startswith("Test"))
     assert "not docker" in ordinary_test["run"]
-    assert "test" in workflow["jobs"]["lint-test-build"]["needs"]
-    assert "docker" not in workflow["jobs"]["lint-test-build"]["needs"]
+    gate = workflow["jobs"]["lint-test-build"]
+    assert {"scope", "lint", "test", "coverage", "docker-build"} <= set(gate["needs"])
+    assert "docker-containment" not in gate["needs"]  # the proof stays its own job
+    assert gate["if"] == "always()"  # a failed dependency must not skip the gate
 
     containment = workflow["jobs"]["docker-containment"]
     steps = containment["steps"]

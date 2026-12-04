@@ -48,12 +48,16 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
+        # Written to a file first: `cmd | tee` would hide a failing script behind
+        # tee's exit status and publish empty outputs, which skips every job.
         run: |
           if [ "$EVENT" = "pull_request" ] && [ "$BASE_REF" = "staging" ]; then
-            python3 scripts/ci_scope.py --base origin/staging | tee -a "$GITHUB_OUTPUT"
+            python3 scripts/ci_scope.py --base origin/staging > scope.out
           else
-            python3 scripts/ci_scope.py --full | tee -a "$GITHUB_OUTPUT"
+            python3 scripts/ci_scope.py --full > scope.out
           fi
+          cat scope.out
+          cat scope.out >> "$GITHUB_OUTPUT"
 
   lint:
     needs: scope
@@ -196,14 +200,33 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require every job to have passed or been skipped by scope
+      - name: Require each job to have passed, or to have been skipped by scope
         env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
+          LEVEL: ${{ needs.scope.outputs.level }}
+          LINT: ${{ needs.scope.outputs.lint }}
+          HAS_TESTS: ${{ needs.scope.outputs.tests != '' }}
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          COVERAGE_RESULT: ${{ needs.coverage.result }}
+          BUILD_RESULT: ${{ needs.docker-build.result }}
         run: |
-          echo "$RESULTS"
-          if echo "$RESULTS" | grep -Eq 'failure|cancelled'; then
-            exit 1
-          fi
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$SCOPE_RESULT" = success ] || fail "scope did not succeed: $SCOPE_RESULT"
+          case "$LEVEL" in docs|scoped|full) ;; *) fail "scope produced no valid level";; esac
+          # A job the scope said should run must have succeeded; any other job may
+          # only have been skipped. A failed or cancelled job is never acceptable.
+          expect() {
+            if [ "$3" = true ]; then
+              [ "$2" = success ] || fail "$1 should have run and succeeded, got: $2"
+            else
+              case "$2" in success|skipped) ;; *) fail "$1 ended as: $2";; esac
+            fi
+          }
+          expect lint "$LINT_RESULT" "$([ "$LINT" = true ] && echo true || echo false)"
+          expect test "$TEST_RESULT" "$([ "$LEVEL" = full ] || { [ "$LEVEL" = scoped ] && [ "$HAS_TESTS" = true ]; } && echo true || echo false)"
+          expect coverage "$COVERAGE_RESULT" "$([ "$LEVEL" = full ] && echo true || echo false)"
+          expect docker-build "$BUILD_RESULT" "$([ "$LEVEL" = full ] && echo true || echo false)"
 
   # This is a separate mandatory release-boundary job. The ordinary unit job
   # excludes Docker tests, so an unavailable daemon cannot turn containment
