@@ -809,7 +809,9 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     from voscus import claude_code  # pylint: disable=import-outside-toplevel  # see above
 
     # Raw bytes as UTF-8: the console's default encoding would mangle file content.
-    stdin_text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+    # utf-8-sig drops a leading byte-order mark, which Windows PowerShell adds to
+    # piped text; without this every such call failed to parse and was blocked.
+    stdin_text = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace")
     result = claude_code.run_hook(args.event, stdin_text, dict(os.environ))
     if result.stdout:
         sys.stdout.write(result.stdout + "\n")

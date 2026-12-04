@@ -343,3 +343,21 @@ def test_state_directory_keeps_itself_out_of_git(tmp_path):
     marker = tmp_path / ".voscus" / ".gitignore"
     assert marker.is_file()
     assert "*" in marker.read_text(encoding="utf-8").splitlines()
+
+
+def test_hook_accepts_input_with_a_utf8_byte_order_mark(tmp_path, monkeypatch, capsys):
+    """Windows PowerShell prefixes piped text with a BOM; it must still parse."""
+    import io  # pylint: disable=import-outside-toplevel
+
+    payload = json.dumps({"cwd": str(tmp_path), "tool_name": "Write",
+                          "tool_input": {"file_path": "config.py",
+                                         "content": f'KEY = "{_FAKE_KEY}"'},
+                          "tool_use_id": "t-bom"})
+    stdin = io.TextIOWrapper(io.BytesIO(b"\xef\xbb\xbf" + payload.encode("utf-8")))
+    monkeypatch.setattr("sys.stdin", stdin)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
+    code = cli.main(["hook", "pre-tool-use"])
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
