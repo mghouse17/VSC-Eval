@@ -273,9 +273,15 @@ def test_secret_mounts_require_operator_supplied_files():
 
 def test_ci_requires_a_separate_non_skippable_docker_boundary_job():
     workflow = yaml.safe_load(_CI_WORKFLOW.read_text(encoding="utf-8"))
-    ordinary_steps = workflow["jobs"]["lint-test-build"]["steps"]
-    ordinary_test = next(step for step in ordinary_steps if step["name"] == "Test")
+    # The ordinary unit tests run in the sharded `test` job; `lint-test-build` is
+    # the stable required-check name that gates on it.
+    ordinary_steps = workflow["jobs"]["test"]["steps"]
+    ordinary_test = next(step for step in ordinary_steps if step["name"].startswith("Test"))
     assert "not docker" in ordinary_test["run"]
+    gate = workflow["jobs"]["lint-test-build"]
+    assert {"scope", "lint", "test", "coverage", "docker-build"} <= set(gate["needs"])
+    assert "docker-containment" not in gate["needs"]  # the proof stays its own job
+    assert gate["if"] == "always()"  # a failed dependency must not skip the gate
 
     containment = workflow["jobs"]["docker-containment"]
     steps = containment["steps"]

@@ -360,7 +360,7 @@ def test_ci_release_evidence_job_is_a_dependent_retained_check():
         (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     )
     job = workflow["jobs"]["phase1-release-evidence"]
-    assert set(job["needs"]) == {"lint-test-build", "docker-containment"}
+    assert set(job["needs"]) == {"scope", "lint-test-build", "docker-containment"}
     assert job["permissions"] == {"contents": "read"}
     steps = job["steps"]
     checkout = next(
@@ -599,8 +599,11 @@ def test_the_release_job_binds_the_same_run_and_attempt_artifact():
 def test_all_three_required_checks_are_named_consistently():
     """README and docs/deployment.md disagreed; deployment.md was right."""
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
-    assert set(workflow["jobs"]) == {
-        "lint-test-build", "docker-containment", "phase1-release-evidence",
+    required = {"lint-test-build", "docker-containment", "phase1-release-evidence"}
+    # The rest are the scope/shard/coverage jobs the gate `lint-test-build` waits on.
+    assert required <= set(workflow["jobs"])
+    assert set(workflow["jobs"]) - required == {
+        "scope", "lint", "test", "coverage", "docker-build",
     }
     for document in ("README.md", "docs/deployment.md"):
         text = (ROOT / document).read_text(encoding="utf-8")
