@@ -1,5 +1,10 @@
 # Voscus
 
+[![CI](https://github.com/mghouse17/VSC-Eval/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/mghouse17/VSC-Eval/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/voscus-cli)](https://pypi.org/project/voscus-cli/)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)](https://pypi.org/project/voscus-cli/)
+[![License: Apache-2.0](https://img.shields.io/github/license/mghouse17/VSC-Eval)](LICENSE)
+
 **Runtime guardrails for AI agents.** Voscus checks what an autonomous agent is
 about to do *before* it happens, and decides **ALLOW**, **WARN**, **ESCALATE**
 (wait for a human) or **BLOCK**. Every decision, approval and execution is written
@@ -50,13 +55,20 @@ The [CLI quickstart](docs/cli.md#quickstart) goes from install to a resolved
 approval in a verified audit trail in about five minutes. The short version:
 
 ```bash
+voscus demo                                    # watch Voscus stop a rogue coding agent (needs Git)
 voscus evaluate --action-json action.json      # preview a decision, no server needed
 voscus approvals list                          # what is waiting for a human?
 voscus approvals approve <ID> --reason "..."   # resolve it
 voscus audit log --verify                      # prove the trail is intact
 ```
 
-Agents use the bundled Python SDK:
+**Using Claude Code?** Run `voscus init` in your project (or `voscus init --user`
+for every project) and start a new session. Every Bash, Write, Edit and MCP tool
+call is then checked before it runs: credentials and
+`rm -rf /` are blocked, force pushes and `curl | sh` ask you first, and every
+decision lands in a local audit trail. See [Claude Code](docs/claude-code.md).
+
+Your own agents use the bundled Python SDK:
 
 ```python
 from voscus_sdk import VoscusClient
@@ -71,6 +83,7 @@ with VoscusClient(api_key="...", base_url="http://127.0.0.1:5000") as client:
 
 | Area | What it does | Docs |
 |---|---|---|
+| **Claude Code** | `voscus init` checks every Bash, Write and Edit call in your own Claude Code session before it runs | [Claude Code](docs/claude-code.md) |
 | Decision engine | Deterministic policy, risk scoring and blast radius; every decision explained | [Decision engine](docs/decision_engine.md), [Policy format](docs/policy_format.md) |
 | Human approvals | Escalations with expiry, single-use authorization, agent waiting, operator CLI | [Approvals](docs/approvals.md) |
 | Audit trail | Append-only, hash-chained record of actions, decisions, approvals and executions | [Database](docs/database.md) |

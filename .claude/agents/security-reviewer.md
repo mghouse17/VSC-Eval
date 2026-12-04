@@ -2,8 +2,8 @@
 name: security-reviewer
 description: Adversarial read-only security review of a named Voscus change. Use in addition to code-reviewer when scripts/review_scope.py says SECURITY_REVIEW is yes.
 tools: Read, Grep, Glob, Bash
-model: claude-opus-5-5
-effort: medium
+model: opus
+effort: high
 maxTurns: 40
 hooks:
   PreToolUse:

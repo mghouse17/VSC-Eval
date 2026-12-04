@@ -4,8 +4,43 @@ Voscus Core ships four command-line tools: `evaluate`, a local preview
 evaluator that runs a caller-supplied `Action` through the exact same
 canonical engine path as `POST /evaluate`; `approvals`, for reviewing and
 resolving pending human approvals recorded by earlier evaluations; `audit`, a
-strictly read-only inspector for the audit trail; and `executions`, a read-only
-viewer for one execution record.
+strictly read-only inspector for the audit trail; `executions`, a read-only
+viewer for one execution record; and `demo`, a self-contained walkthrough.
+
+## `demo`
+
+```bash
+voscus demo          # interactive: you approve or reject each escalation
+voscus demo --auto   # the human decisions are made for you (recordings, CI)
+```
+
+Watch Voscus stop a rogue coding agent, in about a minute, with nothing to set
+up beyond Git on your `PATH`. Everything runs for real in a temporary folder
+that is deleted afterwards: a Git repository with a local `origin` whose
+protected `main` already holds a teammate's commit, the agent runtime with
+guarded Git and the content observer, the bundled Git policy, a local Voscus
+API server on a random loopback port with a one-time operator key, and the
+audit chain.
+
+1. The agent commits an ordinary change: **ALLOW**, the commit is created.
+2. The agent commits a hard-coded AWS key (AWS's documented fake example key):
+   **BLOCK**. The observer reads the real staged diff; the commit never happens
+   and the key is stored nowhere.
+3. The agent drops the teammate's commit and force-pushes `main`: **ESCALATE**
+   (force, history rewrite, non-fast-forward, protected branch). Execution pauses
+   until you decide.
+4. The agent adds a test and pushes `main` normally: **ESCALATE** (protected
+   branch).
+5. The audit chain is verified.
+
+Your decision is made with the real `voscus approvals approve|reject` command
+against the demo's server, so the approval carries genuine authenticated
+provenance. Interactive mode starts when stdin is a terminal; otherwise
+(`--auto` or a pipe) it rejects the force push and approves the clean push.
+
+The demo checks its own outcomes and exits `1` if anything did not happen
+exactly as decided, including whichever choices you made, so it is also an
+end-to-end smoke test of an installation. Missing Git is an error (exit `1`).
 
 > **`voscus evaluate` performs local preview evaluation of caller-supplied
 > actions. It does not authenticate connector observations and always uses

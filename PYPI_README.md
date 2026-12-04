@@ -30,8 +30,48 @@ voscus --help
 | `voscus approvals list / approve / reject` | Review and resolve pending human approvals | a running server |
 | `voscus audit log` | Read (and `--verify`) the audit trail. Read-only. | the server's database file |
 | `voscus executions get <ID>` | Show one execution record. Read-only. | the server's database file |
+| `voscus demo` | Watch Voscus stop a rogue coding agent, end to end. | Git |
 
 Each command has `--help` and supports `--json`.
+
+## See it in 60 seconds
+
+```bash
+voscus demo
+```
+
+A coding agent commits normal work, tries to commit a hard-coded AWS key, then
+drops a teammate's commit and force-pushes `main`. Voscus allows the first,
+blocks the key before Git runs, and pauses the force push until **you** approve
+or reject it. Everything runs for real in a temporary folder: a Git repository,
+the policy engine, a local Voscus server and the audit trail. Needs Git on your
+`PATH`; add `--auto` to have the human decisions made for you.
+
+## Use it with Claude Code
+
+```bash
+cd your-project
+voscus init          # this project, just you
+voscus init --user   # or: every project you open in Claude Code
+```
+
+Start a new Claude Code session. Before every Bash, PowerShell, Write, Edit and
+MCP tool call, Voscus checks what the call would actually do:
+
+- **Blocked:** writing a credential into a file or command, `rm -rf /` or `~`,
+  touching Voscus's own policy and audit trail.
+- **Asks you first:** recursive deletes, `git reset --hard`, force pushes,
+  history rewrites, `sudo`, `curl ... | sh`, writes outside the project or to
+  `.env`, keys, CI config and Claude Code's own settings.
+- **MCP tools:** high-impact ones (merge, push, deploy, delete, publish, grant...)
+  ask you first; a credential in their arguments is blocked.
+- **Everything else** runs under Claude Code's normal permissions: Voscus never
+  auto-approves anything.
+
+Every decision is recorded in `.voscus/audit.db`
+(`voscus audit log --db .voscus/audit.db --verify`). The rules are in
+`.voscus/claude-code-policy.yaml`; edit them to suit your project.
+`voscus init --remove` takes the hooks out again.
 
 ## Quickstart
 
