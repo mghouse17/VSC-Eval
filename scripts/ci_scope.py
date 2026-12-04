@@ -31,13 +31,28 @@ FULL_PREFIXES = (
     "src/voscus/transport/", "src/voscus/bundled_policies/", "policies/", "config/",
     ".github/", "containment/",
 )
-FULL_NAMES = {"conftest.py", "pyproject.toml", "gunicorn.conf.py", ".dockerignore",
+FULL_NAMES = {"ci_scope.py", "conftest.py", "pyproject.toml", "gunicorn.conf.py", ".dockerignore",
               "retry_safe.py", "config.py", "errors.py", "models.py"}
 FULL_STARTS = ("requirements", "Dockerfile", "docker-compose")
 DOCKER_PREFIXES = ("containment/", ".github/", "scripts/containment_",
                    "scripts/validate_phase1_containment", "tests/docker_support",
                    "tests/test_containment_boundary", "tests/test_control_plane_outage")
 DOCS_NAMES = {"LICENSE", ".gitignore", "CODEOWNERS", "MANIFEST.in"}
+
+
+# Paths become shell words and workflow outputs, so only plain ones are accepted.
+# Anything else fails the run rather than being quoted around.
+_SAFE_PATH = re.compile(r"[A-Za-z0-9_./-]+")
+
+
+class UnsafePathError(ValueError):
+    """A changed or test path contains characters CI will not pass to a shell."""
+
+
+def _require_safe(paths: Sequence[str]) -> None:
+    bad = [p for p in paths if not _SAFE_PATH.fullmatch(p)]
+    if bad:  # report a count only: the names are attacker-controlled log text
+        raise UnsafePathError(f"{len(bad)} path(s) contain unsupported characters")
 
 
 @dataclass(frozen=True)
@@ -120,6 +135,7 @@ def _unknown(path: str, direct: set[str]) -> bool:
 
 def scope(paths: Sequence[str], repo: Path, *, full: bool = False) -> Scope:
     """Return the CI scope for these changed paths (relative to ``repo``)."""
+    _require_safe(paths)
     docker = any(p.startswith(DOCKER_PREFIXES) or _name(p).startswith(FULL_STARTS)
                  for p in paths)
     if full or any(_is_full(p) for p in paths):
@@ -128,6 +144,7 @@ def scope(paths: Sequence[str], repo: Path, *, full: bool = False) -> Scope:
     if not code:
         return Scope("docs", docker=docker)
     tests = sorted(str(t.relative_to(repo)) for t in (repo / "tests").rglob("test_*.py"))
+    _require_safe(tests)
     selected: set[str] = set()
     unknown = False
     for path in code:
@@ -151,6 +168,7 @@ def shard(repo: Path, index: int, count: int) -> list[str]:
     if not 1 <= index <= count:
         raise ValueError("shard index must be between 1 and the shard count")
     files = sorted(str(t.relative_to(repo)) for t in (repo / "tests").rglob("test_*.py"))
+    _require_safe(files)
     size = {f: (repo / f).stat().st_size for f in files}
     bins: list[tuple[int, list[str]]] = [(0, []) for _ in range(count)]
     for name in sorted(files, key=lambda f: (-size[f], f)):
@@ -175,12 +193,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.shard:
         index, _, count = args.shard.partition("/")
-        print(" ".join(shard(Path.cwd(), int(index), int(count))))
+        try:
+            print(" ".join(shard(Path.cwd(), int(index), int(count))))
+        except UnsafePathError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         return 0
     if not args.paths and not args.base and not args.full:
         parser.error("give --base, --full or paths")
     paths = args.paths or (_changed(args.base) if args.base else [])
-    result = scope(paths, Path.cwd(), full=args.full)
+    try:
+        result = scope(paths, Path.cwd(), full=args.full)
+    except UnsafePathError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     print(f"level={result.level}")
     print(f"lint={str(result.lint).lower()}")
     print(f"docker={str(result.docker).lower()}")

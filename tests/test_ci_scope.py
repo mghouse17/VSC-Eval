@@ -92,6 +92,35 @@ def test_a_script_with_its_own_test_stays_scoped(repo):
     assert _scope(repo, "scripts/review_scope.py").tests == ("tests/test_review_scope.py",)
 
 
+@pytest.mark.parametrize("name", [
+    "tests/test_q --co.py", "tests/test_x\nlevel=docs.py", "tests/test_$(id).py",
+    "tests/test_a;b.py", "tests/test_'q'.py",
+])
+def test_unsafe_paths_fail_the_run_instead_of_being_passed_on(repo, name):
+    with pytest.raises(ci_scope.UnsafePathError):
+        _scope(repo, name)
+    (repo / "tests" / name.split("/", 1)[1]).write_text("x = 1\n")
+    with pytest.raises(ci_scope.UnsafePathError):
+        ci_scope.shard(repo, 1, 2)
+
+
+def test_cli_exits_nonzero_on_an_unsafe_path_without_echoing_it(repo, capsys, monkeypatch):
+    monkeypatch.chdir(repo)
+    assert ci_scope.main(["tests/test_$(id).py"]) == 2
+    assert "$(id)" not in capsys.readouterr().err
+
+
+def test_the_ci_scope_script_itself_goes_full(repo):
+    assert _scope(repo, "scripts/ci_scope.py").level == "full"
+
+
+def test_the_four_real_shards_cover_every_test_file_exactly_once():
+    every = sorted(str(p.relative_to(ROOT)) for p in (ROOT / "tests").rglob("test_*.py"))
+    shards = [ci_scope.shard(ROOT, i, 4) for i in (1, 2, 3, 4)]
+    assert sorted(f for s in shards for f in s) == every
+    assert all(s for s in shards)
+
+
 def test_one_shared_path_makes_a_mixed_change_full(repo):
     assert _scope(repo, "README.md", "src/voscus/db/store.py").level == "full"
 
